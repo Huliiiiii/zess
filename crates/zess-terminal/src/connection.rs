@@ -400,6 +400,7 @@ impl ConnectionPage {
             bytes: None,
         };
         self.failed = false;
+        self.cancelling = false;
         self.interaction = None;
         self.notifications.clear();
         self.scroll = 0;

@@ -1097,11 +1097,12 @@ fn command_line_entries_exclude_internal_actions() {
         let error = session.command(name).unwrap_err();
         assert_eq!(error.to_string(), format!("unknown command: {name}"));
     }
-    assert!(
-        candidates
-            .iter()
-            .any(|candidate| candidate.name == "set-language")
-    );
+    for name in ["set-language", "restart-client", "restart-session"] {
+        assert!(
+            candidates.iter().any(|candidate| candidate.name == name),
+            "{name}"
+        );
+    }
     session
         .execute_command("command-prompt", &json!({}))
         .unwrap();

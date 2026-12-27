@@ -221,11 +221,10 @@ fn proxy_hello(
 }
 
 impl UnconfirmedProxy {
-    fn open(
+    fn connect(
         mut command: Command,
-        operation: ProxyOperation,
         version: &VersionInfo,
-    ) -> Result<Self> {
+    ) -> Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
         let mut process = command
             .arg("remote-proxy")
             .stdin(Stdio::piped())
@@ -234,6 +233,11 @@ impl UnconfirmedProxy {
         let mut input = process.stdin.take().unwrap();
         let mut output = BufReader::new(process.stdout.take().unwrap());
         proxy_hello(&mut input, &mut output, version)?;
+        Ok((process, input, output))
+    }
+
+    fn open(command: Command, operation: ProxyOperation, version: &VersionInfo) -> Result<Self> {
+        let (process, mut input, mut output) = Self::connect(command, version)?;
         zess_remote::write_request(&mut input, &ProxyRequest::new(operation))?;
         let handshake = zess_remote::read_request(&mut output)?;
         Ok(Self {
@@ -405,6 +409,119 @@ fn a_disconnected_proxy_leaves_the_workspace_available_for_a_fresh_attach() -> R
 #[test]
 fn a_disconnected_proxy_releases_the_name_of_an_unconfirmed_session() -> Result<()> {
     check_first_attachment_cleanup(Some("team/review"))
+}
+
+#[test]
+fn recreating_a_remote_workspace_neither_attaches_to_nor_replaces_a_named_session() -> Result<()> {
+    use zess_remote::{ProxyFailureRetry, ProxyHandshake};
+
+    let root = tempfile::tempdir()?;
+    let binary = Path::new(env!("CARGO_BIN_EXE_zess"));
+    let version = VersionInfo::new(match zess_build::BUILD_VERSION {
+        Some(version) => version.to_owned(),
+        None => zess_build::development_version(binary)?,
+    });
+    let command = || {
+        let mut command = Command::new(binary);
+        command
+            .current_dir(root.path())
+            .env("XDG_RUNTIME_DIR", root.path())
+            .env("XDG_CONFIG_HOME", root.path());
+        command
+    };
+    let created = command()
+        .args(["session", "new", "other", "--json"])
+        .output()?;
+    ensure!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let recreate = |name| -> Result<_> {
+        let mut proxy = UnconfirmedProxy::open(
+            command(),
+            ProxyOperation::RecreateAndAttach {
+                name,
+                workspace: root.path().to_str().unwrap().to_owned(),
+                config: None,
+            },
+            &version,
+        )?;
+        drop(proxy.input);
+        ensure!(proxy.process.wait()?.success());
+        Ok(proxy.handshake)
+    };
+
+    let unnamed = recreate(None);
+    let occupied = recreate(Some("other".into()));
+    let original: Value = serde_json::from_slice(&created.stdout)?;
+    let original_id = original["session_id"]
+        .as_str()
+        .context("created session ID")?;
+    let stopped = command().args(["session", "stop", original_id]).output()?;
+    ensure!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert!(matches!(
+        unnamed?,
+        ProxyHandshake::Ready { session_id: Some(id), .. } if original_id != id
+    ));
+    assert!(matches!(
+        occupied?,
+        ProxyHandshake::Failed {
+            retry: ProxyFailureRetry::RequiresIntervention,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_running_proxy_recreates_the_session_after_an_atomic_server_upgrade() -> Result<()> {
+    let binary = Path::new(env!("CARGO_BIN_EXE_zess"));
+    let install = tempfile::tempdir_in(binary.parent().unwrap())?;
+    let program = install.path().join("zess");
+    std::fs::hard_link(binary, &program)?;
+    let root = tempfile::tempdir()?;
+    let version = VersionInfo::new(match zess_build::BUILD_VERSION {
+        Some(version) => version.to_owned(),
+        None => zess_build::development_version(binary)?,
+    });
+    let mut command = Command::new(&program);
+    command
+        .current_dir(root.path())
+        .env("XDG_RUNTIME_DIR", root.path())
+        .env("XDG_CONFIG_HOME", root.path());
+    let (mut process, mut input, mut output) = UnconfirmedProxy::connect(command, &version)?;
+
+    // The Hello reply establishes that the proxy is running the old directory entry.
+    let replacement = install.path().join("replacement");
+    std::os::unix::fs::symlink(binary, &replacement)?;
+    std::fs::rename(replacement, program)?;
+    zess_remote::write_request(
+        &mut input,
+        &ProxyRequest::new(ProxyOperation::RecreateAndAttach {
+            name: Some("review".to_owned()),
+            workspace: root.path().to_str().unwrap().to_owned(),
+            config: None,
+        }),
+    )?;
+    let reply: zess_remote::ProxyHandshake = zess_remote::read_request(&mut output)?;
+    drop(input);
+    ensure!(process.wait()?.success());
+    assert!(
+        matches!(
+            reply,
+            zess_remote::ProxyHandshake::Ready {
+                session_id: Some(_),
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    Ok(())
 }
 
 struct RemoteSession {

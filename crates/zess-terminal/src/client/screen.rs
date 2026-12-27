@@ -92,8 +92,12 @@ impl ClientScreen {
         session: &ClientSession<impl Clipboard>,
     ) -> bool {
         session.remote.is_some()
+            && !session.detach.recovering()
             && !self.page.needs_attention()
-            && !matches!(connection, ClientConnection::Failed { .. })
+            && !matches!(
+                connection,
+                ClientConnection::Failed { .. } | ClientConnection::Cancelling { .. }
+            )
     }
 
     pub(super) const fn session_menu_active(&self) -> bool {
@@ -192,13 +196,18 @@ impl ClientScreen {
             if editing {
                 let status = &session.remote.as_ref().unwrap().state.status;
                 let waiting = session.code_actions.notice();
-                let notice = ui.notice(status).or(waiting.as_ref()).filter(|notice| {
-                    !notice.errors.is_empty()
-                        || session.detach.requested()
-                        || (!session.workbench.editor.external_prompt()
-                            && (session.synchronized(connection)
-                                || !session.workbench.editor.prompt_active()))
-                });
+                let restart = session.detach.render_restart_notice(&mut self.frame);
+                let notice = restart
+                    .as_ref()
+                    .or_else(|| ui.notice(status))
+                    .or(waiting.as_ref())
+                    .filter(|notice| {
+                        !notice.errors.is_empty()
+                            || session.detach.requested()
+                            || (!session.workbench.editor.external_prompt()
+                                && (session.synchronized(connection)
+                                    || !session.workbench.editor.prompt_active()))
+                    });
                 render(
                     terminal.writer(),
                     &self.frame,
@@ -304,6 +313,10 @@ impl ClientScreen {
             return Ok(InputOutcome::Continue);
         }
         let synchronized = session.synchronized(connection);
+        if editing && session.detach.handle_restart_input(&event, replay) {
+            ui.dirty = true;
+            return Ok(InputOutcome::Continue);
+        }
         // Deferred input was received before the workspace edit reported its result.
         if !replay && synchronized && event.is_key_or_paste() {
             ui.dismiss_notice(session.remote.as_ref());

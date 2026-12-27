@@ -349,7 +349,7 @@ impl ClientCommands {
     }
 
     pub(super) fn is_idle(&self) -> bool {
-        self.queued.is_empty() && self.operations.is_empty()
+        self.queued.is_empty() && self.operations.is_empty() && self.input_after_edit.is_empty()
     }
 
     pub(super) fn blocks_input(&self, draining: bool) -> bool {

@@ -10,6 +10,72 @@ use zess_protocol::{
 use super::*;
 
 #[test]
+fn restart_can_save_the_view_when_the_file_arrives_before_the_scratch_is_replaced() {
+    let mut state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    let mut workbench = workbench::Workbench::default();
+    workbench.synchronize(&state);
+    let ServerMessage::Document(scratch) = document_contents() else {
+        unreachable!()
+    };
+    workbench.apply_document(scratch, &state).unwrap();
+    let path = Some("note.txt".into());
+    state.buffers.push(BufferSummary {
+        id: 8,
+        kind: BufferKind::Text { path: path.clone() },
+        ..state.buffers[0].clone()
+    });
+    state.workspace.buffers.push(8);
+    workbench.synchronize(&state);
+    assert!(matches!(
+        workbench.document_opened(3, 8, &state),
+        Some(workbench::Effect::Command(CommandAction::DiscardScratch {
+            buffer_id: 7,
+            ..
+        }))
+    ));
+
+    // The file read and scratch replacement complete before the next render.
+    let file = DocumentEvent::Snapshot(DocumentSnapshot {
+        buffer_id: 8,
+        text: "abc".into(),
+        path,
+        version: 1,
+        modified: false,
+        readonly: false,
+        language: None,
+        history: zess_protocol::document::DocumentHistory::default(),
+    });
+    workbench.apply_document(file, &state).unwrap();
+    state.buffers.remove(0);
+    state.workspace.buffers.remove(0);
+    state.workspace.current = Some(8);
+    state.layout[0].buffer_id = 8;
+    state.views[0].buffer_id = 8;
+    let ranges = vec![TextRange { anchor: 1, head: 2 }];
+    state.views[0].selection = ViewSelection::Text {
+        ranges: ranges.clone(),
+        primary: 0,
+    };
+    assert!(workbench.synchronize(&state).is_empty());
+    workbench.scratch_discard_result(7);
+
+    assert!(workbench.workspace_view_ready() && workbench.detach_synchronized());
+    let saved = workbench.workspace_view(&state);
+    let LayerContent::Document {
+        buffer_id: 8,
+        position: Some(position),
+    } = &saved.stacks[&3][0].content
+    else {
+        panic!("the replacement file should have a saved position");
+    };
+    assert_eq!(position.ranges, ranges);
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "The delayed workspace save spans a change to a dirty fullscreen document so the test can check when the detach request actually leaves the client."

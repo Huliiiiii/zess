@@ -53,6 +53,7 @@ mod tests;
 
 use client::run_client;
 use client_connection::ClientConnection;
+use client_detach::{ClientExit, Restart, ResumeClient};
 #[cfg(test)]
 use terminal_frame::TerminalRow;
 use terminal_frame::{clip_to_width, render, sanitize};
@@ -94,12 +95,20 @@ pub fn run_files(socket: &SocketPath, files: &[PathBuf]) -> Result<()> {
     run_connection(LocalConnectionFactory(socket.clone()), files)
 }
 
+/// Launches the replacement client after the old transport and terminal have been released.
+pub type RestartLauncher = Box<dyn FnOnce(zess_protocol::RestartPlan) -> Result<()> + Send>;
+
 /// Creates a fresh transport for the first connection and each reconnect.
 pub trait ConnectionFactory: Send {
     fn connect(
         &mut self,
         context: &ConnectionContext,
     ) -> Result<Box<dyn ConnectionStream>, ConnectionError>;
+
+    /// Captures the launch target for this attachment before requesting a restart.
+    fn prepare_restart(&self, _session: &SessionId, _client_id: &str) -> Result<RestartLauncher> {
+        anyhow::bail!("This connection does not support restarting")
+    }
 
     /// Whether to show the connection page while opening the first session.
     fn show_initial_progress(&self) -> bool {
@@ -267,17 +276,58 @@ pub fn run_with_session_menu(
     files: &[PathBuf],
     launcher: &dyn SessionMenuLauncher,
 ) -> Result<()> {
-    let mut terminal = CrosstermTerminal::enter()?;
-    let result = run_sessions(
+    run_in_terminal(factory, files, None, launcher)
+}
+
+/// Resumes the saved workspace of an existing client without reopening startup files.
+pub fn resume_with_session_menu(
+    factory: Box<dyn ConnectionFactory>,
+    session: &SessionId,
+    client_id: &str,
+    launcher: &dyn SessionMenuLauncher,
+) -> Result<()> {
+    run_in_terminal(
         factory,
-        files,
-        &mut terminal,
-        &mut TerminalClipboard::default(),
-        &NativePlatform,
-        Some(launcher),
-    );
-    let restored = terminal.restore();
-    result.and(restored)
+        &[],
+        Some(ResumeClient {
+            session: session.clone(),
+            client_id: client_id.to_owned(),
+        }),
+        launcher,
+    )
+}
+
+fn run_in_terminal(
+    factory: Box<dyn ConnectionFactory>,
+    mut files: &[PathBuf],
+    mut resume: Option<ResumeClient>,
+    launcher: &dyn SessionMenuLauncher,
+) -> Result<()> {
+    let mut connection = ClientConnection::disconnected(factory);
+    loop {
+        let mut terminal = CrosstermTerminal::enter()?;
+        let result = run_sessions(
+            connection,
+            std::mem::take(&mut files),
+            &mut terminal,
+            &mut TerminalClipboard::default(),
+            &NativePlatform,
+            Some(launcher),
+            resume,
+        );
+        let restored = terminal.restore();
+        drop(terminal);
+        let restart = result?;
+        restored?;
+        let Some(restart) = restart else {
+            return Ok(());
+        };
+        let Some((failed, client)) = restart.launch()? else {
+            return Ok(());
+        };
+        connection = failed;
+        resume = Some(client);
+    }
 }
 
 /// Runs with caller-owned terminal and clipboard devices.
@@ -299,23 +349,26 @@ pub fn run_connection_with_devices_and_platform(
     platform: &dyn Platform,
 ) -> Result<()> {
     run_sessions(
-        Box::new(factory),
+        ClientConnection::disconnected(Box::new(factory)),
         files,
         terminal,
         clipboard,
         platform,
         None,
-    )
+        None,
+    )?;
+    Ok(())
 }
 
 fn run_sessions(
-    mut factory: Box<dyn ConnectionFactory>,
+    mut connection: ClientConnection,
     files: &[PathBuf],
     terminal: &mut impl TerminalIo,
     clipboard: &mut impl Clipboard,
     platform: &dyn Platform,
     launcher: Option<&dyn SessionMenuLauncher>,
-) -> Result<()> {
+    mut resume: Option<ResumeClient>,
+) -> Result<Option<Restart>> {
     let files = files
         .iter()
         .map(|path| {
@@ -325,17 +378,29 @@ fn run_sessions(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut files = files;
-    while let Some(next) = run_client(
-        factory,
-        &client_id(platform)?,
-        &std::mem::take(&mut files),
-        terminal,
-        clipboard,
-        launcher,
-    )? {
-        factory = next;
+    loop {
+        let fresh_id;
+        let identity = resume.take();
+        let id = if let Some(client) = &identity {
+            client.client_id.as_str()
+        } else {
+            fresh_id = client_id(platform)?;
+            &fresh_id
+        };
+        match run_client(
+            connection,
+            id,
+            identity.as_ref().map(|client| &client.session),
+            &std::mem::take(&mut files),
+            terminal,
+            clipboard,
+            launcher,
+        )? {
+            ClientExit::Quit => return Ok(None),
+            ClientExit::Switch(next) => connection = ClientConnection::disconnected(next),
+            ClientExit::Restart(restart) => return Ok(Some(restart)),
+        }
     }
-    Ok(())
 }
 
 fn client_id(platform: &dyn Platform) -> Result<String> {
@@ -550,7 +615,7 @@ impl Connection {
                 }
             }
         }
-        // The reader may publish a final Exited or Detached after a failed write.
+        // The reader may publish a final exit or restart response after a failed write.
         let write_timed_out = self
             .write_error
             .as_ref()

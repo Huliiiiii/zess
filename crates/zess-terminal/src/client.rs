@@ -3,14 +3,14 @@ use std::{collections::VecDeque, ops::ControlFlow, sync::Arc, time::Instant};
 use anyhow::Result;
 use zess_error::ErrorReport;
 use zess_ipc::WakeSignal;
-use zess_protocol::{ClientMessage, CommandAction};
+use zess_protocol::{ClientMessage, CommandAction, SessionId};
 
 use crate::{
-    ClientConnection, ClientUiState, Clipboard, ConnectionFactory, EVENT_POLL_INTERVAL,
-    ReceivedInput, RemoteStateCache, SessionMenuLauncher, TerminalIo,
+    ClientConnection, ClientUiState, Clipboard, EVENT_POLL_INTERVAL, ReceivedInput,
+    RemoteStateCache, SessionMenuLauncher, TerminalIo,
     client_commands::{ClientCommands, DeferredInput, OperationCompletion},
     client_connection::AttachRequest,
-    client_detach::{ClientDetach, OfflineExit},
+    client_detach::{ClientDetach, ClientExit, LeaveTarget, OfflineExit, PendingRestart},
     clipboard_actions::ClipboardActions,
     workbench::{self, Workbench},
     workspace_view::WorkspaceViewSync,
@@ -24,16 +24,19 @@ use code_actions::CodeActions;
 use screen::ClientScreen;
 
 pub(super) fn run_client<C: Clipboard>(
-    factory: Box<dyn ConnectionFactory>,
+    mut connection: ClientConnection,
     client_id: &str,
+    mut resume: Option<&SessionId>,
     files: &[String],
     terminal: &mut impl TerminalIo,
     provider: &mut C,
     launcher: Option<&dyn SessionMenuLauncher>,
-) -> Result<Option<Box<dyn ConnectionFactory>>> {
+) -> Result<ClientExit> {
     let wake = terminal.wake_signal();
-    let mut screen = ClientScreen::new(factory.as_ref(), terminal)?;
-    let mut connection = ClientConnection::disconnected(factory);
+    let factory = connection
+        .factory()
+        .expect("a new client owns its connection factory before connecting");
+    let mut screen = ClientScreen::new(factory, terminal)?;
     let mut session = ClientSession::<C>::new();
     let mut ui = ClientUiState {
         notice: Some("Connecting to zess server...".into()),
@@ -49,21 +52,28 @@ pub(super) fn run_client<C: Clipboard>(
             &AttachRequest {
                 client_id,
                 files,
-                session: session.remote.as_ref().map(|remote| &remote.session_id),
+                session: session
+                    .remote
+                    .as_ref()
+                    .map(|remote| &remote.session_id)
+                    .or(resume),
                 size: screen.size,
             },
         )?
         else {
-            return Ok(None);
+            return Ok(ClientExit::Quit);
         };
         connection = next;
 
         match session.receive(connection, &screen, &mut ui, !files.is_empty())? {
             ControlFlow::Continue(next) => connection = next,
-            ControlFlow::Break(factory) => return Ok(factory),
+            ControlFlow::Break(exit) => return Ok(exit),
+        }
+        if session.remote.is_some() {
+            resume = None;
         }
         let now = Instant::now();
-        connection = connection.expire(now, &mut ui)?;
+        connection = connection.expire(now, &mut ui, &mut screen.page, &mut session.detach)?;
         if let Some(error) = session
             .clipboard
             .poll(provider, terminal.writer(), &mut connection)?
@@ -73,8 +83,15 @@ pub(super) fn run_client<C: Clipboard>(
 
         session.update_page_availability(&connection);
         let editing = screen.editing(&connection, &session);
-        session.apply_effects(&connection, &mut screen, &mut ui, launcher, &wake)?;
-        if !connection.draining() {
+        session.apply_effects(
+            &connection,
+            &mut screen,
+            &mut ui,
+            launcher,
+            client_id,
+            &wake,
+        )?;
+        if !connection.draining() && !session.detach.sent_on_connection() {
             session.synchronize_workspace(&mut connection, &mut ui, &screen)?;
         }
         ui.dirty |=
@@ -84,6 +101,7 @@ pub(super) fn run_client<C: Clipboard>(
         }
         screen.render(terminal, &connection, &mut session, &mut ui, editing)?;
         if !connection.draining()
+            && !session.detach.sent_on_connection()
             && let Some(active) = connection.synchronized_mut()
         {
             for message in session.workbench.documents.inlay_hint_requests() {
@@ -91,30 +109,24 @@ pub(super) fn run_client<C: Clipboard>(
             }
         }
 
-        let Some(event) = session.next_input(terminal, &connection, &mut ui)? else {
-            continue;
-        };
-        if connection.waiting_for_exit() {
-            continue;
-        }
-        match screen.dispatch(
-            event,
-            terminal,
-            editing,
-            &mut connection,
-            &mut session,
-            &mut ui,
-        )? {
+        match session.process_input(&mut screen, terminal, editing, &mut connection, &mut ui)? {
             InputOutcome::Continue => {}
             InputOutcome::CancelConnection => {
-                let Some(next) = connection.cancel(&mut screen.page)? else {
-                    return Ok(None);
+                let Some(next) =
+                    connection.cancel(&mut screen.page, resume.is_some(), &mut session.detach)?
+                else {
+                    return Ok(ClientExit::Quit);
                 };
                 connection = next;
                 ui.dirty = true;
             }
-            InputOutcome::RestartConnection => connection = connection.restart(&mut screen.page),
-            InputOutcome::Exit => return Ok(None),
+            InputOutcome::RestartConnection => {
+                match connection.retry(&mut screen.page, resume, client_id) {
+                    ControlFlow::Break(restart) => return Ok(ClientExit::Restart(restart)),
+                    ControlFlow::Continue(next) => connection = next,
+                }
+            }
+            InputOutcome::Exit => return Ok(ClientExit::Quit),
         }
     }
 }
@@ -156,6 +168,23 @@ impl<C: Clipboard> ClientSession<C> {
             clipboard: ClipboardActions::new(),
             pages_available: false,
         }
+    }
+
+    fn process_input(
+        &mut self,
+        screen: &mut ClientScreen,
+        terminal: &mut impl TerminalIo,
+        editing: bool,
+        connection: &mut ClientConnection,
+        ui: &mut ClientUiState,
+    ) -> Result<InputOutcome> {
+        let Some(event) = self.next_input(terminal, connection, ui)? else {
+            return Ok(InputOutcome::Continue);
+        };
+        if connection.waiting_for_exit() {
+            return Ok(InputOutcome::Continue);
+        }
+        screen.dispatch(event, terminal, editing, connection, self, ui)
     }
 
     fn next_input(
@@ -221,6 +250,7 @@ impl<C: Clipboard> ClientSession<C> {
         screen: &mut ClientScreen,
         ui: &mut ClientUiState,
         launcher: Option<&dyn SessionMenuLauncher>,
+        client_id: &str,
         wake: &Arc<WakeSignal>,
     ) -> Result<()> {
         let synchronized = self.synchronized(connection);
@@ -281,7 +311,8 @@ impl<C: Clipboard> ClientSession<C> {
                         ui.show_notice("Workspace unavailable; command was not submitted");
                     }
                 }
-                workbench::Effect::CodeActions(_)
+                workbench::Effect::Restart(_)
+                | workbench::Effect::CodeActions(_)
                 | workbench::Effect::OpenDocument { .. }
                 | workbench::Effect::DocumentJump { .. }
                     if !synchronized =>
@@ -313,6 +344,32 @@ impl<C: Clipboard> ClientSession<C> {
                 }
                 workbench::Effect::Notice(message) => ui.show_notice(message),
                 workbench::Effect::Error(error) => ui.show_error(error),
+                workbench::Effect::Restart(target) => {
+                    if self.detach.requested() {
+                        continue;
+                    }
+                    let remote = self
+                        .remote
+                        .as_ref()
+                        .expect("a synchronized session has a snapshot");
+                    match PendingRestart::prepare(
+                        target,
+                        connection,
+                        remote,
+                        launcher.map(|_| client_id),
+                    ) {
+                        Ok(restart) => {
+                            if let Err(notice) = self.detach.request(
+                                &self.workbench,
+                                &remote.state,
+                                LeaveTarget::Restart(restart),
+                            ) {
+                                ui.show_notice(notice);
+                            }
+                        }
+                        Err(error) => ui.show_error(ErrorReport::capture(&error)),
+                    }
+                }
                 workbench::Effect::OpenSessionManager => {
                     if !self.detach.requested()
                         && let Some(remote) = &self.remote
@@ -372,7 +429,7 @@ impl<C: Clipboard> ClientSession<C> {
                 &remote.server_instance,
                 active,
                 &self.workbench,
-                self.detach.requested(),
+                self.detach.leaving(),
             )?;
             self.commands.submit_ready(
                 &remote.server_instance,
@@ -401,16 +458,24 @@ impl<C: Clipboard> ClientSession<C> {
                 self.commands.offer_code_actions(menu);
             }
 
-            let saved = self.workbench.workspace_view_ready()
-                && self.workbench.detach_synchronized()
-                && self
-                    .positions
-                    .synchronize(self.workbench.workspace_view(&remote.state), active)?;
-            if saved {
+            let saved =
+                if self.workbench.workspace_view_ready() && self.workbench.detach_synchronized() {
+                    self.positions
+                        .synchronize(self.workbench.workspace_view(&remote.state), active)?
+                } else {
+                    None
+                };
+            if saved.is_some() {
                 self.commands
                     .acknowledge_saved_pages(active, &remote.server_instance)?;
             }
-            let ready_to_detach = saved && self.commands.is_idle() && self.clipboard.is_idle();
+            let ready_to_detach = saved.as_ref().filter(|_| {
+                self.commands.is_idle()
+                    && self.clipboard.is_idle()
+                    && self.effects.is_empty()
+                    && !self.workbench.has_pending_file_input()
+            });
+            ui.dirty |= ready_to_detach.is_some() && self.detach.leaving();
             if let Some(notice) = self.detach.send_if_ready(
                 active,
                 &self.workbench,
@@ -438,6 +503,10 @@ impl<C: Clipboard> ClientSession<C> {
                     .expect("the workbench receives input only after a snapshot")
                     .state;
                 for effect in effects {
+                    if !synchronized && matches!(effect, workbench::Effect::Restart(_)) {
+                        ui.show_notice("Workspace unavailable; command was not submitted");
+                        continue;
+                    }
                     if !synchronized && let workbench::Effect::Command(action) = &effect {
                         if let Some(exit) = OfflineExit::for_action(action, &self.workbench, state)
                         {

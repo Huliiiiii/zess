@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Instant};
+use std::{ops::ControlFlow, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
 use zess_error::ErrorReport;
@@ -11,7 +11,8 @@ use zess_protocol::{
 use super::{
     ATTACH_TIMEOUT, ClientUiState, Connection, ConnectionFactory, ConnectionPage,
     ConnectionProgress, ConnectionStream, ConnectionTask, EXIT_NOTICE_TIMEOUT,
-    MAX_CONNECT_ATTEMPTS, RECONNECT_INTERVAL, RemoteStateCache,
+    MAX_CONNECT_ATTEMPTS, RECONNECT_INTERVAL, RemoteStateCache, Restart, ResumeClient,
+    client_detach::ClientDetach,
 };
 
 #[derive(Clone, Copy)]
@@ -149,6 +150,10 @@ pub(super) enum ClientConnection {
         task: ConnectionTask<ConnectionResult>,
         attempts: u8,
     },
+    Cancelling {
+        task: ConnectionTask<ConnectionResult>,
+        failure: Option<anyhow::Error>,
+    },
     Live {
         factory: Box<dyn ConnectionFactory>,
         link: LiveConnection,
@@ -213,6 +218,15 @@ impl ClientConnection {
             size: (width, height),
         } = *request;
         let next = match self {
+            Self::Cancelling { mut task, failure } => {
+                let Some(finished) = task.finish() else {
+                    return Ok(Some(Self::Cancelling { task, failure }));
+                };
+                let (factory, _) = finished?;
+                page.reset();
+                ui.dirty = true;
+                return Ok(failure.map(|error| Self::Failed { factory, error }));
+            }
             Self::Connecting { mut task, attempts } => {
                 task.update(page);
                 let Some(finished) = task.finish() else {
@@ -220,9 +234,6 @@ impl ClientConnection {
                 };
                 task.update(page);
                 let (factory, result) = finished?;
-                if page.cancelling {
-                    return Ok(None);
-                }
                 let attempt = result.and_then(|stream| {
                     Connection::connect(
                         stream,
@@ -292,7 +303,7 @@ impl ClientConnection {
             Self::Disconnected { factory, .. }
             | Self::Live { factory, .. }
             | Self::Failed { factory, .. } => Some(factory.as_ref()),
-            Self::Connecting { .. } => None,
+            Self::Connecting { .. } | Self::Cancelling { .. } => None,
         }
     }
 
@@ -585,7 +596,20 @@ impl ClientConnection {
         ))
     }
 
-    pub(super) fn expire(self, now: Instant, ui: &mut ClientUiState) -> Result<Self> {
+    pub(super) fn expire(
+        self,
+        now: Instant,
+        ui: &mut ClientUiState,
+        page: &mut ConnectionPage,
+        detach: &mut ClientDetach,
+    ) -> Result<Self> {
+        if let Err(error) = detach.check_restart_timeout(now) {
+            detach.abandon_unconfirmed_restart();
+            ui.dirty = true;
+            return Ok(self
+                .stop(page, Some(error))
+                .expect("a failed restart retains the connection factory for retry"));
+        }
         let Self::Live { link, .. } = &self else {
             return Ok(self);
         };
@@ -620,24 +644,58 @@ impl ClientConnection {
         Ok(self.disconnected_after(ConnectionError::retryable(anyhow::anyhow!(message))))
     }
 
-    pub(super) fn cancel(self, page: &mut ConnectionPage) -> Result<Option<Self>> {
+    pub(super) fn cancel(
+        self,
+        page: &mut ConnectionPage,
+        resuming: bool,
+        detach: &mut ClientDetach,
+    ) -> Result<Option<Self>> {
+        detach.abandon_unconfirmed_restart();
+        let resuming = resuming || detach.recovering();
+        if let Self::Failed { error, .. } = self {
+            return if resuming { Ok(None) } else { Err(error) };
+        }
+        let failure = resuming.then(|| anyhow::anyhow!("Session recovery cancelled"));
+        Ok(self.stop(page, failure))
+    }
+
+    fn stop(self, page: &mut ConnectionPage, failure: Option<anyhow::Error>) -> Option<Self> {
         match self {
-            Self::Connecting { ref task, .. } => {
+            Self::Connecting { task, .. } => {
                 page.cancel();
                 task.cancel();
-                Ok(Some(self))
+                Some(Self::Cancelling { task, failure })
             }
-            Self::Failed { error, .. } => Err(error),
-            _ => Ok(None),
+            Self::Cancelling { .. } => Some(self),
+            Self::Live { factory, .. }
+            | Self::Disconnected { factory, .. }
+            | Self::Failed { factory, .. } => failure.map(|error| Self::Failed { factory, error }),
         }
     }
 
-    pub(super) fn restart(self, page: &mut ConnectionPage) -> Self {
-        if let Self::Failed { factory, .. } = self {
-            page.reset();
-            Self::disconnected(factory)
-        } else {
-            self
+    pub(super) fn retry(
+        self,
+        page: &mut ConnectionPage,
+        resume: Option<&SessionId>,
+        client_id: &str,
+    ) -> ControlFlow<Restart, Self> {
+        let Self::Failed { factory, .. } = self else {
+            return ControlFlow::Continue(self);
+        };
+        if let Some(session) = resume {
+            return match factory.prepare_restart(session, client_id) {
+                Ok(launch) => ControlFlow::Break(Restart::Client {
+                    launch,
+                    factory,
+                    resume: ResumeClient {
+                        session: session.clone(),
+                        client_id: client_id.to_owned(),
+                    },
+                }),
+                Err(error) => ControlFlow::Continue(Self::Failed { factory, error }),
+            };
         }
+        page.reset();
+        ControlFlow::Continue(Self::disconnected(factory))
     }
 }

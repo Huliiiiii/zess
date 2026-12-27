@@ -1,7 +1,7 @@
 use super::*;
 use zess_plugin::{
     CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion, PaneCommand,
-    ProjectEditsCommand, StackCommand,
+    ProjectEditsCommand, RestartTarget, StackCommand,
 };
 use zess_protocol::{CODE_ACTION_COMMAND, GOTO_DEFINITION_COMMAND, TOGGLE_INLAY_HINTS_COMMAND};
 use zess_text::{DiagnosticDirection, SourceCopyCommand};
@@ -155,6 +155,7 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
         .chain(StackCommand::action_infos())
         .chain(PaneCommand::action_infos())
         .chain(ProjectEditsCommand::action_infos())
+        .chain(RestartTarget::action_infos())
         .filter(|(id, _)| {
             !matches!(
                 *id,
@@ -188,6 +189,7 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
         .chain(StackCommand::action_infos())
         .chain(PaneCommand::action_infos())
         .chain(ProjectEditsCommand::action_infos())
+        .chain(RestartTarget::action_infos())
         .chain(
             DATA_COMMANDS
                 .iter()
@@ -216,6 +218,7 @@ pub(super) enum NativeAction {
     Stack,
     Pane,
     ProjectEdits,
+    Restart,
     Prompt(PromptCommand),
     Data(DataCommand),
     Help(HelpCommand),
@@ -241,6 +244,9 @@ impl NativeAction {
         }
         if ProjectEditsCommand::parse(name).is_some() {
             return Ok(Self::ProjectEdits);
+        }
+        if RestartTarget::parse(name).is_some() {
+            return Ok(Self::Restart);
         }
         if PaneCommand::parse(name).is_some() {
             return Ok(Self::Pane);
@@ -340,7 +346,10 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             | EditorCommand::KeySequenceCancel,
         )
         | NativeAction::Prompt(_) => &["global"],
-        NativeAction::Stack | NativeAction::Pane | NativeAction::Editor(_) => {
+        NativeAction::Stack
+        | NativeAction::Pane
+        | NativeAction::Restart
+        | NativeAction::Editor(_) => {
             return CommandScope::Workspace;
         }
         NativeAction::Help(_) => &["help"],
@@ -412,6 +421,7 @@ impl Session {
             NativeAction::ProjectEdits => {
                 bail!("project edit navigation requires a terminal client")
             }
+            NativeAction::Restart => bail!("restart commands require a terminal client"),
             NativeAction::Pane => bail!("pane commands require a terminal client"),
             NativeAction::Stack => bail!("stack commands require a terminal client"),
             NativeAction::Text(command) => self.text_command(origin, command),

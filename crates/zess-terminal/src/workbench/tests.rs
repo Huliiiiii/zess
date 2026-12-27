@@ -201,6 +201,79 @@ fn workspace_search_from_git_history_sends_the_submitted_pattern_to_the_server()
 }
 
 #[test]
+fn client_restart_allows_an_unsaved_fullscreen_page_only_with_a_restorable_view() {
+    let mut terminal = fixtures::Terminal::document("underlying");
+    terminal.state.buffers.push(zess_protocol::BufferSummary {
+        id: 8,
+        modified: true,
+        ..terminal.state.buffers[0].clone()
+    });
+    let pane = DocumentPane {
+        view_id: 1,
+        buffer_id: 8,
+    };
+    let document = zess_protocol::document::DocumentSnapshot {
+        buffer_id: 8,
+        version: 2,
+        modified: true,
+        readonly: false,
+        path: Some("private.txt".into()),
+        language: None,
+        history: zess_protocol::document::DocumentHistory::default(),
+        text: "unsaved".into(),
+    };
+    terminal.workbench.show_fullscreen(Fullscreen::Page(pane));
+    terminal
+        .workbench
+        .apply_document(DocumentEvent::Snapshot(document.clone()), &terminal.state)
+        .unwrap();
+    terminal.native("move-right");
+
+    let state = &terminal.state;
+    let workbench = &terminal.workbench;
+    let saved = workbench.workspace_view(state);
+    assert!(workbench.leave_notice(state).is_some());
+    assert!(
+        workbench
+            .restart_client_notice(state, Some(&saved))
+            .is_none()
+    );
+    assert!(
+        workbench
+            .restart_client_notice(state, Some(&WorkspaceView::default()))
+            .is_some()
+    );
+
+    let mut resumed = Workbench::default();
+    resumed.restore(&saved, state).unwrap();
+    resumed
+        .apply_document(DocumentEvent::Snapshot(document.clone()), state)
+        .unwrap();
+    assert_eq!(resumed.active_pane(), Some(pane));
+    assert_eq!(resumed.documents.position(8, 1), Some((0, 1)));
+    let mut incomplete = saved;
+    incomplete.page_document_position = None;
+    assert!(
+        workbench
+            .restart_client_notice(state, Some(&incomplete))
+            .is_some()
+    );
+
+    let mut temporary = Workbench::default();
+    temporary.synchronize(state);
+    assert!(temporary.open_file_layer(8, state, VecDeque::new()));
+    temporary
+        .apply_document(DocumentEvent::Snapshot(document), state)
+        .unwrap();
+    temporary.documents.text_for_view(pane).unwrap();
+    assert!(
+        temporary
+            .restart_client_notice(state, Some(&temporary.workspace_view(state)))
+            .is_some()
+    );
+}
+
+#[test]
 fn restoring_a_closed_document_layer_returns_to_its_page() {
     let mut workbench = Workbench {
         panes: Some(DocumentPanes::new(1, 7)),

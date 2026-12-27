@@ -5,7 +5,7 @@ use zess_error::ErrorReport;
 use zess_protocol::{ClientMessage, ServerMessage, SessionStatus};
 
 use crate::{
-    ClientConnection, ClientUiState, Clipboard, ConnectionFactory, RemoteStateCache,
+    ClientConnection, ClientExit, ClientUiState, Clipboard, RemoteStateCache,
     client_commands::ReplayAfter,
     client_connection::{AttachMetadata, ClientSnapshot, SnapshotSource, StateUpdate},
     terminal_frame::sanitize,
@@ -25,7 +25,7 @@ impl<C: Clipboard> ClientSession<C> {
         screen: &ClientScreen,
         ui: &mut ClientUiState,
         opening_files: bool,
-    ) -> Result<ControlFlow<Option<Box<dyn ConnectionFactory>>, ClientConnection>> {
+    ) -> Result<ControlFlow<ClientExit, ClientConnection>> {
         let (mut connection, messages) = connection.poll(ui)?;
         for message in messages {
             let Some(message) = screen.focus.filter_message(message) else {
@@ -127,6 +127,15 @@ impl<C: Clipboard> ClientSession<C> {
                         )?);
                     }
                 }
+                ServerMessage::RestartReady { plan } => {
+                    return Ok(ControlFlow::Break(
+                        self.detach.restart_ready(plan, connection)?,
+                    ));
+                }
+                ServerMessage::RestartDenied { reason } => {
+                    self.detach.restart_denied()?;
+                    ui.show_error(ErrorReport::message(reason));
+                }
                 ServerMessage::Detached { disposition } => {
                     return Ok(ControlFlow::Break(
                         self.detach.complete(disposition, &mut connection)?,
@@ -152,7 +161,7 @@ impl<C: Clipboard> ClientSession<C> {
                 }
                 ServerMessage::Exited => {
                     connection.wait_for_server_exit()?;
-                    return Ok(ControlFlow::Break(None));
+                    return Ok(ControlFlow::Break(ClientExit::Quit));
                 }
                 ServerMessage::Status { .. } => anyhow::bail!("unexpected server status response"),
             }
@@ -313,7 +322,8 @@ impl<C: Clipboard> ClientSession<C> {
         }) {
             self.effects.push_back(workbench::Effect::IndexWriteFailed);
         }
-        self.workbench.synchronize(&next_state.state);
+        self.effects
+            .extend(self.workbench.synchronize(&next_state.state));
         self.remote = Some(next_state);
     }
 }

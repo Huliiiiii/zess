@@ -178,6 +178,10 @@ impl Workbench {
         Some(&mut layer.events)
     }
 
+    pub(crate) fn has_pending_file_input(&self) -> bool {
+        matches!(&self.fullscreen, Some(Fullscreen::File(layer)) if layer.waiting_edit.is_some() || !layer.events.is_empty())
+    }
+
     pub(crate) fn next_file_input(&mut self) -> Option<DeferredInput> {
         let Fullscreen::File(layer) = self.fullscreen.as_mut()? else {
             return None;

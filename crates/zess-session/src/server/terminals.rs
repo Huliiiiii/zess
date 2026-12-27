@@ -15,7 +15,7 @@ pub(super) struct Terminal {
 
 pub(super) struct Terminals {
     clients: HashMap<String, Terminal>,
-    last_workspace_view: Option<WorkspaceView>,
+    last_workspace_client: Option<String>,
     next_context_epoch: u64,
     binding_revision: (u64, u64),
 }
@@ -24,7 +24,7 @@ impl Terminals {
     pub(super) fn new(session: &Session, context_epoch: u64) -> Self {
         Self {
             clients: HashMap::new(),
-            last_workspace_view: None,
+            last_workspace_client: None,
             next_context_epoch: context_epoch,
             binding_revision: session.binding_revision(),
         }
@@ -34,6 +34,28 @@ impl Terminals {
         self.clients.get_mut(client)
     }
 
+    pub(super) fn draft_owners(&self) -> impl Iterator<Item = &str> {
+        self.clients.iter().filter_map(|(client, terminal)| {
+            terminal.workspace_view.as_ref()?.draft.as_ref()?;
+            Some(client.as_str())
+        })
+    }
+
+    fn inherit_workspace_view(&mut self, previous: &str) -> Option<WorkspaceView> {
+        let view = self.clients.get_mut(previous)?.workspace_view.as_mut()?;
+        // Layouts can be copied, but only the terminal resuming the draft owns it.
+        let draft = view.draft.take();
+        let mut restored = view.clone();
+        restored.draft = draft;
+        if let Some(layer) = restored.page_document.take() {
+            if let Some(panes) = &mut restored.text_panes {
+                panes.replace_buffer(layer.buffer_id, layer.previous.buffer_id);
+            }
+            restored.page_document_position = None;
+        }
+        Some(restored)
+    }
+
     pub(super) fn attach(
         &mut self,
         session: &mut Session,
@@ -41,20 +63,13 @@ impl Terminals {
         server_instance: &ServerInstanceId,
         another_attached: bool,
     ) -> &mut Terminal {
+        let previous = self.last_workspace_client.take();
+        let workspace_view = if another_attached || self.clients.contains_key(client) {
+            None
+        } else {
+            previous.and_then(|owner| self.inherit_workspace_view(&owner))
+        };
         self.clients.entry(client.to_owned()).or_insert_with(|| {
-            let mut workspace_view = if another_attached {
-                None
-            } else {
-                self.last_workspace_view.clone()
-            };
-            if let Some(view) = &mut workspace_view
-                && let Some(layer) = view.page_document.take()
-            {
-                if let Some(panes) = &mut view.text_panes {
-                    panes.replace_buffer(layer.buffer_id, layer.previous.buffer_id);
-                }
-                view.page_document_position = None;
-            }
             let restore_buffer = workspace_view
                 .as_ref()
                 .and_then(|view| view.text_panes.as_ref())
@@ -91,8 +106,10 @@ impl Terminals {
         connection.detach_resources(session, workspace_view, |id| {
             operations.retains_page_document(id)
         });
-        if !remaining.iter().any(|other| other.role.attached()) {
-            self.last_workspace_view = workspace_view.cloned();
+        if !matches!(connection.role, ConnectionRole::RestartingClient { .. })
+            && !remaining.iter().any(|other| other.role.attached())
+        {
+            self.last_workspace_client = Some(client.clone());
         }
         true
     }

@@ -3,6 +3,7 @@ mod code_actions;
 mod command_order;
 mod document_reload;
 mod page_yank;
+mod restart;
 mod theme_preview;
 mod workspace_view;
 
@@ -619,8 +620,9 @@ fn session_manager_accepts_quit_and_keeps_ordinary_keys_local() {
         mouse: false,
     };
     run_client(
-        Box::new(ScriptedFactory(VecDeque::from([stream]))),
+        ClientConnection::disconnected(Box::new(ScriptedFactory(VecDeque::from([stream])))),
         "client",
+        None,
         &[],
         &mut terminal,
         &mut UnusedClipboard,
@@ -839,8 +841,9 @@ fn a_large_snapshot_can_finish_attaching_while_data_keeps_arriving() {
         mouse: false,
     };
     run_client(
-        Box::new(ScriptedFactory(VecDeque::from([stream]))),
+        ClientConnection::disconnected(Box::new(ScriptedFactory(VecDeque::from([stream])))),
         "client",
+        None,
         &[],
         &mut terminal,
         &mut UnusedClipboard,
@@ -1006,8 +1009,9 @@ fn quitting_the_last_pane_exits_with_a_clean_hidden_buffer() {
         mouse: false,
     };
     run_client(
-        Box::new(factory),
+        ClientConnection::disconnected(Box::new(factory)),
         "client",
+        None,
         &[],
         &mut terminal,
         &mut UnusedClipboard,
@@ -1067,8 +1071,9 @@ fn an_unknown_workspace_action_is_submitted_again() {
         mouse: false,
     };
     run_client(
-        Box::new(factory),
+        ClientConnection::disconnected(Box::new(factory)),
         "client",
+        None,
         &[],
         &mut terminal,
         &mut UnusedClipboard,
@@ -1147,8 +1152,9 @@ fn resynchronization_restores_the_workspace_before_quitting() {
         mouse: false,
     };
     run_client(
-        Box::new(factory),
+        ClientConnection::disconnected(Box::new(factory)),
         "client",
+        None,
         &[],
         &mut terminal,
         &mut UnusedClipboard,

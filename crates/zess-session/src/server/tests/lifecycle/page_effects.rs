@@ -136,6 +136,26 @@ impl Client {
         });
     }
 
+    fn request_file_layer(&mut self, path: &str) -> PageId {
+        let page_id = PageId {
+            context_epoch: self.epoch,
+            sequence: 1,
+        };
+        let input = self.subscribe(1, page_id, "files", path);
+        self.command(
+            1,
+            CommandAction::Invoke {
+                target: CommandTarget::Page {
+                    subscription_id: 1,
+                    input,
+                },
+                name: "files.edit-layer".into(),
+                argument: json!({}),
+            },
+        );
+        page_id
+    }
+
     fn result(&mut self, id: u64) -> OperationResult {
         loop {
             if let ServerMessage::CommandResult {
@@ -1301,27 +1321,102 @@ fn a_files_edit_publishes_the_modified_model_before_its_result() {
 }
 
 #[test]
+fn a_restarted_client_recovers_its_private_unsaved_fullscreen_document() {
+    use zess_protocol::document::{DocumentEvent, DocumentRequest};
+    use zess_protocol::workspace_view::DocumentPanes;
+
+    let server = Server::start("keep");
+    let path = server.root.join("note.txt");
+    fs::write(&path, "original").unwrap();
+    let (mut client, initial) = Client::attach(&server, "editor");
+    client.request_file_layer("note.txt");
+    let OperationResult::Completed {
+        outcome:
+            CommandOutcome::PageApplied {
+                document: Some(document),
+                ..
+            },
+        ..
+    } = client.result(1)
+    else {
+        panic!("the files page should open a private document");
+    };
+    assert!(document.fullscreen);
+    let buffer_id = document.buffer_id;
+    documents::first_insert(&mut client.stream, &mut client.reader, buffer_id, "edited ");
+    let previous = DocumentPane {
+        view_id: initial.focused_view.unwrap(),
+        buffer_id: initial.workspace.current.unwrap(),
+    };
+    let layer = DocumentLayer {
+        buffer_id,
+        previous,
+    };
+    client.send(&ClientMessage::SaveWorkspaceView {
+        view: WorkspaceView {
+            page_document: Some(layer),
+            text_panes: Some(DocumentPanes::new(previous.view_id, buffer_id)),
+            ..WorkspaceView::default()
+        },
+    });
+    while !matches!(
+        receive(&mut client.reader),
+        ServerMessage::WorkspaceViewSaved
+    ) {}
+    client.send(&ClientMessage::ResultAck {
+        request_id: RequestId(1),
+        server_instance: client.instance.clone(),
+    });
+    client.send(&ClientMessage::Restart {
+        target: RestartTarget::Client,
+        expected_session: client.session.clone(),
+        expected_instance: client.instance.clone(),
+    });
+    loop {
+        match receive(&mut client.reader) {
+            ServerMessage::RestartReady {
+                plan: RestartPlan::Client,
+            } => break,
+            ServerMessage::RestartDenied { reason } => panic!("{reason}"),
+            _ => {}
+        }
+    }
+    assert_eq!(client.reader.read(&mut [0]).unwrap(), 0);
+
+    let (mut peer, _) = Client::attach(&server, "peer");
+    peer.send(&ClientMessage::Document(DocumentRequest::Read {
+        buffer_id,
+    }));
+    assert!(matches!(
+        documents::event(&mut peer.reader),
+        DocumentEvent::Failed { buffer_id: id, sequence: 0, .. } if id == buffer_id
+    ));
+    let resumed = server.attach(
+        "editor",
+        AttachOptions {
+            expected_session: Some(client.session),
+            initial_documents: true,
+            ..AttachOptions::default()
+        },
+    );
+    assert_eq!(resumed.workspace_view.unwrap().page_document, Some(layer));
+    let restored = resumed
+        .documents
+        .iter()
+        .find(|doc| doc.buffer_id == buffer_id)
+        .unwrap();
+    assert_eq!(restored.text, "edited original");
+    assert!(restored.modified);
+    assert_eq!(fs::read_to_string(path).unwrap(), "original");
+}
+
+#[test]
 fn a_page_document_survives_lost_delivery_until_its_result_is_acknowledged() {
     for save_view in [false, true] {
         let server = Server::start("keep");
         fs::write(server.root.join("note.txt"), "page document\n").unwrap();
         let (mut first, initial) = Client::attach(&server, "client");
-        let page_id = PageId {
-            context_epoch: first.epoch,
-            sequence: 1,
-        };
-        let input = first.subscribe(1, page_id, "files", "note.txt");
-        first.command(
-            1,
-            CommandAction::Invoke {
-                target: CommandTarget::Page {
-                    subscription_id: 1,
-                    input,
-                },
-                name: "files.edit-layer".into(),
-                argument: json!({}),
-            },
-        );
+        let page_id = first.request_file_layer("note.txt");
         first.detach(); // Discard the original result without reading its document or acknowledging it.
 
         let (mut other, _) = Client::attach(&server, "other terminal");

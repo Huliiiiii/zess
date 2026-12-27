@@ -18,6 +18,7 @@ use crate::server::{DaemonStartup, STARTUP_NOTIFY_ARG, SessionTarget};
 
 mod cli;
 mod remote;
+mod restart;
 pub mod server;
 mod session_manager;
 
@@ -31,12 +32,37 @@ enum LocalSessionTarget {
         endpoint: SocketPath,
         id: zess_protocol::SessionId,
     },
+    Resume {
+        endpoint: SocketPath,
+        id: zess_protocol::SessionId,
+    },
+    Create {
+        endpoint: SocketPath,
+        workspace: PathBuf,
+        name: Option<String>,
+        config: Option<PathBuf>,
+    },
+}
+
+impl LocalSessionTarget {
+    fn connected_endpoint(&self) -> Result<&SocketPath> {
+        match self {
+            Self::Session { endpoint, .. }
+            | Self::Resume { endpoint, .. }
+            | Self::Create { endpoint, .. } => Ok(endpoint),
+            Self::Workspace {
+                connected_endpoint, ..
+            } => connected_endpoint
+                .as_ref()
+                .context("missing endpoint for attached session"),
+        }
+    }
 }
 
 struct SessionConnectionFactory {
     manager: server::SessionManager,
     target: LocalSessionTarget,
-    config: Option<PathBuf>,
+    entry: restart::Entry,
 }
 
 impl From<&server::SessionInfo> for SessionReplacement {
@@ -76,6 +102,17 @@ fn confirm_replacement(
 }
 
 impl zess_terminal::ConnectionFactory for SessionConnectionFactory {
+    fn prepare_restart(
+        &self,
+        session: &zess_protocol::SessionId,
+        client_id: &str,
+    ) -> Result<zess_terminal::RestartLauncher> {
+        restart::Route::Local {
+            endpoint: self.target.connected_endpoint()?.as_path().to_owned(),
+        }
+        .prepare(&self.entry, session, client_id)
+    }
+
     fn show_initial_progress(&self) -> bool {
         false
     }
@@ -88,19 +125,14 @@ impl zess_terminal::ConnectionFactory for SessionConnectionFactory {
             .manager
             .clone()
             .with_cancellation(context.cancellation().clone());
-        let config = self.config.as_deref();
+        let config = self.entry.config.as_deref();
         let confirm =
             |info: &server::SessionInfo| confirm_replacement("local", context, &info.into());
         let (stream, session_id) = if let Some(id) = context.session_id() {
-            let endpoint = match &self.target {
-                LocalSessionTarget::Session { endpoint, .. } => endpoint,
-                LocalSessionTarget::Workspace {
-                    connected_endpoint, ..
-                } => connected_endpoint
-                    .as_ref()
-                    .context("missing endpoint for attached session")
-                    .map_err(ConnectionError::non_retryable)?,
-            };
+            let endpoint = self
+                .target
+                .connected_endpoint()
+                .map_err(ConnectionError::non_retryable)?;
             (
                 manager
                     .connect(endpoint)
@@ -109,6 +141,23 @@ impl zess_terminal::ConnectionFactory for SessionConnectionFactory {
             )
         } else {
             match &mut self.target {
+                LocalSessionTarget::Resume { endpoint, id } => (
+                    manager
+                        .connect(endpoint)
+                        .map_err(ConnectionError::retryable)?,
+                    id.clone(),
+                ),
+                LocalSessionTarget::Create {
+                    endpoint,
+                    workspace,
+                    name,
+                    config,
+                } => {
+                    let (stream, info) = manager
+                        .start_pending(workspace, endpoint, config.as_deref(), &[], name.as_deref())
+                        .map_err(|error| error.context(restart::SESSION_STOPPED))?;
+                    (stream, info.session_id)
+                }
                 LocalSessionTarget::Session { endpoint, id } => {
                     let target = SessionTarget::Instance {
                         endpoint: endpoint.clone(),
@@ -186,25 +235,34 @@ fn connect_remote(
     selection: remote::RemoteSelection,
     files: &[PathBuf],
 ) -> Result<()> {
-    let config = match &selection {
-        remote::RemoteSelection::Workspace { config, .. }
-        | remote::RemoteSelection::NewSession { config, .. } => config.clone(),
-        remote::RemoteSelection::Session(_) => None,
-    };
-    let ipc = Arc::new(NativeLocalIpc);
-    let program = NativePlatform.current_exe()?;
-    let factory = remote
-        .clone()
-        .connection_factory(selection, ipc.clone(), program.clone());
-    let launcher = session_manager::Launcher::local(
-        server::SessionManager::native(),
-        NativePlatform
+    let entry = restart::Entry {
+        workspace: NativePlatform
             .current_dir()
             .unwrap_or_else(|_| PathBuf::from(".")),
-        default_config(&NativeFileSystem, &NativePlatform),
-    )
-    .with_remote(remote, config, ipc, program);
+        config: default_config(&NativeFileSystem, &NativePlatform),
+        return_to: restart::ReturnTo::Shell,
+    };
+    let launcher = session_manager::Launcher::local(server::SessionManager::native(), entry);
+    let factory = remote_session(remote, selection, &launcher)?;
     zess_terminal::run_with_session_menu(Box::new(factory), files, &launcher)
+}
+
+fn remote_session(
+    remote: remote::RemoteOptions,
+    selection: remote::RemoteSelection,
+    launcher: &session_manager::Launcher,
+) -> Result<remote::RemoteConnectionFactory> {
+    let config = selection.config().map(str::to_owned);
+    let ipc = Arc::new(NativeLocalIpc);
+    let program = NativePlatform.installed_executable()?;
+    let factory = remote.clone().connection_factory(
+        selection,
+        ipc.clone(),
+        program.clone(),
+        launcher.entry.clone(),
+    );
+    launcher.add_remote(remote, config, ipc, program);
+    Ok(factory)
 }
 
 fn serve_editor(
@@ -663,8 +721,12 @@ fn run_editor(mut args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         return Ok(());
     }
 
-    let launcher =
-        session_manager::Launcher::local(manager.clone(), workspace.clone(), config.clone());
+    let entry = restart::Entry {
+        workspace: workspace.clone(),
+        config,
+        return_to: restart::ReturnTo::Shell,
+    };
+    let launcher = session_manager::Launcher::local(manager.clone(), entry.clone());
     let target = local_editor_target(
         &manager,
         &mode,
@@ -687,7 +749,7 @@ fn run_editor(mut args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         Box::new(SessionConnectionFactory {
             manager,
             target,
-            config,
+            entry,
         }),
         &files,
         &launcher,
@@ -781,7 +843,14 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
                 None => NativePlatform.current_dir()?,
             };
             let config = local_config(config, &Mode::Manager)?;
-            session_manager::run(server::SessionManager::native(), &workspace, config)
+            let entry = restart::Entry {
+                workspace,
+                config,
+                return_to: restart::ReturnTo::SessionManager,
+            };
+            let launcher =
+                session_manager::Launcher::local(server::SessionManager::native(), entry);
+            session_manager::run(&launcher, None)
         }
         Command::Editor(args) => run_editor(args, startup),
     }
@@ -811,6 +880,8 @@ pub fn run() -> Result<()> {
         cfg!(any(target_os = "linux", windows)),
         "Zess supports Linux and Windows"
     );
+    // Capture the installation path before the client or an SSH proxy can outlive an upgrade.
+    let _ = NativePlatform.installed_executable();
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     if first.as_deref() == Some(std::ffi::OsStr::new("--git-editor")) {
@@ -836,6 +907,12 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
         std::process::exit(1);
+    }
+    if initial.first().is_some_and(|arg| arg == restart::COMMAND) {
+        let [_, request, plan] = initial.as_slice() else {
+            bail!("expected the terminal restart request and the server plan");
+        };
+        return restart::resume(request, plan);
     }
     let mut startup = if initial.first().is_some_and(|arg| arg == "server")
         && initial.get(1).is_some_and(|arg| arg == STARTUP_NOTIFY_ARG)

@@ -7,10 +7,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use zess_ipc::{Interest, Listener, LocalIpc, ReadEvents, Readiness, SocketPath, Stream, framing};
 use zess_platform::{NativePlatform, Platform};
+use zess_plugin::RestartTarget;
 use zess_protocol::{
     ClientMessage, CommandAction, CommandOutcome, CommandTarget, MAX_INPUT_BYTES,
-    MAX_MESSAGE_BYTES, OperationResult, RequestId, ServerInstanceId, ServerMessage, SessionDelta,
-    SessionId, SessionSnapshot, VersionInfo, resource::ResourceCacheInvalidation,
+    MAX_MESSAGE_BYTES, OperationResult, RequestId, RestartPlan, ServerInstanceId, ServerMessage,
+    SessionDelta, SessionId, SessionSnapshot, VersionInfo, resource::ResourceCacheInvalidation,
     workspace_view::WorkspaceView,
 };
 
@@ -38,6 +39,10 @@ enum ConnectionRole {
     ConfirmingAttach {
         client: String,
     },
+    RestartingClient {
+        client: String,
+        deadline: Instant,
+    },
     Closing {
         client: Option<String>,
         deadline: Instant,
@@ -54,7 +59,9 @@ impl ConnectionRole {
 
     const fn client(&self) -> Option<&String> {
         match self {
-            Self::Attached { client } | Self::ConfirmingAttach { client } => Some(client),
+            Self::Attached { client }
+            | Self::ConfirmingAttach { client }
+            | Self::RestartingClient { client, .. } => Some(client),
             Self::Closing { client, .. } => client.as_ref(),
             Self::Unidentified { .. } | Self::AwaitHello { .. } => None,
         }
@@ -65,7 +72,10 @@ impl ConnectionRole {
     }
 
     const fn receives_messages(&self) -> bool {
-        !matches!(self, Self::Closing { .. } | Self::ConfirmingAttach { .. })
+        matches!(
+            self,
+            Self::AwaitHello { .. } | Self::Unidentified { .. } | Self::Attached { .. }
+        )
     }
 }
 
@@ -720,7 +730,8 @@ impl SessionServer {
                 | ConnectionRole::AwaitHello { accepted } => {
                     accepted.elapsed() > Duration::from_secs(5)
                 }
-                ConnectionRole::Closing { deadline, .. } => {
+                ConnectionRole::Closing { deadline, .. }
+                | ConnectionRole::RestartingClient { deadline, .. } => {
                     connection.output.is_empty() || Instant::now() >= deadline
                 }
                 ConnectionRole::Attached { .. } | ConnectionRole::ConfirmingAttach { .. } => false,
@@ -780,6 +791,18 @@ impl SessionServer {
                 let client = client.clone();
                 self.session.select_client(&client, None);
                 match message {
+                    ClientMessage::Restart {
+                        target,
+                        expected_session,
+                        expected_instance,
+                    } => self.restart(
+                        connection,
+                        &client,
+                        has_attached_connection(earlier, later),
+                        target,
+                        &expected_session,
+                        &expected_instance,
+                    ),
                     ClientMessage::Command {
                         request_id,
                         server_instance: expected,
@@ -803,10 +826,102 @@ impl SessionServer {
                     ),
                 }
             }
-            ConnectionRole::ConfirmingAttach { .. } | ConnectionRole::Closing { .. } => {
-                Ok(MessageOutcome::Disconnect)
+            ConnectionRole::ConfirmingAttach { .. }
+            | ConnectionRole::RestartingClient { .. }
+            | ConnectionRole::Closing { .. } => Ok(MessageOutcome::Disconnect),
+        }
+    }
+
+    fn restart(
+        &mut self,
+        connection: &mut Connection,
+        client: &str,
+        another_attached: bool,
+        target: RestartTarget,
+        expected_session: &SessionId,
+        expected_instance: &ServerInstanceId,
+    ) -> Result<MessageOutcome> {
+        let plan = self.restart_plan(
+            client,
+            another_attached,
+            target,
+            expected_session,
+            expected_instance,
+        );
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(reason) => {
+                connection.send(&ServerMessage::RestartDenied {
+                    reason: reason.into(),
+                })?;
+                return Ok(MessageOutcome::Handled);
+            }
+        };
+        connection.send(&ServerMessage::RestartReady { plan })?;
+        match target {
+            RestartTarget::Client => {
+                connection.role = ConnectionRole::RestartingClient {
+                    client: client.to_owned(),
+                    deadline: Instant::now() + DRAIN_TIMEOUT,
+                };
+                // The new process keeps its terminal identity but starts both sequences at one.
+                self.operations.reset_client(client);
+                self.document_operations.reset_client(client);
+            }
+            RestartTarget::Session => {
+                connection.close_after_flush();
+                self.start_draining();
             }
         }
+        Ok(MessageOutcome::EndBatch)
+    }
+
+    fn restart_plan(
+        &self,
+        client: &str,
+        another_attached: bool,
+        target: RestartTarget,
+        expected_session: &SessionId,
+        expected_instance: &ServerInstanceId,
+    ) -> Result<RestartPlan, &'static str> {
+        if expected_session != &self.published.session_id
+            || expected_instance != &self.published.server_instance
+        {
+            return Err("Cannot restart because the session or server instance changed");
+        }
+        if target == RestartTarget::Session && another_attached {
+            return Err("Detach the other terminals before restarting the session");
+        }
+        if self.operations.blocks_restart(client, target) {
+            return Err("Wait for command results to be confirmed before restarting");
+        }
+        if self.document_operations.blocks_restart(client, target) {
+            return Err("Wait for Git staging to finish before restarting");
+        }
+        if target == RestartTarget::Client {
+            return Ok(RestartPlan::Client);
+        }
+        if self.session.modified() {
+            return Err("Save or discard unsaved changes before restarting the session");
+        }
+        if self.terminals.draft_owners().any(|owner| owner != client) {
+            return Err("Another terminal has an unsaved input draft in this session");
+        }
+        if self.terminals.draft_owners().any(|owner| owner == client) {
+            return Err("Finish or cancel the input draft before restarting the session");
+        }
+        let workspace = self.session.workspace();
+        let config = self.session.config_path();
+        if workspace.to_str().is_none() || config.is_some_and(|path| path.to_str().is_none()) {
+            return Err(
+                "Cannot restart because the workspace or configuration path is not valid UTF-8",
+            );
+        }
+        Ok(RestartPlan::Session {
+            workspace: workspace.to_owned(),
+            name: self.session.name().map(str::to_owned),
+            config: config.map(std::path::Path::to_owned),
+        })
     }
 
     fn handle_initial_message(

@@ -959,6 +959,10 @@ impl Session {
         &self.workspace
     }
 
+    pub(crate) fn config_path(&self) -> Option<&Path> {
+        self.config.as_deref()
+    }
+
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }

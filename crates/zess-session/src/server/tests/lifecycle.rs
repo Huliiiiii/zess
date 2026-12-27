@@ -1,5 +1,6 @@
 mod documents;
 mod page_effects;
+mod restart;
 
 use super::*;
 use zess_protocol::ClientExitDisposition;

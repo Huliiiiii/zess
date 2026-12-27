@@ -22,14 +22,15 @@ use zess_terminal::{
 use crate::{
     LocalSessionTarget, SessionConnectionFactory,
     remote::RemoteOptions,
+    restart::Entry,
     server::{SessionInfo, SessionManager, SessionTarget},
 };
 
 const LOCAL: &str = "local";
 
 #[derive(Hash, Serialize, Deserialize)]
-struct RemoteRoute {
-    host: String,
+pub(crate) struct RemoteRoute {
+    pub(crate) host: String,
     user: Option<String>,
     port: Option<u16>,
     identity_file: Option<PathBuf>,
@@ -57,7 +58,7 @@ impl RemoteRoute {
         format!("ssh-{:016x}", hash.finish())
     }
 
-    fn into_target(self) -> SshTarget {
+    pub(crate) fn into_target(self) -> SshTarget {
         let mut target = SshTarget::new(self.host);
         target.user = self.user;
         target.port = self.port;
@@ -146,10 +147,10 @@ impl Target {
         }
     }
 
-    fn attach(&self, session: &SessionInfo) -> Box<dyn ConnectionFactory> {
+    fn attach(&self, session: &SessionInfo, entry: Entry) -> Box<dyn ConnectionFactory> {
         match self {
-            Self::Local { manager, config } => Box::new(SessionConnectionFactory {
-                config: config.clone(),
+            Self::Local { manager, .. } => Box::new(SessionConnectionFactory {
+                entry,
                 manager: manager.clone(),
                 target: LocalSessionTarget::Session {
                     endpoint: SocketPath::from(PathBuf::from(&session.endpoint)),
@@ -166,6 +167,7 @@ impl Target {
                 config.clone(),
                 ipc.clone(),
                 program.clone(),
+                entry,
             )),
         }
     }
@@ -447,7 +449,7 @@ enum State {
 struct SessionList {
     targets: Arc<Mutex<BTreeMap<String, Target>>>,
     sources: BTreeMap<String, Source>,
-    local_workspace: PathBuf,
+    entry: Entry,
     workspace: PathBuf,
     current: Option<(String, SessionId)>,
     current_source: String,
@@ -459,7 +461,7 @@ struct SessionList {
 impl SessionList {
     fn new(
         targets: Arc<Mutex<BTreeMap<String, Target>>>,
-        local_workspace: PathBuf,
+        entry: Entry,
         workspace: PathBuf,
         session: Option<&SessionId>,
         current_source: String,
@@ -477,7 +479,7 @@ impl SessionList {
         let mut list = Self {
             targets,
             sources,
-            local_workspace,
+            entry,
             workspace,
             current: session.map(|session| (current_source.clone(), session.clone())),
             current_source,
@@ -664,7 +666,7 @@ impl SessionMenu for SessionList {
                 let default = if source == self.current_source {
                     self.workspace.clone()
                 } else if source == LOCAL {
-                    self.local_workspace.clone()
+                    self.entry.workspace.clone()
                 } else {
                     PathBuf::from(".")
                 };
@@ -700,7 +702,9 @@ impl SessionMenu for SessionList {
                 };
                 if matches!(command, SessionMenuCommand::Attach) {
                     if !self.is_current(key, &session.session_id) {
-                        return Ok(SessionMenuAction::Switch(source.target.attach(session)));
+                        return Ok(SessionMenuAction::Switch(
+                            source.target.attach(session, self.entry.clone()),
+                        ));
                     }
                     return Ok(SessionMenuAction::Continue);
                 }
@@ -754,29 +758,28 @@ impl SessionMenu for SessionList {
 
 pub(crate) struct Launcher {
     targets: Arc<Mutex<BTreeMap<String, Target>>>,
-    local_workspace: PathBuf,
+    pub(crate) entry: Entry,
 }
 
 impl Launcher {
-    pub(crate) fn local(
-        manager: SessionManager,
-        workspace: PathBuf,
-        config: Option<PathBuf>,
-    ) -> Self {
-        let local = Target::Local { manager, config };
+    pub(crate) fn local(manager: SessionManager, entry: Entry) -> Self {
+        let local = Target::Local {
+            manager,
+            config: entry.config.clone(),
+        };
         Self {
             targets: Arc::new(Mutex::new(BTreeMap::from([(LOCAL.to_owned(), local)]))),
-            local_workspace: workspace,
+            entry,
         }
     }
 
-    pub(crate) fn with_remote(
-        self,
+    pub(crate) fn add_remote(
+        &self,
         options: RemoteOptions,
         config: Option<String>,
         ipc: Arc<dyn LocalIpc>,
         program: PathBuf,
-    ) -> Self {
+    ) {
         let key = remote_source(&options.target);
         let target = Target::Remote {
             options,
@@ -785,7 +788,6 @@ impl Launcher {
             program,
         };
         self.targets.lock().unwrap().insert(key, target);
-        self
     }
 
     fn list(
@@ -797,7 +799,7 @@ impl Launcher {
     ) -> Result<SessionList> {
         SessionList::new(
             self.targets.clone(),
-            self.local_workspace.clone(),
+            self.entry.clone(),
             workspace,
             session,
             source.unwrap_or(LOCAL).to_owned(),
@@ -823,11 +825,8 @@ impl SessionMenuLauncher for Launcher {
     }
 }
 
-pub(crate) fn run(
-    manager: SessionManager,
-    workspace: &Path,
-    config: Option<PathBuf>,
-) -> Result<()> {
+pub(crate) fn run(launcher: &Launcher, mut attach_error: Option<anyhow::Error>) -> Result<()> {
+    let workspace = &launcher.entry.workspace;
     ensure!(
         stdin().is_terminal() && stdout().is_terminal(),
         "session manager requires an interactive terminal"
@@ -841,8 +840,6 @@ pub(crate) fn run(
             state.editor_options,
         )
     };
-    let launcher = Launcher::local(manager, workspace.to_path_buf(), config);
-    let mut attach_error: Option<anyhow::Error> = None;
     loop {
         let mut terminal = CrosstermTerminal::enter()?;
         let mut list =
@@ -862,6 +859,6 @@ pub(crate) fn run(
             return Ok(());
         };
         drop(terminal);
-        attach_error = zess_terminal::run_with_session_menu(factory, &[], &launcher).err();
+        attach_error = zess_terminal::run_with_session_menu(factory, &[], launcher).err();
     }
 }

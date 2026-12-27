@@ -9,7 +9,7 @@ use zess_filter::QueryKind;
 use zess_git::DiffSide;
 use zess_plugin::{
     BindingCatalog, CommandCount, HostRequest, KeyScopeId, ModeId, Navigation, OUTLINE,
-    PaneCommand, PreviewArea,
+    PaneCommand, PreviewArea, RestartTarget,
 };
 #[cfg(test)]
 use zess_protocol::resource::PageFilter;
@@ -96,6 +96,7 @@ pub(super) enum Effect {
     Notice(String),
     Error(zess_error::ErrorReport),
     OpenSessionManager,
+    Restart(RestartTarget),
 }
 
 pub(super) enum FileEdit {
@@ -857,7 +858,7 @@ impl Workbench {
         self.editor.close_external_prompt();
     }
 
-    pub(super) fn synchronize(&mut self, state: &SessionSnapshot) {
+    pub(super) fn synchronize(&mut self, state: &SessionSnapshot) -> Vec<Effect> {
         self.pages.set_workspace(state.workspace_root.clone());
         if let Some(git) = &mut self.git {
             git.pages.set_workspace(state.workspace_root.clone());
@@ -950,7 +951,19 @@ impl Workbench {
                 }
             }
         }
+        // A file read can finish before the session replaces the initial scratch view.
+        let effects = self.restore_loaded_views();
         self.reconcile_text_prompt(state);
+        effects
+    }
+
+    fn restored_page_pane(saved: &WorkspaceView, state: &SessionSnapshot) -> Option<DocumentPane> {
+        let layer = saved.page_document?;
+        (is_document(state, layer.buffer_id) && !is_workspace_document(state, layer.buffer_id))
+            .then_some(DocumentPane {
+                view_id: layer.previous.view_id,
+                buffer_id: layer.buffer_id,
+            })
     }
 
     pub(super) fn restore(&mut self, saved: &WorkspaceView, state: &SessionSnapshot) -> Result<()> {
@@ -959,18 +972,7 @@ impl Workbench {
         self.pages.restore_page_watermarks(&saved.page_watermarks);
         self.pages.take_requests();
         self.other_pages.clear();
-        self.fullscreen = saved
-            .page_document
-            .filter(|layer| {
-                is_document(state, layer.buffer_id)
-                    && !is_workspace_document(state, layer.buffer_id)
-            })
-            .map(|layer| {
-                Fullscreen::Page(DocumentPane {
-                    view_id: layer.previous.view_id,
-                    buffer_id: layer.buffer_id,
-                })
-            });
+        self.fullscreen = Self::restored_page_pane(saved, state).map(Fullscreen::Page);
         self.restore_stacks(saved, state)?;
         if let Some(layer) = &self.fullscreen {
             let pane = layer.pane();
@@ -1306,12 +1308,31 @@ impl Workbench {
         self.discarding_scratch.remove(&buffer_id);
     }
 
-    pub(super) fn leave_notice(&self, state: &SessionSnapshot) -> Option<String> {
-        if let Some(notice) = self
-            .documents
+    pub(super) fn restart_client_notice(
+        &self,
+        state: &SessionSnapshot,
+        saved: Option<&WorkspaceView>,
+    ) -> Option<String> {
+        // While synchronization is pending, defer the decision until the server confirms the view.
+        if let Some(Fullscreen::Page(pane)) = &self.fullscreen
+            && saved.is_none_or(|view| {
+                Self::restored_page_pane(view, state) == Some(*pane)
+                    && view.page_document_position.is_some()
+            })
+        {
+            return self.document_leave_notice();
+        }
+        self.leave_notice(state)
+    }
+
+    fn document_leave_notice(&self) -> Option<String> {
+        self.documents
             .closed_notice()
             .or_else(|| self.documents.conflict_notice())
-        {
+    }
+
+    pub(super) fn leave_notice(&self, state: &SessionSnapshot) -> Option<String> {
+        if let Some(notice) = self.document_leave_notice() {
             return Some(notice);
         }
         let layer = self.fullscreen.as_ref()?.pane();
@@ -1526,7 +1547,8 @@ impl Workbench {
             self.revalidate_git_document_comparison(buffer, state);
         }
         self.prune_saved_git_worktree_comparisons(state);
-        self.restore_document_positions(&mut effects)?;
+        effects.extend(self.restore_loaded_views());
+        self.restore_initial_lines()?;
         self.sync_project_edits()?;
         self.activate_git_project();
         self.finish_git_project_symbol(&mut effects);
@@ -1539,18 +1561,23 @@ impl Workbench {
         Ok(effects)
     }
 
-    fn restore_document_positions(&mut self, effects: &mut Vec<Effect>) -> Result<()> {
+    fn restore_loaded_views(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
         for ((buffer, view), position) in std::mem::take(&mut self.positions) {
-            if self.documents.contains(buffer) {
-                if let Err(error) = position.restore(&mut self.documents, buffer, view) {
-                    effects.push(Effect::Notice(format!(
-                        "Could not restore document position: {error}"
-                    )));
-                }
-            } else {
+            if !self.documents.contains(buffer) {
                 self.positions.insert((buffer, view), position);
+                continue;
+            }
+            if let Err(error) = position.restore(&mut self.documents, buffer, view) {
+                effects.push(Effect::Notice(format!(
+                    "Could not restore document position: {error}"
+                )));
             }
         }
+        effects
+    }
+
+    fn restore_initial_lines(&mut self) -> Result<()> {
         for ((buffer, view), line) in std::mem::take(&mut self.initial_lines) {
             if self.documents.contains(buffer) {
                 self.documents.edit(buffer, view, |doc| {
@@ -2490,7 +2517,10 @@ impl Workbench {
         let arg = match &argument["argument"] {
             Value::String(value) => Some(value.clone()),
             Value::Null => None,
-            _ if self.active_manager().is_some() || name.starts_with("stack.") => {
+            _ if self.active_manager().is_some()
+                || name.starts_with("stack.")
+                || RestartTarget::parse(name).is_some() =>
+            {
                 anyhow::bail!("expected a string command argument")
             }
             _ => None,
@@ -2513,6 +2543,14 @@ impl Workbench {
         if let Some(command) = WriteOrQuit::parse(name, arg)
             && self.write_or_quit(command, state, effects)?
         {
+            return Ok(());
+        }
+        if let Some(target) = RestartTarget::parse(name) {
+            ensure!(
+                arg.unwrap_or_default().is_empty(),
+                "{name} takes no argument"
+            );
+            effects.push(Effect::Restart(target));
             return Ok(());
         }
         if let Some(command) = PaneCommand::parse(name) {

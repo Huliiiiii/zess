@@ -87,6 +87,37 @@ pub(super) fn read_document(
     snapshot
 }
 
+pub(super) fn first_insert(
+    stream: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    buffer_id: u64,
+    insert: &str,
+) {
+    let document = read_document(stream, reader, buffer_id);
+    send(
+        stream,
+        DocumentRequest::Edit {
+            buffer_id,
+            sequence: 1,
+            base_version: document.version,
+            origin: None,
+            changes: vec![DocumentChange {
+                start: 0,
+                end: 0,
+                insert: insert.to_owned(),
+            }],
+        },
+    );
+    assert!(matches!(
+        event(reader),
+        DocumentEvent::Applied {
+            sequence: 1,
+            modified: true,
+            ..
+        }
+    ));
+}
+
 fn detach(mut stream: UnixStream, mut reader: BufReader<UnixStream>) {
     framing::write(&mut stream, &ClientMessage::Detach).unwrap();
     let mut trailing = String::new();

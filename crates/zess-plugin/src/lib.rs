@@ -32,6 +32,9 @@ pub use multi_buffer::{DocumentContent, MultiBuffer, MultiBufferPosition};
 mod project_edits;
 pub use project_edits::ProjectEditsCommand;
 
+mod restart;
+pub use restart::RestartTarget;
+
 mod outline;
 pub use outline::{OUTLINE, OutlineAction, outline_rows, outline_rows_with_paths};
 

@@ -134,6 +134,11 @@ pub enum ProxyOperation {
         workspace: String,
         config: Option<String>,
     },
+    RecreateAndAttach {
+        name: Option<String>,
+        workspace: String,
+        config: Option<String>,
+    },
     List,
     WorkspaceSessions {
         workspace: String,

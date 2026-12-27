@@ -20,23 +20,23 @@ impl WorkspaceViewSync {
         matches!(self, Self::Saved(saved) if saved == current)
     }
 
-    /// Returns true when the Session has confirmed the current positions.
+    /// Returns the current view only after the session has confirmed it.
     pub(crate) fn synchronize(
         &mut self,
         current: WorkspaceView,
         connection: &mut Connection,
-    ) -> Result<bool> {
+    ) -> Result<Option<WorkspaceView>> {
         if self.is_saved(&current) {
-            return Ok(true);
+            return Ok(Some(current));
         }
         if matches!(self, Self::Saving(_)) {
-            return Ok(false);
+            return Ok(None);
         }
         connection.send(&ClientMessage::SaveWorkspaceView {
             view: current.clone(),
         })?;
         *self = Self::Saving(current);
-        Ok(false)
+        Ok(None)
     }
 
     pub(crate) fn acknowledge(&mut self) -> Result<()> {

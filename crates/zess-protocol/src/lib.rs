@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use zess_ui::Span;
@@ -20,7 +21,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -1022,7 +1023,23 @@ pub enum ClientMessage {
         request_id: RequestId,
         server_instance: ServerInstanceId,
     },
+    Restart {
+        target: zess_plugin::RestartTarget,
+        expected_session: SessionId,
+        expected_instance: ServerInstanceId,
+    },
     Detach,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartPlan {
+    Client,
+    Session {
+        workspace: PathBuf,
+        name: Option<String>,
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1115,6 +1132,12 @@ pub enum ServerMessage {
         request_id: RequestId,
         server_instance: ServerInstanceId,
         result: OperationResult,
+    },
+    RestartReady {
+        plan: RestartPlan,
+    },
+    RestartDenied {
+        reason: String,
     },
     Detached {
         disposition: ClientExitDisposition,

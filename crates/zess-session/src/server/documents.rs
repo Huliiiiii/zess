@@ -209,6 +209,19 @@ pub(super) struct DocumentOperations {
 }
 
 impl DocumentOperations {
+    pub(super) fn blocks_restart(&self, client: &str, target: zess_plugin::RestartTarget) -> bool {
+        self.clients.iter().any(|(owner, receipts)| {
+            (owner == client || target == zess_plugin::RestartTarget::Session)
+                && receipts
+                    .values()
+                    .any(|receipt| matches!(receipt.outcome, Receipt::Staging { .. }))
+        })
+    }
+
+    pub(super) fn reset_client(&mut self, client: &str) {
+        self.clients.remove(client);
+    }
+
     fn prune(&mut self, session: &Session) {
         self.clients.retain(|_, receipts| {
             receipts.retain(|&id, receipt| {

@@ -108,9 +108,31 @@ pub enum RemoteSelection {
         config: Option<String>,
     },
     Session(String),
+    Resume {
+        id: SessionId,
+        config: Option<String>,
+    },
+    Recreate {
+        name: Option<String>,
+        workspace: String,
+        config: Option<String>,
+    },
+}
+
+impl RemoteSelection {
+    pub(super) fn config(&self) -> Option<&str> {
+        match self {
+            Self::Session(_) => None,
+            Self::Workspace { config, .. }
+            | Self::NewSession { config, .. }
+            | Self::Recreate { config, .. }
+            | Self::Resume { config, .. } => config.as_deref(),
+        }
+    }
 }
 
 pub struct RemoteConnectionFactory {
+    entry: crate::restart::Entry,
     options: RemoteOptions,
     selection: RemoteSelection,
     selected_session: Option<SessionInfo>,
@@ -174,43 +196,60 @@ impl RemoteConnectionFactory {
     }
 
     fn proxy_operation(&self, pinned_session: Option<&SessionId>) -> ProxyOperation {
-        if let Some(id) = pinned_session {
-            ProxyOperation::AttachSession {
-                session_id: id.0.clone(),
-                opening: None,
+        match (pinned_session, &self.selection) {
+            (Some(id), _) | (None, RemoteSelection::Resume { id, .. }) => {
+                ProxyOperation::AttachSession {
+                    session_id: id.0.clone(),
+                    opening: None,
+                }
             }
-        } else {
-            match &self.selection {
-                RemoteSelection::Session(selector) => ProxyOperation::AttachSession {
-                    session_id: selector.clone(),
-                    opening: Some(SessionOpening::BySelector),
+            (
+                None,
+                RemoteSelection::Recreate {
+                    name,
+                    workspace,
+                    config,
                 },
+            ) => ProxyOperation::RecreateAndAttach {
+                name: name.clone(),
+                workspace: workspace.clone(),
+                config: config.clone(),
+            },
+            (None, RemoteSelection::Session(selector)) => ProxyOperation::AttachSession {
+                session_id: selector.clone(),
+                opening: Some(SessionOpening::BySelector),
+            },
+            (
+                None,
                 RemoteSelection::NewSession {
                     name,
                     workspace,
                     config,
-                } => ProxyOperation::CreateAndAttach {
-                    name: name.clone(),
-                    workspace: workspace.clone(),
-                    config: config.clone(),
                 },
+            ) => ProxyOperation::CreateAndAttach {
+                name: name.clone(),
+                workspace: workspace.clone(),
+                config: config.clone(),
+            },
+            (
+                None,
                 RemoteSelection::Workspace {
                     workspace, config, ..
-                } => self.selected_session.as_ref().map_or_else(
-                    || ProxyOperation::Attach {
-                        workspace: workspace.clone(),
-                        files: Vec::new(),
+                },
+            ) => self.selected_session.as_ref().map_or_else(
+                || ProxyOperation::Attach {
+                    workspace: workspace.clone(),
+                    files: Vec::new(),
+                    config: config.clone(),
+                },
+                |selected| ProxyOperation::AttachSession {
+                    session_id: selected.session_id.0.clone(),
+                    opening: Some(SessionOpening::Selected {
+                        endpoint: selected.endpoint.clone(),
                         config: config.clone(),
-                    },
-                    |selected| ProxyOperation::AttachSession {
-                        session_id: selected.session_id.0.clone(),
-                        opening: Some(SessionOpening::Selected {
-                            endpoint: selected.endpoint.clone(),
-                            config: config.clone(),
-                        }),
-                    },
-                ),
-            }
+                    }),
+                },
+            ),
         }
     }
 }
@@ -333,7 +372,7 @@ impl ConnectionStream for RemoteStream {
 
     fn wait_for_server_exit(&mut self, timeout: Duration) -> Result<bool> {
         let deadline = Instant::now() + timeout;
-        // The remote bridge forwards Exited and Stopping only after the Session exits.
+        // The remote bridge waits for the session process before forwarding its final message.
         (|| -> Result<()> {
             self.connection.set_nonblocking(true)?;
             loop {
@@ -361,6 +400,18 @@ impl ConnectionStream for RemoteStream {
 }
 
 impl ConnectionFactory for RemoteConnectionFactory {
+    fn prepare_restart(
+        &self,
+        session: &SessionId,
+        client_id: &str,
+    ) -> Result<zess_terminal::RestartLauncher> {
+        crate::restart::Route::Remote {
+            route: crate::session_manager::RemoteRoute::from(&self.options.target),
+            config: self.selection.config().map(str::to_owned),
+        }
+        .prepare(&self.entry, session, client_id)
+    }
+
     fn display_target(&'_ self) -> &'_ str {
         &self.display
     }
@@ -424,6 +475,9 @@ impl ConnectionFactory for RemoteConnectionFactory {
         );
         let replaced_protocol = ready.replaced_protocol;
         let expected_session = pinned_session.or_else(|| {
+            if let RemoteSelection::Resume { id, .. } = &self.selection {
+                return Some(id);
+            }
             self.selected_session
                 .as_ref()
                 .filter(|_| replaced_protocol.is_none())
@@ -438,7 +492,10 @@ impl ConnectionFactory for RemoteConnectionFactory {
             .cancellation()
             .check()
             .map_err(ConnectionError::non_retryable)?;
-        if !matches!(self.selection, RemoteSelection::NewSession { .. }) {
+        if !matches!(
+            self.selection,
+            RemoteSelection::NewSession { .. } | RemoteSelection::Recreate { .. }
+        ) {
             self.session_id = Some(id.clone());
         }
         Ok(Box::new(RemoteStream {
@@ -481,11 +538,19 @@ impl RemoteOptions {
         selection: RemoteSelection,
         ipc: Arc<dyn LocalIpc>,
         program: PathBuf,
+        entry: crate::restart::Entry,
     ) -> RemoteConnectionFactory {
         let display = match &selection {
             RemoteSelection::Workspace { workspace, .. } => {
                 format!("{}:{workspace}", self.target.host)
             }
+            RemoteSelection::Resume { id, .. } => {
+                format!("{} (session {})", self.target.host, id.0)
+            }
+            RemoteSelection::Recreate { workspace, .. } => format!(
+                "{}:{workspace} (previous session stopped)",
+                self.target.host
+            ),
             RemoteSelection::Session(id) => format!("{} (session {id})", self.target.host),
             RemoteSelection::NewSession {
                 name, workspace, ..
@@ -493,6 +558,7 @@ impl RemoteOptions {
         };
         let menu_source = crate::session_manager::remote_source(&self.target);
         RemoteConnectionFactory {
+            entry,
             options: self,
             selection,
             ipc,
@@ -510,6 +576,7 @@ impl RemoteOptions {
         config: Option<String>,
         ipc: Arc<dyn LocalIpc>,
         program: PathBuf,
+        entry: crate::restart::Entry,
     ) -> RemoteConnectionFactory {
         let mut factory = self.connection_factory(
             RemoteSelection::Workspace {
@@ -519,6 +586,7 @@ impl RemoteOptions {
             },
             ipc,
             program,
+            entry,
         );
         factory.selected_session = Some(session.clone());
         factory
@@ -995,6 +1063,23 @@ fn prepare_proxy(
                 manager.create_named_for_attach(&name, &workspace, config.as_deref())?;
             return open_proxy_stream(manager, stream, info);
         }
+        ProxyOperation::RecreateAndAttach {
+            name,
+            workspace,
+            config,
+        } => {
+            let workspace = workspace_path(&workspace, filesystem, host)?;
+            let config = config.as_deref().map(Path::new);
+            let (stream, info) = if let Some(name) = name {
+                manager.create_named_for_attach(&name, &workspace, config)?
+            } else {
+                let endpoint = manager
+                    .endpoint_for_workspace(&workspace)
+                    .map_err(ConnectionError::retryable)?;
+                manager.start_pending(&workspace, &endpoint, config, &[], None)?
+            };
+            return open_proxy_stream(manager, stream, info);
+        }
         ProxyOperation::List | ProxyOperation::Status => manager
             .entries()
             .map(|sessions| ProxyResponse::Sessions { sessions }),
@@ -1113,6 +1198,9 @@ fn bridge(
                 zess_protocol::ServerMessage::Detached {
                     disposition: zess_protocol::ClientExitDisposition::Stopping
                 } | zess_protocol::ServerMessage::Exited
+                    | zess_protocol::ServerMessage::RestartReady {
+                        plan: zess_protocol::RestartPlan::Session { .. },
+                    }
             );
             if ending {
                 anyhow::ensure!(

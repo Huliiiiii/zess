@@ -166,8 +166,8 @@ impl Server {
         let ServerMessage::Attached {
             server_instance,
             context_epoch,
+            workspace_view,
             documents,
-            ..
         } = receive(&mut reader)
         else {
             panic!("the server should confirm the attachment");
@@ -188,6 +188,7 @@ impl Server {
             reader,
             server_instance,
             context_epoch,
+            workspace_view,
             documents,
             session_id,
             state_revision,
@@ -232,6 +233,7 @@ struct AttachedClient {
     reader: BufReader<UnixStream>,
     server_instance: ServerInstanceId,
     context_epoch: u64,
+    workspace_view: Option<WorkspaceView>,
     documents: Vec<zess_protocol::document::DocumentSnapshot>,
     session_id: SessionId,
     state_revision: u64,

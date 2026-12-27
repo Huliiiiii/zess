@@ -431,3 +431,53 @@ fn declining_replacement_keeps_a_protected_session_running() -> Result<()> {
     assert!(format!("{error:#}").contains("Restart of session protected cancelled"));
     Ok(())
 }
+
+#[test]
+fn bridge_withholds_session_restart_until_the_peer_exits_but_forwards_client_restart() -> Result<()>
+{
+    use zess_protocol::RestartPlan;
+
+    struct RunningPeer;
+
+    impl ProcessWait for RunningPeer {
+        fn wait(&self, _: Duration) -> io::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let endpoint = SocketPath::private(root.path().join("proxy"));
+    let listener = NativeLocalIpc.bind(&endpoint)?;
+    let forward = |plan| -> Result<_> {
+        let mut server = NativeLocalIpc.connect(&endpoint)?;
+        let stream = listener.accept_timeout(Duration::from_secs(2))?;
+        zess_remote::write_request(&mut server, &ServerMessage::RestartReady { plan })?;
+        server.shutdown(Shutdown::Write)?;
+        let mut output = Vec::new();
+        let result = bridge(
+            BufReader::new(io::empty()),
+            &mut output,
+            stream,
+            &RunningPeer,
+        );
+        Ok((result, output))
+    };
+
+    let (result, output) = forward(RestartPlan::Client)?;
+    result?;
+    assert!(matches!(
+        zess_remote::read_request(&mut output.as_slice())?,
+        ServerMessage::RestartReady {
+            plan: RestartPlan::Client
+        }
+    ));
+
+    let (result, output) = forward(RestartPlan::Session {
+        workspace: root.path().to_owned(),
+        name: None,
+        config: None,
+    })?;
+    assert!(result.is_err());
+    assert!(output.is_empty());
+    Ok(())
+}

@@ -173,7 +173,7 @@ impl SessionManager {
         if let Some(build_id) = self.development_build_id.get() {
             return Ok(build_id);
         }
-        let build_id = zess_build::development_version(&self.host.current_exe()?)?;
+        let build_id = zess_build::development_version(&self.host.helper_executable()?)?;
         Ok(self.development_build_id.get_or_init(|| build_id))
     }
 
@@ -582,7 +582,7 @@ impl SessionManager {
         let specification = DaemonSpec {
             program: self
                 .host
-                .current_exe()
+                .installed_executable()
                 .map_err(ConnectionError::retryable)?,
             args,
             cwd: Some(
@@ -719,7 +719,7 @@ impl SessionManager {
             .map_err(ConnectionError::into_cause)
     }
 
-    fn start_pending(
+    pub(crate) fn start_pending(
         &self,
         workspace: &Path,
         endpoint: &SocketPath,
