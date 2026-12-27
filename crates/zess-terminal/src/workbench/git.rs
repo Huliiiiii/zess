@@ -1443,15 +1443,10 @@ impl Workbench {
         state: &SessionSnapshot,
     ) {
         let Some(view_id) = view_id else {
-            self.finish_git_project_patch(PatchSource::Document(buffer_id), false);
             return;
         };
         let pane = DocumentPane { buffer_id, view_id };
-        if self.active_git_project() {
-            self.finish_git_project_patch(PatchSource::Document(pane.buffer_id), true);
-            return;
-        }
-        if self.active_document(state) != Some(pane) {
+        if self.active_git_project() || self.active_document(state) != Some(pane) {
             return;
         }
         if self.active_git_comparison() {

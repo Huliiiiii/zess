@@ -1425,6 +1425,10 @@ impl Workbench {
             }
             self.refresh_open_git_project(state);
             self.follow_git_filter(previous);
+            self.finish_git_project_patch(
+                git::PatchSource::Document(staged.buffer_id),
+                staged.advance_view.is_some(),
+            );
         }
         if let Some(buffer) = stage_failed {
             effects.push(Effect::IndexWriteFailed);

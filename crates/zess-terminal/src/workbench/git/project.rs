@@ -132,7 +132,7 @@ enum HunkJumpKind {
         origin: Option<JumpLocation>,
     },
     AwaitingPatch(PatchSource),
-    AppliedPatch,
+    AppliedPatch(PatchSource),
 }
 
 struct HunkJump {
@@ -1599,9 +1599,6 @@ impl ProjectDiff {
         let Some(combined) = self.combined.get(&file.path) else {
             return true;
         };
-        if combined.is_optimistic() {
-            return false;
-        }
         if self.explicit_side(file).is_some() {
             return true;
         }
@@ -2515,24 +2512,42 @@ impl ProjectDiff {
             return None;
         }
         self.find_hunk(&mut jump, documents);
-        if jump.remaining > 0 || self.hunk_pending(jump.file, documents) {
+        // A confirmed prediction can still be displayed while the new Index comparison loads.
+        let waiting_for_comparison = matches!(jump.kind, HunkJumpKind::AppliedPatch(_))
+            && jump.destination.is_some()
+            && !self.section_fresh(jump.file);
+        if jump.remaining > 0 || waiting_for_comparison || self.hunk_pending(jump.file, documents) {
             self.hunk_jump = Some(jump);
             return None;
         }
         let (file, hunk) = jump.destination?;
         let split = self.effective_layout() == Layout::Split;
         let editor = self.editor_mut(file)?;
-        let source = hunk_source(&hunk, jump.baseline);
-        let baseline = source == SectionSource::Baseline;
-        let (target, _) = source.comparison_ranges(&hunk);
-        if !editor
-            .project_hunks()
-            .any(|change| source.comparison_ranges(change).0 == target)
+        let (source, line) = if let HunkJumpKind::AppliedPatch(PatchSource::Document(buffer)) =
+            jump.kind
+            && editor
+                .worktree_pane()
+                .is_some_and(|pane| pane.buffer_id == buffer)
         {
-            return None;
-        }
-        let line = target.start;
-        if matches!(jump.kind, HunkJumpKind::AppliedPatch) {
+            // Staging can shift Index lines. A deletion keeps its empty range in the live document.
+            let change = editor
+                .project_hunks()
+                .find(|change| change.modified == hunk.modified)?;
+            let source = hunk_source(change, jump.baseline);
+            (source, source.comparison_ranges(change).0.start)
+        } else {
+            let source = hunk_source(&hunk, jump.baseline);
+            let (target, _) = source.comparison_ranges(&hunk);
+            if !editor
+                .project_hunks()
+                .any(|change| source.comparison_ranges(change).0 == target)
+            {
+                return None;
+            }
+            (source, target.start)
+        };
+        let baseline = source == SectionSource::Baseline;
+        if matches!(jump.kind, HunkJumpKind::AppliedPatch(_)) {
             editor.goto_patch_hunk(documents, baseline, line);
         } else {
             editor
@@ -3573,7 +3588,7 @@ impl Workbench {
                 project.cancel_hunk_jump();
                 return false;
             }
-            jump.kind = HunkJumpKind::AppliedPatch;
+            jump.kind = HunkJumpKind::AppliedPatch(source);
             return self.poll_git_project_hunk_jump();
         }
         false

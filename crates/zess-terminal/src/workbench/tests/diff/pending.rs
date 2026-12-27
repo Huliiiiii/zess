@@ -594,10 +594,7 @@ fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
         };
         workbench.apply_document(receipt, &state).unwrap();
         workbench.poll_syntax();
-        assert_eq!(
-            workbench.documents.position(7, 1).unwrap().0,
-            if succeeds { 2 } else { 0 }
-        );
+        assert_eq!(workbench.documents.position(7, 1).unwrap().0, 0);
         let frame = workbench.render(&state, 100, 12).unwrap();
         assert_eq!(positions(&frame), original);
         let marker = if succeeds {
@@ -610,43 +607,63 @@ fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
     }
 }
 
+fn stage_single_line_hunk(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    buffer: u64,
+    index: &IndexSnapshot,
+    line: usize,
+) -> u64 {
+    for key in ["space", "g", "a"] {
+        workbench.key(key, state, 100).unwrap();
+    }
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id,
+            sequence,
+            version,
+            request,
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("the focused change should produce one stage request")
+    };
+    assert_eq!((*buffer_id, *version), (buffer, 1));
+    assert_eq!(request.index, index.index);
+    assert_eq!(request.lines.len(), 1);
+    assert_eq!(request.lines[0], line..=line);
+    *sequence
+}
+
 #[test]
 fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
     for (succeeds, moved, selected, expected_row) in [
         (false, false, false, 0),
-        (true, false, false, 2),
+        (true, false, false, 9),
         (true, true, false, 0),
         (true, false, true, 0),
     ] {
-        let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+        let files = ["alpha.txt"];
+        let (mut workbench, state, before) = open_unstaged_project(&files);
         let [read] = comparison_reads(&workbench).try_into().unwrap();
-        publish_project_file(
-            &mut workbench,
-            &state,
-            &read,
-            7,
-            "first\ncontext\nsecond\n",
-            "new first\ncontext\nnew second\n",
+        let context = numbered_lines("context", 1..=8);
+        let head = format!("first\n{context}second\n");
+        let current = format!("new first\n{context}new second\n");
+        let original = index_snapshot("alpha.txt", &"a".repeat(40), &head);
+        publish_project_file(&mut workbench, &state, &read, 7, &head, &current);
+        let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "first", 7);
+        assert!(
+            !frame
+                .rows
+                .iter()
+                .any(|row| fixtures::row_text(row).contains("new second"))
         );
-        let frame = project_frame_with_deletion(&mut workbench, &state, "first");
         command(&mut workbench, &state, "git.sidebar.focus-editor");
         if selected {
             workbench.key("v", &state, 100).unwrap();
         }
-        for key in ["space", "g", "a"] {
-            workbench.key(key, &state, 100).unwrap();
-        }
-        let [
-            DocumentRequest::Stage {
-                buffer_id,
-                sequence,
-                version,
-                ..
-            },
-        ] = workbench.documents.requests()[..]
-        else {
-            panic!("expected a stage request")
-        };
+        let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0);
         assert_eq!(workbench.documents.position(7, 1).unwrap().0, 0);
 
         if moved {
@@ -654,31 +671,187 @@ fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
             assert!(workbench.active_git_baseline().is_some());
         }
 
+        let written = index_snapshot(
+            "alpha.txt",
+            "written",
+            &format!("new first\n{context}second\n"),
+        );
         let receipt = if succeeds {
-            let written = index_snapshot("alpha.txt", "written", "new first\ncontext\nsecond\n");
             DocumentEvent::Staged {
-                buffer_id,
+                buffer_id: 7,
                 sequence,
-                version,
-                index: written.index,
-                text: written.text,
+                version: 1,
+                index: written.index.clone(),
+                text: written.text.clone(),
                 git_worktree: Ok(git_stage_update(
-                    git_worktree_snapshot(&state, &["alpha.txt"], &["alpha.txt"], &["alpha.txt"]),
-                    None,
+                    git_worktree_snapshot(&state, &files, &files, &files),
+                    Some(&before),
                 )),
             }
         } else {
             DocumentEvent::Failed {
-                buffer_id,
+                buffer_id: 7,
                 sequence,
                 error: zess_error::ErrorReport::message("index changed"),
             }
         };
         workbench.apply_document(receipt, &state).unwrap();
+        workbench.poll_git_comparison();
+        assert_eq!(workbench.documents.position(7, 1).unwrap().0, 0);
+        if !succeeds {
+            continue;
+        }
+        let [staged] = comparison_reads(&workbench).try_into().unwrap();
+        assert_eq!(staged.2, DiffSide::Staged);
+        publish_project_file(&mut workbench, &state, &staged, 9, &head, &written.text);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while workbench.git_selection_side(&state).is_none() {
+            workbench.poll_git_comparison();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
         assert_eq!(workbench.documents.position(7, 1).unwrap().0, expected_row);
-        if expected_row == 2 {
-            let advanced = workbench.render(&state, 100, 12).unwrap();
-            assert_eq!(advanced.cursor.unwrap().1, hit(&frame, "new second").1);
+        if expected_row == 9 {
+            let advanced = workbench.render(&state, 100, 7).unwrap();
+            assert_eq!(advanced.cursor.unwrap().1, hit(&advanced, "new second").1);
+            let next = stage_single_line_hunk(&mut workbench, &state, 7, &written, 9);
+            assert_ne!(next, sequence);
         }
     }
+}
+
+#[test]
+fn staging_an_insertion_in_the_unstaged_view_advances_to_the_shifted_deletion() {
+    let files = ["note.txt"];
+    let state = SessionSnapshot {
+        workspace_root: "/repo".into(),
+        buffers: vec![zess_protocol::BufferSummary {
+            id: 7,
+            kind: BufferKind::Text {
+                path: Some("/repo/note.txt".into()),
+            },
+            modified: false,
+            deleted: false,
+            definition_supported: false,
+            diagnostics: None,
+        }],
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let before = git_worktree_snapshot(&state, &files, &files, &files);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        before.clone(),
+        &[],
+    );
+    let context = numbered_lines("context", 1..=8);
+    let tail = numbered_lines("tail", 1..=4);
+    let head = format!("{context}removed\n{tail}old ending\n");
+    let index = head.replace("old ending", "staged ending");
+    let current = format!("inserted\n{context}{tail}staged ending\n");
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &unstaged, 7, &index, &current);
+    workbench.render(&state, 100, 24).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &staged, 9, &head, &index);
+    command(&mut workbench, &state, "git.diff.layout.split");
+    project_frame_with_deletion_at_height(&mut workbench, &state, "old ending", 24);
+    command(&mut workbench, &state, "git.diff.show-unstaged");
+    command(&mut workbench, &state, HunkMotion::First.id());
+    let original = index_snapshot("note.txt", &"a".repeat(40), &index);
+    let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0);
+    let written = index_snapshot("note.txt", "written", &format!("inserted\n{index}"));
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id: 7,
+                sequence,
+                version: 1,
+                index: written.index.clone(),
+                text: written.text.clone(),
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &files, &files, &files),
+                    Some(&before),
+                )),
+            },
+            &state,
+        )
+        .unwrap();
+    let [refresh] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(refresh.2, DiffSide::Unstaged);
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &refresh,
+        7,
+        GitComparison::Unstaged {
+            target: refresh.3.clone(),
+            baseline: written.clone(),
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while workbench.active_git_baseline().is_none() {
+        workbench.poll_git_comparison();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let (baseline, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(baseline.view(BASELINE_VIEW).cursor().0, 9);
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(frame.cursor.unwrap().1, hit(&frame, "removed").1);
+    let next = stage_single_line_hunk(&mut workbench, &state, 7, &written, 9);
+    assert_ne!(next, sequence);
+}
+
+#[test]
+fn staging_can_continue_in_the_next_file_while_the_previous_file_refreshes() {
+    let files = ["a.txt", "b.txt"];
+    let (mut workbench, state, before) = open_unstaged_project(&files);
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    let original = index_snapshot("a.txt", &"a".repeat(40), "old a\n");
+    show_project_file(&mut workbench, &state, &first, 7, &original.text, "new a\n");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0);
+    let written = index_snapshot("a.txt", "written", "new a\n");
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id: 7,
+                sequence,
+                version: 1,
+                index: written.index,
+                text: written.text,
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &files, &["a.txt"], &["b.txt"]),
+                    Some(&before),
+                )),
+            },
+            &state,
+        )
+        .unwrap();
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    let reads = comparison_reads(&workbench);
+    let next = reads.iter().find(|read| read.3.path == "b.txt").unwrap();
+    assert_eq!(next.2, DiffSide::Unstaged);
+    let index = index_snapshot("b.txt", &"a".repeat(40), "heading\nold b\n");
+    publish_project_file(
+        &mut workbench,
+        &state,
+        next,
+        8,
+        &index.text,
+        "heading\nnew b\n",
+    );
+    let moved = project_frame_with_deletion(&mut workbench, &state, "old b");
+    assert_eq!(moved.cursor.unwrap().1, hit(&moved, "new b").1);
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    stage_single_line_hunk(&mut workbench, &state, 8, &index, 1);
 }

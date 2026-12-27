@@ -2124,6 +2124,10 @@ impl Editor {
         })
     }
 
+    pub(crate) fn worktree_pane(&self) -> Option<DocumentPane> {
+        matches!(self.source, Source::Worktree(_)).then_some(self.pane)
+    }
+
     pub(crate) const fn clear_section_hit(&mut self) {
         self.section_folds.visible_cursor_version = None;
         self.worktree.area = None;
