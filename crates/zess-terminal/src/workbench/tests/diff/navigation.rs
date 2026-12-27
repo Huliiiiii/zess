@@ -473,6 +473,23 @@ fn saving_a_restored_diff_includes_dirty_files_outside_the_prefetch_window() {
 }
 
 #[test]
+fn unstaging_an_unstaged_hunk_cancels_a_jump_to_a_loading_file() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &first, 7, "old a\n", "new a\n");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, HunkMotion::Next.id());
+    let [next] = comparison_reads(&workbench).try_into().unwrap();
+    assert!(command(&mut workbench, &state, "git.diff.unstage-hunk").is_empty());
+    show_project_file(&mut workbench, &state, &next, 8, "old b\n", "new b\n");
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:alpha.txt")
+    );
+}
+
+#[test]
 fn pasting_into_the_current_file_cancels_a_jump_to_a_loading_hunk() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
     let [first] = comparison_reads(&workbench).try_into().unwrap();

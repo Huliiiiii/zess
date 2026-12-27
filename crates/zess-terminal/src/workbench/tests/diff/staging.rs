@@ -48,7 +48,7 @@ fn the_command_prompt_can_stage_selected_files_without_a_key_binding() {
 }
 
 #[test]
-fn unstaging_an_unstaged_hunk_only_visits_the_next_change() {
+fn unstaging_an_unstaged_hunk_keeps_the_cursor_and_viewport() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_project_file(
@@ -63,11 +63,12 @@ fn unstaging_an_unstaged_hunk_only_visits_the_next_change() {
     project_frame_with_deletion(&mut workbench, &state, "first");
     command(&mut workbench, &state, "git.sidebar.focus-editor");
     let before = workbench.render(&state, 100, 8).unwrap();
-    let target = hit(&before, "new second");
+    let position = workbench.documents.position(7, 1).unwrap();
     let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
-    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
-    let moved = workbench.render(&state, 100, 8).unwrap();
-    assert_eq!(hit(&moved, "new second"), target);
+    assert_eq!(workbench.documents.position(7, 1), Some(position));
+    let after = workbench.render(&state, 100, 8).unwrap();
+    assert_eq!(after.cursor, before.cursor);
+    assert_eq!(hit(&after, "new second"), hit(&before, "new second"));
     assert!(
         !effects
             .iter()
@@ -699,7 +700,8 @@ fn a_staged_deletion_in_a_combined_diff_does_not_claim_the_next_context_line() {
             .iter()
             .any(|effect| matches!(effect, Effect::Command(_)))
     );
-    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 1);
+    command(&mut workbench, &state, HunkMotion::Last.id());
     for key in ["v", "k"] {
         workbench.key(key, &state, 100).unwrap();
     }
@@ -985,8 +987,9 @@ fn delayed_comparisons_and_replayed_stage_receipts_keep_the_current_index_baseli
 }
 
 #[test]
-fn unstaging_moves_to_the_previous_hunk_and_stops_at_the_first_hunk() {
-    let (mut workbench, state) = standalone_staged_comparison("new a\ncontext\nnew b\n");
+fn unstaging_a_single_file_hunk_keeps_the_cursor_through_the_index_refresh() {
+    let (mut workbench, state) =
+        standalone_staged_comparison("new a\ncontext\nnew long b\nnew second\n");
     workbench.invalidate_git_sidebar_comparison(None);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_comparison(
@@ -996,7 +999,7 @@ fn unstaging_moves_to_the_previous_hunk_and_stops_at_the_first_hunk() {
         8,
         GitComparison::Staged {
             target: read.3.clone(),
-            baseline: "old a\ncontext\nold b\n".into(),
+            baseline: "old a\ncontext\nold b\nold second\n".into(),
             patch_revision: Some(7),
             hunks: vec![
                 StagedHunk {
@@ -1008,31 +1011,48 @@ fn unstaging_moves_to_the_previous_hunk_and_stops_at_the_first_hunk() {
                 },
                 StagedHunk {
                     change: zess_git::LineChange {
-                        original: 2..3,
-                        modified: 2..3,
+                        original: 2..4,
+                        modified: 2..4,
                     },
-                    rows: PatchRow(6)..=PatchRow(7),
+                    rows: PatchRow(6)..=PatchRow(9),
                 },
             ],
         },
     );
     project_frame_with_deletion(&mut workbench, &state, "old a");
-    command(&mut workbench, &state, HunkMotion::Last.id());
-    for line in [2, 0] {
-        let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
-        let [
-            Effect::Command(CommandAction::ApplyPagePatch {
-                subscription_id,
-                request,
-            }),
-        ] = effects.as_slice()
-        else {
-            panic!("expected a patch request")
-        };
-        assert_eq!(workbench.documents.position(8, 1).unwrap().0, line);
-        workbench.advance_git_patch(*subscription_id, request.side);
-        assert_eq!(workbench.documents.position(8, 1).unwrap().0, 0);
-    }
+    workbench
+        .documents
+        .edit(8, 1, |text| {
+            text.goto_vertical_line(1, 3, 1);
+            Ok(TextEffect::default())
+        })
+        .unwrap();
+    let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
+    let [Effect::Command(action @ CommandAction::ApplyPagePatch { request, .. })] =
+        effects.as_slice()
+    else {
+        panic!("expected a patch request")
+    };
+    assert_eq!(request.rows, [PatchRow(6)..=PatchRow(9)]);
+    let id = zess_protocol::RequestId(11);
+    workbench.begin_git_command(id, action).unwrap();
+    workbench.finish_git_command(id, Some(&zess_protocol::CommandOutcome::Applied));
+    assert_eq!(workbench.documents.position(8, 1), Some((3, 1)));
+
+    workbench.invalidate_git_sidebar_comparison(None);
+    let [refresh] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &refresh,
+        9,
+        "old a\ncontext\nold b\nold second\n",
+        "new a\ncontext\nold b\nold second\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old a");
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
+    assert_eq!(frame.cursor.unwrap().1, hit(&frame, "old second").1);
+    assert_eq!(workbench.documents.position(9, 1), Some((3, 1)));
 }
 
 #[test]

@@ -50,7 +50,20 @@ fn a_pending_hunk_jump_returns_to_the_original_file_and_baseline_column() {
 
 #[test]
 fn automatic_hunk_advance_and_a_motion_past_the_last_hunk_leave_no_jump() {
-    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &["note.txt"],
+    );
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_project_file(
         &mut workbench,
@@ -62,7 +75,7 @@ fn automatic_hunk_advance_and_a_motion_past_the_last_hunk_leave_no_jump() {
     );
     project_frame_with_deletion(&mut workbench, &state, "first");
     command(&mut workbench, &state, "git.sidebar.focus-editor");
-    command(&mut workbench, &state, "git.diff.unstage-hunk");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
     assert_eq!(workbench.documents.position(7, 1), Some((2, 0)));
     command(&mut workbench, &state, HunkMotion::Next.id());
     command(&mut workbench, &state, "move-right");

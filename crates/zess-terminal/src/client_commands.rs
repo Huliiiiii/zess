@@ -40,10 +40,7 @@ pub(super) enum OperationCompletion {
     SavePage {
         model: zess_protocol::resource::PageId,
     },
-    GitPatch {
-        subscription_id: u64,
-        side: zess_git::DiffSide,
-    },
+    GitPatch,
     Definition,
     WorkspaceAction {
         id: u64,
@@ -108,19 +105,9 @@ impl OperationCompletion {
                 Self::FinishFileLayer
             }
             CommandAction::SavePage { model } => Self::SavePage { model: *model },
-            CommandAction::ApplyPagePatch {
-                subscription_id,
-                request,
-            } => Self::GitPatch {
-                subscription_id: *subscription_id,
-                side: request.side,
-            },
-            CommandAction::StageWorktreeDeletion {
-                subscription_id, ..
-            } => Self::GitPatch {
-                subscription_id: *subscription_id,
-                side: zess_git::DiffSide::Unstaged,
-            },
+            CommandAction::ApplyPagePatch { .. } | CommandAction::StageWorktreeDeletion { .. } => {
+                Self::GitPatch
+            }
             CommandAction::PagePrompt {
                 subscription_id,
                 purpose,
@@ -193,7 +180,7 @@ impl OperationCompletion {
             Self::None
             | Self::GitCommit { .. }
             | Self::FinishFileLayer
-            | Self::GitPatch { .. }
+            | Self::GitPatch
             | Self::GitSidebarStage { .. }
             | Self::PageCommand { .. }
             | Self::Definition
@@ -745,7 +732,7 @@ impl ClientCommands {
                         | OperationCompletion::DiscardScratch { .. }
                         | OperationCompletion::SavePage { .. }
                         | OperationCompletion::PageCommand { .. }
-                        | OperationCompletion::GitPatch { .. }
+                        | OperationCompletion::GitPatch
                         | OperationCompletion::GitSidebarStage { .. }
                         | OperationCompletion::Definition
                         | OperationCompletion::PagePrompt { .. }
@@ -818,15 +805,7 @@ impl ClientCommands {
                     ui.dirty = true;
                 }
             }
-            OperationCompletion::GitPatch {
-                subscription_id,
-                side,
-            } => {
-                if advance {
-                    workbench.advance_git_patch(subscription_id, side);
-                    ui.dirty = true;
-                }
-            }
+            OperationCompletion::GitPatch => ui.dirty |= advance,
             OperationCompletion::Theme => {
                 ui.dirty |= workbench.editor.finish_theme_preview(operation.interaction);
             }
@@ -1026,7 +1005,7 @@ impl ClientCommands {
             OperationCompletion::None
             | OperationCompletion::GitCommit { .. }
             | OperationCompletion::FinishFileLayer
-            | OperationCompletion::GitPatch { .. }
+            | OperationCompletion::GitPatch
             | OperationCompletion::GitSidebarStage { .. }
             | OperationCompletion::PageCommand { .. }
             | OperationCompletion::Definition

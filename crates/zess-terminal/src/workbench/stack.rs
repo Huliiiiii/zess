@@ -206,10 +206,12 @@ impl Workbench {
                         .copied()
                         .or_else(|| (Some(layer.id) == top).then_some(view));
                     if let Some(key) = key
-                        && let Some(state) = self
-                            .documents
-                            .view_state(*buffer_id, key)
-                            .or_else(|| self.positions.get(&(*buffer_id, key)).cloned())
+                        && let Some(state) =
+                            self.documents.view_state(*buffer_id, key).or_else(|| {
+                                self.positions
+                                    .get(&(*buffer_id, key))
+                                    .map(|position| position.state.clone())
+                            })
                     {
                         *position = Some(state);
                     }
@@ -364,7 +366,8 @@ impl Workbench {
                             key
                         };
                         if let Some(position) = position {
-                            self.positions.insert((*buffer_id, key), position.clone());
+                            self.positions
+                                .insert((*buffer_id, key), position.clone().into());
                         }
                     }
                     LayerContent::Manager(position) => {
@@ -540,7 +543,8 @@ impl Workbench {
                         self.documents
                             .restore_deferred_view(*buffer_id, key, position.clone())?;
                     } else {
-                        self.positions.insert((*buffer_id, key), position.clone());
+                        self.positions
+                            .insert((*buffer_id, key), position.clone().into());
                     }
                 }
             }
@@ -629,7 +633,7 @@ impl Workbench {
                             self.documents
                                 .restore_deferred_view(buffer_id, view, position)?;
                         } else {
-                            self.positions.insert((buffer_id, view), position);
+                            self.positions.insert((buffer_id, view), position.into());
                         }
                     }
                 }

@@ -37,7 +37,7 @@ use crate::{
     editor::{ClientEditor, ClientInput, KeyContext, PromptEvent, filter::FilterTarget},
     pages::{
         GitWorktreeChange, GitWorktreeChanges, PageMouseHit, Pages, StageWorktreePublication,
-        live_diff::BASELINE_VIEW,
+        live_diff::{BASELINE_VIEW, SnapshotSelection},
     },
 };
 
@@ -138,6 +138,43 @@ struct DocumentJump {
     version: u64,
 }
 
+struct DeferredView {
+    state: DocumentViewState,
+    selection: Option<SnapshotSelection>,
+}
+
+impl DeferredView {
+    fn for_replacement(documents: &Documents, pane: DocumentPane) -> Option<Self> {
+        let DocumentPane { buffer_id, view_id } = pane;
+        let state = documents.view_state(buffer_id, view_id)?;
+        let selection = SnapshotSelection::capture(documents.text(buffer_id)?, view_id);
+        Some(Self {
+            state,
+            selection: Some(selection),
+        })
+    }
+
+    fn restore(self, documents: &mut Documents, buffer: u64, view: u64) -> Result<()> {
+        documents.restore_deferred_view(buffer, view, self.state)?;
+        if let Some(selection) = self.selection {
+            let text = documents
+                .text_mut(buffer)
+                .expect("the restored view belongs to a loaded document");
+            selection.restore(text, view);
+        }
+        Ok(())
+    }
+}
+
+impl From<DocumentViewState> for DeferredView {
+    fn from(state: DocumentViewState) -> Self {
+        Self {
+            state,
+            selection: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Workbench {
     pub(super) editor: ClientEditor,
@@ -158,7 +195,7 @@ pub(super) struct Workbench {
     terminal_background: Option<[u8; 3]>,
     terminal_unfocused: bool,
     // A view can arrive before its document is fully transferred.
-    positions: BTreeMap<(u64, u64), DocumentViewState>,
+    positions: BTreeMap<(u64, u64), DeferredView>,
     host_document: Option<u64>,
     discarding_scratch: BTreeMap<u64, u64>,
     fullscreen: Option<Fullscreen>,
@@ -824,7 +861,7 @@ impl Workbench {
                 {
                     self.positions
                         .entry((pane.buffer_id, pane.view_id))
-                        .or_insert(initial);
+                        .or_insert_with(|| initial.into());
                 }
             }
         }
@@ -855,7 +892,7 @@ impl Workbench {
             self.documents.open(pane.buffer_id);
             if let Some(position) = &saved.page_document_position {
                 self.positions
-                    .insert((pane.buffer_id, pane.view_id), position.clone());
+                    .insert((pane.buffer_id, pane.view_id), position.clone().into());
             }
         }
 
@@ -1403,7 +1440,7 @@ impl Workbench {
     fn restore_document_positions(&mut self, effects: &mut Vec<Effect>) -> Result<()> {
         for ((buffer, view), position) in std::mem::take(&mut self.positions) {
             if self.documents.contains(buffer) {
-                if let Err(error) = self.documents.restore_deferred_view(buffer, view, position) {
+                if let Err(error) = position.restore(&mut self.documents, buffer, view) {
                     effects.push(Effect::Notice(format!(
                         "Could not restore document position: {error}"
                     )));

@@ -1125,9 +1125,7 @@ impl Workbench {
                 && pane.buffer_id != editor.pane.buffer_id
                 && editor.target() == (request.side, &request.target)
             {
-                previous_position = self
-                    .documents
-                    .view_state(editor.pane.buffer_id, editor.pane.view_id);
+                previous_position = DeferredView::for_replacement(&self.documents, editor.pane);
             }
             editor.update_comparison(pane, comparison);
         } else {
@@ -1388,14 +1386,6 @@ impl Workbench {
                 .is_some_and(DiffEditor::is_worktree_deleted)
     }
 
-    fn advance_git_comparison(&mut self, side: DiffSide) {
-        if !self.active_git_project()
-            && let Some(editor) = self.git.as_mut().and_then(|git| git.comparison.as_mut())
-        {
-            editor.advance_patch(&mut self.documents, side);
-        }
-    }
-
     pub(crate) fn next_git_sidebar_file(&self, action: &CommandAction) -> Option<(u64, String)> {
         self.git
             .as_ref()?
@@ -1419,12 +1409,6 @@ impl Workbench {
         Ok(())
     }
 
-    pub(crate) fn advance_git_patch(&mut self, subscription_id: u64, side: DiffSide) {
-        if self.active_git_comparison() && self.git_sidebar_subscription(subscription_id) {
-            self.advance_git_comparison(side);
-        }
-    }
-
     pub(super) fn advance_document_stage(
         &mut self,
         buffer_id: u64,
@@ -1444,7 +1428,11 @@ impl Workbench {
             return;
         }
         if self.active_git_comparison() {
-            self.advance_git_comparison(DiffSide::Unstaged);
+            self.git
+                .as_mut()
+                .and_then(|git| git.comparison.as_mut())
+                .expect("the active single-file comparison has a loaded editor")
+                .advance_stage();
         } else if let Some(lines) = self.git_gutter_lines(pane, state).cloned() {
             lines.advance_worktree_hunk(pane, &mut self.documents);
         }
@@ -1890,11 +1878,11 @@ impl Workbench {
             }
             "diff.apply-selection" if comparison.target().0 == DiffSide::Unstaged => {
                 comparison.stage(&mut self.documents)?;
-                comparison.prepare_patch_jump(&self.documents, DiffSide::Unstaged);
+                comparison.prepare_stage_jump(&self.documents);
             }
             "git.diff.stage-hunk" => {
                 comparison.stage_hunk(&mut self.documents)?;
-                comparison.prepare_patch_jump(&self.documents, DiffSide::Unstaged);
+                comparison.prepare_stage_jump(&self.documents);
             }
             "git.diff.restore-hunk" if comparison.is_worktree_deleted() => {
                 let (path, index) = comparison.deleted_file_hunk()?;
@@ -1916,7 +1904,7 @@ impl Workbench {
                     comparison.staged_patch(&self.documents)?
                 };
                 let subscription_id = subscription.context("Git sidebar is disconnected")?;
-                comparison.prepare_patch_jump(&self.documents, DiffSide::Staged);
+                comparison.cancel_hunk_navigation();
                 effects.push(Effect::Command(CommandAction::ApplyPagePatch {
                     subscription_id,
                     request,

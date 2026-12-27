@@ -767,8 +767,8 @@ fn single_file_hunk_jumps_reveal_both_sides_and_keep_visible_changes_in_place() 
         let first = render(&mut editor, &mut documents);
         assert_eq!(row(&before, "new first"), row(&first, "new first"));
 
-        editor.prepare_patch_jump(&documents, DiffSide::Unstaged);
-        editor.advance_patch(&mut documents, DiffSide::Unstaged);
+        editor.prepare_stage_jump(&documents);
+        editor.advance_stage();
         let next = render(&mut editor, &mut documents);
         assert_eq!(next.cursor.unwrap().1, expected_row);
         assert_eq!(row(&next, "old four"), last_old);
@@ -776,8 +776,9 @@ fn single_file_hunk_jumps_reveal_both_sides_and_keep_visible_changes_in_place() 
 
         editor.move_hunk(HunkMotion::Last, &mut documents).unwrap();
         render(&mut editor, &mut documents);
-        editor.prepare_patch_jump(&documents, DiffSide::Staged);
-        editor.advance_patch(&mut documents, DiffSide::Staged);
+        editor
+            .move_hunk(HunkMotion::Previous, &mut documents)
+            .unwrap();
         let previous = render(&mut editor, &mut documents);
         assert_eq!(previous.cursor.unwrap().1, expected_row);
     }

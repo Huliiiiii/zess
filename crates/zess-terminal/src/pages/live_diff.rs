@@ -149,41 +149,27 @@ fn select_hunk_line(text: &mut TextBuffer, view: u64, line: usize) {
     text.select_at(view, position, extend);
 }
 
-fn patch_hunk<'a>(
-    changes: impl DoubleEndedIterator<Item = &'a AlignedChange>,
-    side: DiffSide,
-    source: SectionSource,
-    selection: (&TextBuffer, u64),
-    last: usize,
-) -> Option<&'a LineChange> {
-    let (text, view) = selection;
-    let rows = text
-        .selections(view)
+fn selection_end(text: &TextBuffer, view: u64) -> Option<usize> {
+    text.selections(view)
         .into_iter()
-        .flat_map(|cursor| [cursor.row, cursor.anchor_row]);
-    let edge = match side {
-        DiffSide::Unstaged => rows.max(),
-        DiffSide::Staged => rows.min(),
-    };
-    let mut lines = changes.filter_map(|change| {
-        if let Some(edge) = edge {
-            let rows = match source {
-                SectionSource::Baseline => change.lines.original.clone(),
-                SectionSource::Current => change.lines.modified_rows(last),
+        .map(|cursor| cursor.row.max(cursor.anchor_row))
+        .max()
+}
+
+fn next_stage_hunk(
+    changes: &[AlignedChange],
+    edge: Option<(SectionSource, usize)>,
+    last: usize,
+) -> Option<&LineChange> {
+    changes.iter().map(|change| &change.lines).find(|change| {
+        edge.is_none_or(|(source, line)| {
+            let start = match source {
+                SectionSource::Baseline => change.original.start,
+                SectionSource::Current => change.modified_rows(last).start,
             };
-            if match side {
-                DiffSide::Unstaged => rows.start <= edge,
-                DiffSide::Staged => rows.end > edge || rows.start >= edge,
-            } {
-                return None;
-            }
-        }
-        Some(&change.lines)
-    });
-    match side {
-        DiffSide::Unstaged => lines.next(),
-        DiffSide::Staged => lines.next_back(),
-    }
+            start > line
+        })
+    })
 }
 
 fn select_patch_hunk(pane: DocumentPane, line: usize, documents: &mut Documents) {
@@ -197,6 +183,35 @@ fn select_patch_hunk(pane: DocumentPane, line: usize, documents: &mut Documents)
             Ok(TextEffect::default())
         })
         .expect("the patch destination belongs to a loaded document");
+}
+
+// Character offsets can shift when the preceding lines change in a replacement snapshot.
+pub(crate) struct SnapshotSelection {
+    cursors: Vec<zess_text::Cursor>,
+    primary: usize,
+    mode: zess_text::TextMode,
+}
+
+impl SnapshotSelection {
+    pub(crate) fn capture(text: &TextBuffer, view: u64) -> Self {
+        Self {
+            cursors: text.selections(view),
+            primary: text.view(view).selection().primary_index(),
+            mode: text.view(view).text_mode(),
+        }
+    }
+
+    pub(crate) fn restore(self, text: &mut TextBuffer, view: u64) {
+        if matches!(
+            self.mode,
+            zess_text::TextMode::Normal | zess_text::TextMode::Select
+        ) && text.view(view).text_mode() != self.mode
+        {
+            text.set_text_mode(view, self.mode)
+                .expect("normal and select modes are available on both sides of a comparison");
+        }
+        text.set_selections(view, &self.cursors, self.primary);
+    }
 }
 
 pub(crate) fn has_explicit_selection(text: &TextBuffer, view: u64) -> bool {
@@ -530,13 +545,8 @@ impl ComparisonLines {
             return;
         };
         let last = text.line_count().saturating_sub(1);
-        if let Some(change) = patch_hunk(
-            changes.iter(),
-            DiffSide::Unstaged,
-            SectionSource::Current,
-            (text, pane.view_id),
-            last,
-        ) {
+        let edge = selection_end(text, pane.view_id).map(|line| (SectionSource::Current, line));
+        if let Some(change) = next_stage_hunk(&changes, edge, last) {
             select_patch_hunk(pane, change.modified.start.min(last), documents);
         }
     }
@@ -747,10 +757,7 @@ impl SplitScroll {
 }
 
 enum HunkNavigation {
-    AwaitingPatch {
-        side: DiffSide,
-        target: Range<usize>,
-    },
+    AwaitingStage(Range<usize>),
     AppliedStage(Range<usize>),
     Reveal(SectionSource, usize),
 }
@@ -1731,82 +1738,38 @@ impl Editor {
                 self.pane.view_id,
             )
         };
-        let line = text
-            .selections(view)
-            .into_iter()
-            .map(|cursor| cursor.row.max(cursor.anchor_row))
-            .max()?;
-        Some((source, line))
+        Some((source, selection_end(text, view)?))
     }
 
-    fn patch_hunk(&self, documents: &Documents, side: DiffSide) -> Option<&LineChange> {
-        let document = documents.text(self.pane.buffer_id)?;
-        let (source, selection) = if self.focus.is_baseline() {
-            (
-                SectionSource::Baseline,
-                (&self.published.index, BASELINE_VIEW),
-            )
-        } else {
-            (SectionSource::Current, (document, self.pane.view_id))
-        };
-        patch_hunk(
-            self.published.changes.iter(),
-            side,
-            source,
-            selection,
-            document.line_count().saturating_sub(1),
-        )
-    }
-
-    pub(crate) fn prepare_patch_jump(&mut self, documents: &Documents, side: DiffSide) {
-        // The worktree stays fixed when staging, HEAD when unstaging.
-        self.navigation = self.patch_hunk(documents, side).map(|change| {
-            let target = match side {
-                DiffSide::Unstaged => change.modified.clone(),
-                DiffSide::Staged => change.original.clone(),
-            };
-            HunkNavigation::AwaitingPatch { side, target }
-        });
+    pub(crate) fn prepare_stage_jump(&mut self, documents: &Documents) {
+        let document = documents
+            .text(self.pane.buffer_id)
+            .expect("staging requires a loaded worktree document");
+        let edge = self.patch_selection_end(documents);
+        let last = document.line_count().saturating_sub(1);
+        self.navigation = next_stage_hunk(&self.published.changes, edge, last)
+            .map(|change| HunkNavigation::AwaitingStage(change.modified.clone()));
     }
 
     pub(crate) fn cancel_hunk_navigation(&mut self) {
         self.navigation = None;
     }
 
-    pub(crate) fn advance_patch(&mut self, documents: &mut Documents, side: DiffSide) {
-        let Some(HunkNavigation::AwaitingPatch {
-            side: pending,
-            ref target,
-        }) = self.navigation
-        else {
-            return;
-        };
-        if pending != side {
-            return;
-        }
-        let target = target.clone();
-        self.navigation = None;
-        match side {
-            // The receipt precedes the Index refresh. A pure deletion's old
-            // line number may change when the preceding edit is staged.
-            DiffSide::Unstaged => self.navigation = Some(HunkNavigation::AppliedStage(target)),
-            DiffSide::Staged => {
-                self.jump_to_patch_target(documents, SectionSource::Baseline, &target)
-            }
+    pub(crate) fn advance_stage(&mut self) {
+        // The receipt precedes the Index refresh. A pure deletion's old
+        // line number may change when the preceding edit is staged.
+        if let Some(HunkNavigation::AwaitingStage(target)) = &self.navigation {
+            self.navigation = Some(HunkNavigation::AppliedStage(target.clone()));
         }
     }
 
-    fn jump_to_patch_target(
-        &mut self,
-        documents: &mut Documents,
-        stable: SectionSource,
-        target: &Range<usize>,
-    ) {
-        let index = self.published.changes.partition_point(|change| {
-            stable.comparison_ranges(&change.lines).0.start < target.start
-        });
+    fn jump_to_stage_target(&mut self, documents: &mut Documents, target: &Range<usize>) {
+        let index = self
+            .published
+            .changes
+            .partition_point(|change| change.lines.modified.start < target.start);
         if let Some(change) = self.published.changes.get(index)
-            && stable.comparison_ranges(&change.lines).0 == target
+            && &change.lines.modified == target
         {
             let source = hunk_source(&change.lines, false);
             let line = source.comparison_ranges(&change.lines).0.start;
@@ -2305,7 +2268,7 @@ impl Editor {
         {
             let target = target.clone();
             self.navigation = None;
-            self.jump_to_patch_target(documents, SectionSource::Current, &target);
+            self.jump_to_stage_target(documents, &target);
         }
         if self.layout.at_width(body.width) == Layout::Unified {
             self.render_unified(frame, body, focused, documents, loading);

@@ -939,25 +939,34 @@ impl Editor {
         self.restore_section_position(previous.section_position(documents), documents);
         if let Ok((source, line)) = previous.cursor_source_line(documents)
             && let Some(text) = previous.section_source(documents, source)
-            && self.cursor_source_line(documents).ok() != Some((source, line))
         {
             let view = if source == SectionSource::Baseline {
                 BASELINE_VIEW
             } else {
                 previous.pane.view_id
             };
-            let column = text.vertical_column(view);
-            let source = if self.is_worktree_deleted() {
+            let target = if self.is_worktree_deleted() {
                 SectionSource::Baseline
             } else {
                 source
             };
+            if source == SectionSource::Current && target == source && self.pane == previous.pane {
+                return;
+            }
+            if has_explicit_selection(text, view) {
+                let selection = SnapshotSelection::capture(text, view);
+                self.move_section_cursor(documents, target, |text, view| {
+                    selection.restore(text, view);
+                });
+                return;
+            }
+            let column = text.vertical_column(view);
             let lines = self
-                .section_source(documents, source)
+                .section_source(documents, target)
                 .expect("the replacement section has loaded")
                 .line_count();
             let line = line.min(lines.saturating_sub(1));
-            self.goto_vertical_point(documents, source, line, column);
+            self.goto_vertical_point(documents, target, line, column);
         }
     }
 

@@ -195,6 +195,198 @@ fn assert_first_hunk_unstaged(
 }
 
 #[test]
+fn unstaging_the_last_staged_change_keeps_the_cursor_in_the_worktree() {
+    let mut state = SessionSnapshot::default();
+    state.editor_options.mouse = true;
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = ["note.txt"];
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &files,
+    );
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    let head = "original\ncontext\n";
+    let index = "new text\ncontext\n";
+    publish_staged_first_line(&mut workbench, &state, &staged, head, index);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "original");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "text");
+    assert_eq!(workbench.documents.position(9, 1), Some((0, 4)));
+    let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
+    let [Effect::Command(action)] = effects.as_slice() else {
+        panic!("the staged hunk should produce a patch")
+    };
+    let id = zess_protocol::RequestId(11);
+    workbench.begin_git_command(id, action).unwrap();
+    let after = git_worktree_snapshot(&state, &files, &[], &files);
+    workbench.finish_git_command(
+        id,
+        Some(&zess_protocol::CommandOutcome::GitUpdated { scan: after.scan }),
+    );
+    let generation = sidebar_generation(&workbench);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        after,
+        &files,
+    );
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(unstaged.2, DiffSide::Unstaged);
+    publish_project_file(&mut workbench, &state, &unstaged, 7, head, index);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while project_pane(&workbench).buffer_id != 7 {
+        workbench.poll_git_comparison();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let refreshed = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(refreshed.cursor, Some(hit(&frame, "text")));
+    assert_eq!(workbench.documents.position(7, 1), Some((0, 4)));
+}
+
+fn open_explicit_staged_comparison(remaining: bool) -> (Workbench, SessionSnapshot, u64) {
+    let (mut workbench, state, subscription) = open_combined_project_diff();
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    let head = if remaining {
+        "old a\ncontext\nold b\nold second\nend\n"
+    } else {
+        "new a\ncontext\nold b\nold second\nend\n"
+    };
+    let index = "new a\ncontext\nnew long b\nnew second\nend\n";
+    let live = "new a\ncontext\nnew long b\nnew second\nworking\n";
+    publish_project_file(&mut workbench, &state, &unstaged, 7, index, live);
+    workbench.render(&state, 100, 20).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    let mut hunks = Vec::new();
+    if remaining {
+        hunks.push(StagedHunk {
+            change: zess_git::LineChange {
+                original: 0..1,
+                modified: 0..1,
+            },
+            rows: PatchRow(3)..=PatchRow(4),
+        });
+    }
+    hunks.push(StagedHunk {
+        change: zess_git::LineChange {
+            original: 2..4,
+            modified: 2..4,
+        },
+        rows: PatchRow(6)..=PatchRow(9),
+    });
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &staged,
+        9,
+        GitComparison::Staged {
+            target: staged.3.clone(),
+            baseline: head.into(),
+            patch_revision: Some(7),
+            hunks,
+        },
+    );
+    publish_project_snapshot(&mut workbench, &state, 9, DiffSide::Staged, index);
+    project_frame_with_deletion(&mut workbench, &state, "old second");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, "git.diff.show-staged");
+    project_frame_with_deletion(&mut workbench, &state, "old second");
+    assert_eq!(workbench.documents.position(7, 1), Some((0, 0)));
+    (workbench, state, subscription)
+}
+
+#[test]
+fn unstaging_from_the_explicit_staged_comparison_keeps_the_visible_selections() {
+    let cursors = [1, 3].map(|row| zess_text::Cursor {
+        row,
+        anchor_row: row,
+        column: 3,
+        anchor_column: 1,
+    });
+    for remaining in [true, false] {
+        let (mut workbench, state, subscription) = open_explicit_staged_comparison(remaining);
+        workbench
+            .documents
+            .text_mut(9)
+            .unwrap()
+            .set_selections(1, &cursors, 1);
+        let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
+        let [Effect::Command(action @ CommandAction::ApplyPagePatch { request, .. })] =
+            effects.as_slice()
+        else {
+            panic!("the second hunk should produce one patch")
+        };
+        assert_eq!(request.rows, [PatchRow(6)..=PatchRow(9)]);
+        let id = zess_protocol::RequestId(11);
+        workbench.begin_git_command(id, action).unwrap();
+        let files = ["note.txt"];
+        let staged = if remaining { &files[..] } else { &[] };
+        let after = git_worktree_snapshot(&state, &files, staged, &files);
+        workbench.finish_git_command(
+            id,
+            Some(&zess_protocol::CommandOutcome::GitUpdated { scan: after.scan }),
+        );
+        let generation = sidebar_generation(&workbench);
+        publish_project_sidebar(
+            &mut workbench,
+            &state,
+            subscription,
+            generation,
+            after,
+            &files,
+        );
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        let index = "new a\ncontext\nold b\nold second\nend\n";
+        let buffer = if remaining {
+            assert_eq!(read.2, DiffSide::Staged);
+            publish_project_file(
+                &mut workbench,
+                &state,
+                &read,
+                10,
+                "old a\ncontext\nold b\nold second\nend\n",
+                index,
+            );
+            10
+        } else {
+            assert_eq!(read.2, DiffSide::Unstaged);
+            publish_comparison(
+                &mut workbench,
+                &state,
+                &read,
+                7,
+                GitComparison::Unstaged {
+                    target: read.3.clone(),
+                    baseline: index_snapshot("note.txt", "updated", index),
+                },
+            );
+            7
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while project_pane(&workbench).buffer_id != buffer
+            || workbench.active_document(&state).is_none()
+        {
+            workbench.poll_git_comparison();
+            workbench.render(&state, 100, 12).unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let text = workbench.documents.text(buffer).unwrap();
+        assert_eq!(text.selections(1), cursors);
+        assert_eq!(text.view(1).selection().primary_index(), 1);
+    }
+}
+
+#[test]
 fn an_exact_index_to_live_change_skips_unstage_and_stages_the_live_text() {
     let (mut workbench, state, _) = open_combined_project_diff();
     let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
@@ -209,9 +401,8 @@ fn an_exact_index_to_live_change_skips_unstage_and_stages_the_live_text() {
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "working");
     assert!(command(&mut workbench, &state, "git.diff.unstage-hunk").is_empty());
     assert!(workbench.documents.requests().is_empty());
-    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
+    assert_eq!(workbench.documents.position(7, 1), Some((0, 0)));
 
-    mouse(&mut workbench, &state, &frame, MouseKind::Press, "working");
     command(&mut workbench, &state, "git.diff.stage-hunk");
     let requests = workbench.documents.requests();
     let [
@@ -508,8 +699,8 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
     );
     assert!(workbench.active_git_baseline().is_some());
     workbench.finish_git_command(id, Some(&zess_protocol::CommandOutcome::Applied));
-    assert!(workbench.active_git_baseline().is_none());
-    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
+    let (baseline, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(baseline.view(BASELINE_VIEW).cursor(), (0, 0));
     mouse(
         &mut workbench,
         &state,

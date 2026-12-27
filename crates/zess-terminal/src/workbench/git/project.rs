@@ -793,17 +793,23 @@ impl ProjectDiff {
             .is_some_and(|file| self.retained.contains_key(&file.path))
     }
 
+    fn combined_editor(&self, file: usize) -> Option<&DiffEditor> {
+        let path = self.combined_path(file)?;
+        Some(&self.combined.get(path)?.editor)
+    }
+
+    fn displayed_comparison_key(&self, file: usize) -> Option<ComparisonKey> {
+        if self.retained(file) || self.combined_editor(file).is_some() {
+            return None;
+        }
+        self.key(file)
+    }
+
     fn editor(&self, file: usize) -> Option<&DiffEditor> {
-        if let Some(editor) = self.retained.get(&self.files.get(file)?.path) {
-            return Some(editor);
-        }
-        if let Some(combined) = self
-            .combined_path(file)
-            .and_then(|path| self.combined.get(path))
-        {
-            return Some(&combined.editor);
-        }
-        self.editors.get(&self.key(file)?)
+        self.retained
+            .get(&self.files.get(file)?.path)
+            .or_else(|| self.combined_editor(file))
+            .or_else(|| self.editors.get(&self.key(file)?))
     }
 
     fn editor_mut(&mut self, file: usize) -> Option<&mut DiffEditor> {
@@ -1623,8 +1629,7 @@ impl ProjectDiff {
     }
 
     pub(super) fn active_combined(&self) -> bool {
-        self.combined_path(self.active)
-            .is_some_and(|path| self.combined.contains_key(path))
+        self.combined_editor(self.active).is_some()
     }
 
     pub(super) fn jump_file(
@@ -1699,13 +1704,17 @@ impl ProjectDiff {
             let Some(next) = by_path.get(previous.path.as_str()) else {
                 continue;
             };
-            if *next == previous
-                || self.retained(index)
-                || self.combined.contains_key(&previous.path)
-            {
+            if *next == previous {
                 continue;
             }
-            let Some(key) = self.key(index) else {
+            // Once the explicit side closes, the hidden combined editor must
+            // not replace the position of the comparison the user was reading.
+            if self.explicit_side(previous).is_some()
+                && (next.staged.is_none() || next.unstaged.is_none())
+            {
+                self.combined.remove(&previous.path);
+            }
+            let Some(key) = self.displayed_comparison_key(index) else {
                 continue;
             };
             let included = next.target(key.0) == Some(&key.1);
@@ -3876,7 +3885,7 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
         let selected = self.git_has_selection(state);
-        let advance = !selected && matches!(action, HunkAction::Stage | HunkAction::Unstage);
+        let advance = !selected && action == HunkAction::Stage;
         let git = self
             .git
             .as_mut()
@@ -3949,6 +3958,7 @@ impl Workbench {
                     matches!(action, HunkAction::Stage | HunkAction::Unstage),
                     "select a Git change"
                 );
+                self.cancel_git_project_hunk_jump();
             }
             return Ok(true);
         }
@@ -4243,9 +4253,7 @@ impl Workbench {
         for project in git.projects.values_mut() {
             if let Ok(document) = &section.content
                 && let Some(file) = project.file(&key.1.path)
-                && project.key(file).as_ref() == Some(&key)
-                && !project.combined.contains_key(&key.1.path)
-                && !project.retained(file)
+                && project.displayed_comparison_key(file).as_ref() == Some(&key)
                 && project.editors.get(&key).is_some_and(|editor| {
                     editor.pane.buffer_id != document.buffer_id
                         && editor.section_geometry_available(&self.documents)
