@@ -378,7 +378,7 @@ impl TextBuffer {
         );
         let view = self.views.get_mut(&id).unwrap();
         if view.mode != mode {
-            view.cancel_pending_input();
+            view.cancel_pending_input(self.rope.slice(..));
             view.mode = mode;
         }
 
@@ -391,6 +391,7 @@ impl TextBuffer {
         );
         view.scroll = scroll.min(self.rope.len_lines().saturating_sub(1));
         view.horizontal_scroll = horizontal_scroll;
+        view.horizontal_layout = None;
         view.wrapped = None;
         view.scroll_mode = ScrollMode::UserControlled;
         self.refresh_cursors();

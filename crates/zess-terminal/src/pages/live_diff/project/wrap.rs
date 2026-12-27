@@ -63,8 +63,10 @@ impl Wrapping {
         self.locate(row).0
     }
 
-    pub(super) fn continuation(&self, row: usize) -> usize {
-        self.locate(row).1.map_or(0, |pair| row - pair.rows.start)
+    pub(super) fn continuation_start(&self, row: usize, source: SectionSource) -> Option<usize> {
+        let pair = self.locate(row).1?;
+        let index = (row - pair.rows.start).checked_sub(1)?;
+        pair.starts(source).get(index).copied()
     }
 
     pub(super) fn cursor_offset(

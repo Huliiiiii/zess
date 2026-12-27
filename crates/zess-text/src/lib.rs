@@ -32,10 +32,13 @@ use zess_ui::{FrameRow, JUMP_LABEL_STYLE, SELECTION_STYLE, ScrollMode, Span};
 mod commands;
 mod diagnostics;
 pub mod diff;
+mod jump;
 mod source;
 mod wrap;
 pub use diagnostics::DiagnosticDirection;
 pub use helix_core::Selection;
+use jump::TextPosition;
+pub use jump::TrackedJump;
 pub use source::{SourceCopyCommand, SourceLine};
 pub use wrap::wrap_indicator_width;
 pub use zess_protocol::editor_events::Cursor;
@@ -282,11 +285,7 @@ enum PendingInput {
     None,
     Regex {
         kind: TextPromptKind,
-        selection: Selection,
-        scroll: usize,
-        wrapped: Option<wrap::Viewport>,
-        horizontal_scroll: usize,
-        scroll_mode: ScrollMode,
+        origin: TextPosition,
         input: String,
     },
     GotoWord {
@@ -381,6 +380,13 @@ enum Projection {
     WrappedRows(Vec<ops::Range<usize>>),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct HorizontalLayout {
+    version: u64,
+    tab_width: usize,
+    width: usize,
+}
+
 #[derive(Clone)]
 pub struct TextView {
     selection: Selection,
@@ -394,7 +400,7 @@ pub struct TextView {
     viewport_height: usize,
     projection: Option<Projection>,
     highlights: VisibleHighlights,
-    viewport_version: u64,
+    horizontal_layout: Option<HorizontalLayout>,
     count: CommandCount,
     pending: PendingInput,
     clipboard_read: Option<u64>,
@@ -417,7 +423,7 @@ impl Default for TextView {
             viewport_height: 1,
             projection: None,
             highlights: VisibleHighlights::default(),
-            viewport_version: 0,
+            horizontal_layout: None,
             count: CommandCount::default(),
             pending: PendingInput::None,
             clipboard_read: None,
@@ -434,6 +440,9 @@ impl TextView {
     }
     pub const fn scroll(&self) -> usize {
         self.scroll
+    }
+    pub const fn scroll_mode(&self) -> ScrollMode {
+        self.scroll_mode
     }
     pub const fn horizontal_scroll(&self) -> usize {
         self.horizontal_scroll
@@ -488,22 +497,10 @@ impl TextView {
             .collect()
     }
 
-    fn cancel_pending_input(&mut self) {
+    fn cancel_pending_input(&mut self, slice: RopeSlice<'_>) {
         self.clipboard_read = None;
-        if let PendingInput::Regex {
-            selection,
-            scroll,
-            wrapped,
-            horizontal_scroll,
-            scroll_mode,
-            ..
-        } = std::mem::take(&mut self.pending)
-        {
-            self.selection = selection;
-            self.scroll = scroll;
-            self.wrapped = wrapped;
-            self.horizontal_scroll = horizontal_scroll;
-            self.scroll_mode = scroll_mode;
+        if let PendingInput::Regex { origin, .. } = std::mem::take(&mut self.pending) {
+            self.restore_position(slice, origin);
         }
         self.count.clear();
         self.register = None;
@@ -513,8 +510,8 @@ impl TextView {
 #[derive(Default, Debug)]
 pub struct TextEffect {
     pub changed: bool,
-    /// Selection before a completed jump, excluding intermediate search previews.
-    pub jump_origin: Option<Selection>,
+    /// A jump changed the selection. Search previews are excluded.
+    pub jumped: bool,
     pub prompt: Option<TextPromptKind>,
     pub message: Option<String>,
     pub clipboard: Option<String>,
@@ -1198,6 +1195,14 @@ impl TextBuffer {
             .is_some_and(|view| !matches!(view.pending, PendingInput::None))
     }
 
+    /// Choosing a complete word label is the first input that can move the selection.
+    pub fn awaiting_word_target(&self, id: u64) -> bool {
+        matches!(
+            self.views.get(&id).map(|view| &view.pending),
+            Some(PendingInput::GotoWord { first: Some(_), .. })
+        )
+    }
+
     pub fn pending_prompt(&self, id: u64) -> Option<TextPromptKind> {
         match &self.views.get(&id)?.pending {
             PendingInput::Regex { kind, .. } => Some(*kind),
@@ -1227,7 +1232,7 @@ impl TextBuffer {
     /// Cancels pending input, restoring the selection from before a pattern preview.
     pub fn cancel_pending_command(&mut self, id: u64) {
         if let Some(view) = self.views.get_mut(&id) {
-            view.cancel_pending_input();
+            view.cancel_pending_input(self.rope.slice(..));
         }
         self.refresh_cursors();
     }
@@ -1284,7 +1289,7 @@ impl TextBuffer {
             Selection::new(ranges, selection.primary_index()).ensure_invariants(new_slice)
         };
         for view in self.views.values_mut() {
-            view.cancel_pending_input();
+            view.cancel_pending_input(self.rope.slice(..));
             view.highlights.clear();
             view.selection = remap(&view.selection);
             view.scroll = view.scroll.min(new_slice.len_lines().saturating_sub(1));
@@ -1362,7 +1367,7 @@ impl TextBuffer {
             let slice = self.rope.slice(..);
 
             for view in self.views.values_mut() {
-                view.cancel_pending_input();
+                view.cancel_pending_input(self.rope.slice(..));
                 view.insert_recording = InsertRecording::Idle;
                 view.mode = TextMode::Normal;
                 view.selection = view.selection.clone().ensure_invariants(slice);
@@ -1383,20 +1388,8 @@ impl TextBuffer {
             return Ok(TextEffect::default());
         }
         let view = self.views.get_mut(&id).unwrap();
-        if let PendingInput::Regex {
-            selection,
-            scroll,
-            wrapped,
-            horizontal_scroll,
-            scroll_mode,
-            ..
-        } = &view.pending
-        {
-            view.selection = selection.clone();
-            view.scroll = *scroll;
-            view.wrapped = wrapped.clone();
-            view.horizontal_scroll = *horizontal_scroll;
-            view.scroll_mode = *scroll_mode;
+        if let PendingInput::Regex { origin, .. } = &view.pending {
+            view.restore_position(self.rope.slice(..), origin.clone());
         }
         if !value.is_empty()
             && let Ok(regex) = self.build_regex(value)
@@ -1425,20 +1418,8 @@ impl TextBuffer {
         );
 
         let view = self.views.get_mut(&id).unwrap();
-        if let PendingInput::Regex {
-            selection,
-            scroll,
-            wrapped,
-            horizontal_scroll,
-            scroll_mode,
-            ..
-        } = &view.pending
-        {
-            view.selection = selection.clone();
-            view.scroll = *scroll;
-            view.wrapped = wrapped.clone();
-            view.horizontal_scroll = *horizontal_scroll;
-            view.scroll_mode = *scroll_mode;
+        if let PendingInput::Regex { origin, .. } = &view.pending {
+            view.restore_position(self.rope.slice(..), origin.clone());
         }
         let register = view.prompt_register;
         let result = if value.is_empty() {
@@ -1456,19 +1437,19 @@ impl TextBuffer {
         result?;
         let clipboard = self.write_register(register, vec![value.into()])?;
         let view = self.views.get_mut(&id).unwrap();
-        let jump_origin = match std::mem::take(&mut view.pending) {
+        let jumped = match std::mem::take(&mut view.pending) {
             PendingInput::Regex {
                 kind: TextPromptKind::SearchForward | TextPromptKind::SearchBackward,
-                selection,
+                origin,
                 ..
             } => {
                 *self.registers.search_register.lock().unwrap() = register;
-                Some(selection)
+                origin.selection != view.selection
             }
-            _ => None,
+            _ => false,
         };
         Ok(TextEffect {
-            jump_origin,
+            jumped,
             clipboard: if register == '*' {
                 None
             } else {
@@ -1586,10 +1567,10 @@ impl TextBuffer {
         target.scroll = view.scroll;
         target.scroll_mode = view.scroll_mode;
         target.horizontal_scroll = view.horizontal_scroll;
+        target.horizontal_layout = view.horizontal_layout;
         target.highlights.copy_from(&view.highlights);
         target.viewport_width = view.viewport_width;
         target.viewport_height = view.viewport_height;
-        target.viewport_version = view.viewport_version;
     }
 
     pub fn clone_view(&mut self, from: u64, to: u64) {
@@ -1934,7 +1915,7 @@ impl TextBuffer {
 
             let syntax_failed = self.syntax_error().is_some();
             for view in self.views.values_mut() {
-                view.cancel_pending_input();
+                view.cancel_pending_input(self.rope.slice(..));
                 view.selection = view.selection.clone().map(changes);
                 if syntax_failed {
                     view.highlights.clear();
@@ -2572,7 +2553,6 @@ impl TextBuffer {
     fn invalidate_language_layout(&mut self) {
         for view in self.views.values_mut() {
             view.highlights.clear();
-            view.viewport_version = self.version.wrapping_sub(1);
         }
     }
 
@@ -2810,7 +2790,7 @@ impl TextBuffer {
                 slice.byte_to_char(found.end()),
             )
             .with_direction(primary.direction());
-            view.selection = match movement {
+            let selection = match movement {
                 Movement::Extend => view.selection.clone().push(range),
                 Movement::Move => view
                     .selection
@@ -2818,7 +2798,7 @@ impl TextBuffer {
                     .replace(view.selection.primary_index(), range),
             }
             .ensure_invariants(slice);
-            view.scroll_mode = ScrollMode::FollowSelection;
+            view.jump_to(selection);
         }
         Ok(())
     }
@@ -2871,6 +2851,11 @@ impl TextBuffer {
     pub fn scroll_view_to_line(&mut self, id: u64, line: usize) {
         self.set_view_top_line(id, line);
         self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::UserControlled;
+    }
+
+    pub fn set_scroll_mode(&mut self, id: u64, mode: ScrollMode) {
+        self.ensure_view(id);
+        self.views.get_mut(&id).unwrap().scroll_mode = mode;
     }
 
     pub fn scroll_view(&mut self, id: u64, horizontal: isize, vertical: isize) {
@@ -3172,25 +3157,25 @@ impl TextBuffer {
         let tab_width = self.indentation().1;
 
         let view = &self.views[&id];
-        let maximum_column = if view.scroll_mode == ScrollMode::FollowSelection
-            || view.horizontal_scroll == 0
-            || (view.viewport_width == width && view.viewport_version == self.version)
+        let layout = HorizontalLayout {
+            version: self.version,
+            tab_width,
+            width,
+        };
+        let maximum_column = if view.scroll_mode == ScrollMode::UserControlled
+            && view.horizontal_scroll > 0
+            && view.horizontal_layout != Some(layout)
         {
-            None
-        } else {
             Some(self.maximum_line_width())
+        } else {
+            None
         };
         let slice = self.rope.slice(..);
         let view = self.views.get_mut(&id).unwrap();
         view.wrapped = None;
-        if let Some(maximum_column) = maximum_column {
-            view.horizontal_scroll = view
-                .horizontal_scroll
-                .min(maximum_column.saturating_sub(width));
-        }
+        view.horizontal_layout = Some(layout);
         view.viewport_width = width;
         view.viewport_height = height;
-        view.viewport_version = self.version;
         if view.scroll_mode == ScrollMode::UserControlled {
             view.scroll = view
                 .scroll
@@ -3201,6 +3186,14 @@ impl TextBuffer {
         let line_start = slice.line_to_char(row);
         let cursor_column =
             visual_width(&slice.slice(line_start..cursor_char).to_string(), tab_width);
+
+        let cursor_end = cursor_column + 1;
+        if let Some(maximum) = maximum_column {
+            // A cursor at a newline or EOF can occupy one cell beyond the text.
+            view.horizontal_scroll = view
+                .horizontal_scroll
+                .min(maximum.max(cursor_end).saturating_sub(width));
+        }
 
         if view.scroll_mode == ScrollMode::FollowSelection && row < view.scroll {
             view.scroll = row;
@@ -3214,9 +3207,9 @@ impl TextBuffer {
         {
             view.horizontal_scroll = cursor_column;
         } else if view.scroll_mode == ScrollMode::FollowSelection
-            && cursor_column >= view.horizontal_scroll + width.max(1)
+            && cursor_end > view.horizontal_scroll + width.max(1)
         {
-            view.horizontal_scroll = cursor_column + 1 - width.max(1);
+            view.horizontal_scroll = cursor_end - width.max(1);
         }
 
         (row, cursor_column)

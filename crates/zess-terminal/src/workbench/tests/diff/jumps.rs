@@ -32,6 +32,9 @@ fn a_pending_hunk_jump_returns_to_the_original_file_and_baseline_column() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
+    let before = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(before.cursor, Some(hit(&before, "added")));
+    let first_file = hit(&before, "removed text");
     command(&mut workbench, &state, "jump-backward");
     let frame = workbench.render(&state, 100, 12).unwrap();
     assert_eq!(frame.cursor, Some(hit(&frame, "text")));
@@ -41,7 +44,8 @@ fn a_pending_hunk_jump_returns_to_the_original_file_and_baseline_column() {
     );
     command(&mut workbench, &state, "jump-forward");
     let frame = workbench.render(&state, 100, 12).unwrap();
-    assert_eq!(frame.cursor, Some(hit(&frame, "added")));
+    assert_eq!(frame.cursor, before.cursor);
+    assert_eq!(hit(&frame, "removed text"), first_file);
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:beta.txt")
@@ -136,11 +140,15 @@ fn visit_source_from_file_diff() -> (Workbench, SessionSnapshot, DocumentPane) {
     let (mut workbench, mut state, pane) = workbench_with_a_modified_document();
     select_file_deletion(&mut workbench, &mut state, pane);
     let effects = command(&mut workbench, &state, "preview.open-source");
-    let [Effect::OpenComparisonSource { source, .. }] = effects.as_slice() else {
+    let Some(Effect::DocumentJump {
+        source,
+        action: CommandAction::OpenComparisonSource { .. },
+    }) = effects.into_iter().next()
+    else {
         panic!("opening a comparison source should request a document location");
     };
     workbench
-        .document_location_opened(*source, pane.buffer_id, Some(0), 1, &state)
+        .document_location_opened(source, pane.buffer_id, Some(0), 1, &state)
         .unwrap();
     assert!(!workbench.active_git_comparison());
     (workbench, state, pane)
@@ -225,11 +233,16 @@ fn opening_project_source_and_jumping_back_restores_the_deleted_line() {
     let cursor = workbench.render(&state, 100, 12).unwrap().cursor;
     assert!(workbench.active_git_baseline().is_some());
     let effects = command(&mut workbench, &state, "preview.open-source");
-    let [Effect::OpenComparisonSource { source, .. }] = effects.as_slice() else {
+    let Some(Effect::DocumentJump {
+        source,
+        action: CommandAction::OpenComparisonSource { .. },
+    }) = effects.into_iter().next()
+    else {
         panic!("the project diff should request a document location");
     };
+    let view = source.pane.view_id;
     workbench
-        .document_location_opened(*source, 7, Some(0), 1, &state)
+        .document_location_opened(source, 7, Some(0), 1, &state)
         .unwrap();
     assert!(!workbench.active_git_project());
     command(&mut workbench, &state, "jump-backward");
@@ -237,8 +250,5 @@ fn opening_project_source_and_jumping_back_restores_the_deleted_line() {
     assert_eq!(workbench.render(&state, 100, 12).unwrap().cursor, cursor);
     command(&mut workbench, &state, "jump-forward");
     assert!(!workbench.active_git_project());
-    assert_eq!(
-        workbench.documents.position(7, source.view_id),
-        Some((0, 0))
-    );
+    assert_eq!(workbench.documents.position(7, view), Some((0, 0)));
 }

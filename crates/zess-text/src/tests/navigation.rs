@@ -348,7 +348,7 @@ fn cancelling_a_search_restores_the_selection_mode_and_viewport() {
         (view.scroll, view.horizontal_scroll),
         (original.scroll, original.horizontal_scroll)
     );
-    assert!(view.scroll_mode == original.scroll_mode);
+    assert_eq!(view.scroll_mode, original.scroll_mode);
 }
 
 #[test]
@@ -575,4 +575,63 @@ fn restored_wrapped_views_preserve_manual_scroll_and_reveal_a_followed_cursor() 
         rendered_text(&buffer.render_wrapped(3, 4, 2, true, "")),
         "efgh\nijkl"
     );
+}
+
+#[test]
+fn jump_back_keeps_the_line_ending_cursor_visible_after_manual_scroll() {
+    let mut buffer = TextBuffer::new("abcdefgh\nfoo\n");
+    buffer.select_at(1, 8, false);
+    buffer.render(1, 4, 2, true);
+    buffer.scroll_view(1, 0, -1);
+    let before = buffer.render(1, 4, 2, true);
+    assert_eq!(before.cursor, Some((3, 0)));
+
+    let jump = buffer.track_jump(1);
+    buffer.execute(1, TextCommand::GotoFileStart).unwrap();
+    buffer.render(1, 4, 2, true);
+    buffer.restore_jump(1, &jump);
+    let restored = buffer.render(1, 4, 2, true);
+    assert_eq!(restored.cursor, Some((3, 0)));
+    assert_eq!(restored.hit_positions[0][0], 5);
+
+    let wide = buffer.render(1, 9, 2, true);
+    assert_eq!(wide.cursor, Some((8, 0)));
+}
+
+#[test]
+fn jump_back_preserves_a_wrapped_continuation_above_empty_space_at_eof() {
+    let mut buffer = TextBuffer::new("ABCDEFGHIJKLMNO");
+    buffer.select_at(1, 14, false);
+    buffer.render_wrapped(1, 4, 2, true, ">");
+    let before = buffer.render_wrapped(1, 4, 4, true, ">");
+    assert_eq!(rendered_text(&before), ">KLM\n>NO");
+
+    let jump = buffer.track_jump(1);
+    buffer.execute(1, TextCommand::GotoFileStart).unwrap();
+    buffer.render_wrapped(1, 4, 4, true, ">");
+    buffer.restore_jump(1, &jump);
+    let restored = buffer.render_wrapped(1, 4, 4, true, ">");
+    assert_eq!(rendered_text(&restored), ">KLM\n>NO");
+    assert_eq!(restored.cursor, Some((2, 1)));
+
+    buffer.restore_jump(1, &jump);
+    let wide = buffer.render_wrapped(1, 16, 4, true, ">");
+    assert_eq!(rendered_text(&wide), "ABCDEFGHIJKLMNO");
+}
+
+#[test]
+fn jump_back_tracks_the_top_row_through_an_edit_in_another_view() {
+    let mut buffer = TextBuffer::new("one\ntwo\nthree\nfour\nfive");
+    buffer.select_at(1, buffer.rope().line_to_char(3), false);
+    buffer.render(1, 8, 2, true);
+    buffer.select_at(1, buffer.rope().line_to_char(2), false);
+    let jump = buffer.track_jump(1);
+    buffer.execute(1, TextCommand::GotoFileStart).unwrap();
+
+    buffer.set_text_mode(2, TextMode::Insert).unwrap();
+    buffer.input_text(2, "new\n").unwrap();
+    buffer.restore_jump(1, &jump);
+    let restored = buffer.render(1, 8, 2, true);
+    assert_eq!(rendered_text(&restored), "three\nfour");
+    assert_eq!(restored.cursor, Some((0, 0)));
 }

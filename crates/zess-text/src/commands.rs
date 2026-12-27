@@ -188,7 +188,7 @@ impl TextBuffer {
         id: u64,
         command: TextCommand,
         explicit_count: Option<usize>,
-    ) -> Selection {
+    ) -> bool {
         let line = match explicit_count {
             Some(count) => count.saturating_sub(1),
             None if command == TextCommand::GotoFileStart => 0,
@@ -202,10 +202,10 @@ impl TextBuffer {
             .clone()
             .transform(|range| range.put_cursor(slice, pos, extend));
 
-        std::mem::replace(
-            &mut self.views.get_mut(&id).unwrap().selection,
-            selection.ensure_invariants(slice),
-        )
+        self.views
+            .get_mut(&id)
+            .unwrap()
+            .jump_to(selection.ensure_invariants(slice))
     }
 
     fn select_lines_above(&mut self, id: u64, count: usize) {
@@ -509,11 +509,7 @@ impl TextBuffer {
         let view = self.views.get_mut(&id).unwrap();
         view.pending = PendingInput::Regex {
             kind,
-            selection: view.selection.clone(),
-            scroll: view.scroll,
-            wrapped: view.wrapped.clone(),
-            horizontal_scroll: view.horizontal_scroll,
-            scroll_mode: view.scroll_mode,
+            origin: view.position(self.rope.slice(..)),
             input: String::new(),
         };
         view.prompt_register = selected_register.unwrap_or('/');
@@ -720,7 +716,7 @@ impl TextBuffer {
             | TextCommand::PageHalfUp
             | TextCommand::PageHalfDown => self.move_selection(id, command, count, source_distance),
             TextCommand::GotoFileStart | TextCommand::GotoFileEnd => {
-                effect.jump_origin = Some(self.goto_file_boundary(id, command, explicit_count));
+                effect.jumped = self.goto_file_boundary(id, command, explicit_count);
             }
             TextCommand::SelectLines | TextCommand::ExtendLines => {
                 self.select_lines(id, count, command == TextCommand::ExtendLines);
@@ -813,8 +809,9 @@ impl TextBuffer {
                 effect.prompt = Some(self.start_regex_prompt(id, command, selected_register));
             }
             TextCommand::SearchNext | TextCommand::SearchPrevious => {
-                effect.jump_origin = Some(self.views[&id].selection.clone());
+                let previous = self.views[&id].selection.clone();
                 self.repeat_search(id, command, selected_register, count)?;
+                effect.jumped = previous != self.views[&id].selection;
             }
             TextCommand::CollapseSelection => {
                 let slice = self.rope.slice(..);
@@ -878,14 +875,12 @@ impl TextBuffer {
         source_distance: &dyn Fn(usize, usize) -> usize,
     ) -> Result<TextEffect> {
         self.ensure_view(id);
-        if !matches!(
-            command,
-            TextCommand::GotoWord
-                | TextCommand::SelectRegex
-                | TextCommand::SplitRegex
-                | TextCommand::SearchForward
-                | TextCommand::SearchBackward
-        ) {
+        if !command.starts_jump()
+            && !matches!(
+                command,
+                TextCommand::GotoWord | TextCommand::SelectRegex | TextCommand::SplitRegex
+            )
+        {
             self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::FollowSelection;
         }
 
@@ -1245,11 +1240,7 @@ impl TextBuffer {
         if let PendingInput::Regex {
             kind,
             mut input,
-            selection,
-            scroll,
-            wrapped,
-            horizontal_scroll,
-            scroll_mode,
+            origin,
         } = pending
         {
             if key == TextInput::Enter {
@@ -1262,11 +1253,7 @@ impl TextBuffer {
                 }
                 self.views.get_mut(&id).unwrap().pending = PendingInput::Regex {
                     kind,
-                    selection,
-                    scroll,
-                    wrapped,
-                    horizontal_scroll,
-                    scroll_mode,
+                    origin,
                     input: input.clone(),
                 };
                 self.preview_prompt(id, kind, &input)?;
@@ -1294,8 +1281,7 @@ impl TextBuffer {
                     };
                     let selection = Selection::single(range.anchor, range.head)
                         .ensure_invariants(self.rope.slice(..));
-                    effect.jump_origin = Some(std::mem::replace(&mut view.selection, selection));
-                    view.scroll_mode = ScrollMode::FollowSelection;
+                    effect.jumped = view.jump_to(selection);
                 }
             } else if index * 26 < words.len() {
                 self.views.get_mut(&id).unwrap().pending = PendingInput::GotoWord {

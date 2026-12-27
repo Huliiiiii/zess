@@ -34,14 +34,13 @@ pub(super) enum OperationCompletion {
         next_file: String,
     },
     PageCommand {
-        source_item: Option<String>,
+        source_item: Option<crate::pages::ItemJumpOrigin>,
         _edit: Option<PendingFileEdit>,
     },
     SavePage {
         model: zess_protocol::resource::PageId,
     },
     GitPatch,
-    Definition,
     WorkspaceAction {
         id: u64,
         acknowledged_change: Option<ClientActionKind>,
@@ -54,9 +53,7 @@ pub(super) enum OperationCompletion {
     OpenDocument {
         view_id: u64,
     },
-    DocumentLocationOpened {
-        source: zess_protocol::workspace_view::DocumentPane,
-    },
+    DocumentJump(workbench::JumpSource),
     DiscardScratch {
         buffer_id: u64,
     },
@@ -120,11 +117,19 @@ impl OperationCompletion {
                 purpose: purpose.clone(),
             },
             CommandAction::Invoke {
-                target: CommandTarget::Page { input, .. },
+                target:
+                    CommandTarget::Page {
+                        input,
+                        subscription_id,
+                    },
                 ..
             }
             | CommandAction::Request {
-                target: CommandTarget::Page { input, .. },
+                target:
+                    CommandTarget::Page {
+                        input,
+                        subscription_id,
+                    },
                 ..
             } => {
                 if let Some((subscription_id, next_file)) = workbench.next_git_sidebar_file(action)
@@ -135,7 +140,8 @@ impl OperationCompletion {
                     }
                 } else {
                     Self::PageCommand {
-                        source_item: input.selection.primary.clone(),
+                        source_item: workbench
+                            .page_command_origin(*subscription_id, &input.selection),
                         _edit: workbench
                             .pages
                             .track_file_edit(action, workbench.editor.catalog()),
@@ -148,7 +154,6 @@ impl OperationCompletion {
             CommandAction::DiscardScratch { buffer_id, .. } => Self::DiscardScratch {
                 buffer_id: *buffer_id,
             },
-            CommandAction::GotoDefinition { .. } => Self::Definition,
             _ => Self::None,
         }
     }
@@ -183,10 +188,9 @@ impl OperationCompletion {
             | Self::GitPatch
             | Self::GitSidebarStage { .. }
             | Self::PageCommand { .. }
-            | Self::Definition
             | Self::WorkspaceAction { .. }
             | Self::OpenDocument { .. }
-            | Self::DocumentLocationOpened { .. } => {}
+            | Self::DocumentJump(_) => {}
         }
     }
 }
@@ -728,13 +732,12 @@ impl ClientCommands {
                     operation.completion,
                     OperationCompletion::OpenDocument { .. }
                         | OperationCompletion::GitCommit { .. }
-                        | OperationCompletion::DocumentLocationOpened { .. }
+                        | OperationCompletion::DocumentJump(_)
                         | OperationCompletion::DiscardScratch { .. }
                         | OperationCompletion::SavePage { .. }
                         | OperationCompletion::PageCommand { .. }
                         | OperationCompletion::GitPatch
                         | OperationCompletion::GitSidebarStage { .. }
-                        | OperationCompletion::Definition
                         | OperationCompletion::PagePrompt { .. }
                         | OperationCompletion::Reload { .. }
                 )
@@ -846,24 +849,15 @@ impl ClientCommands {
                     ui.dirty = true;
                 }
             }
-            OperationCompletion::DocumentLocationOpened { source } => {
-                if operation.interaction == self.interaction
-                    && let CommandOutcome::DocumentLocationOpened {
-                        buffer_id,
-                        position,
-                        version,
-                    } = outcome
-                {
-                    workbench
-                        .document_location_opened(source, *buffer_id, *position, *version, state)?;
-                    ui.dirty = true;
+            OperationCompletion::DocumentJump(source) => {
+                if operation.interaction == self.interaction {
+                    ui.dirty |= workbench.complete_document_jump(source, outcome, state)?;
                 }
             }
             OperationCompletion::None
             | OperationCompletion::GitCommit { .. }
             | OperationCompletion::FinishFileLayer
             | OperationCompletion::PageCommand { .. }
-            | OperationCompletion::Definition
             | OperationCompletion::WorkspaceAction { .. } => {}
         }
         Ok(())
@@ -943,23 +937,6 @@ impl ClientCommands {
                 effects.extend(workbench.yank(register, values)?);
                 ui.dirty = true;
             }
-            CommandOutcome::DefinitionFound {
-                source_buffer_id,
-                source_version,
-                buffer_id,
-                position,
-                version,
-            } if interaction == self.interaction => {
-                workbench.definition_found(
-                    source_buffer_id,
-                    source_version,
-                    buffer_id,
-                    position,
-                    version,
-                    state,
-                )?;
-                ui.dirty = true;
-            }
             zess_protocol::CommandOutcome::ClientRequest { request }
                 if interaction == self.interaction =>
             {
@@ -1008,9 +985,8 @@ impl ClientCommands {
             | OperationCompletion::GitPatch
             | OperationCompletion::GitSidebarStage { .. }
             | OperationCompletion::PageCommand { .. }
-            | OperationCompletion::Definition
             | OperationCompletion::OpenDocument { .. }
-            | OperationCompletion::DocumentLocationOpened { .. }
+            | OperationCompletion::DocumentJump(_)
             | OperationCompletion::WorkspaceAction { .. } => {}
         }
         ui.show_notice(reason);

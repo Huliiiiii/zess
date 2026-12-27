@@ -84,13 +84,17 @@ impl Page {
         let PageRows::WorkspaceSearch(search) = &mut self.rows else {
             unreachable!();
         };
-        match update {
+        let page_changed = match update {
             SearchPageUpdate::Loading => {
                 if !search.loading() {
                     search.state = SearchState::Loading(None);
                 }
+                false
             }
-            SearchPageUpdate::Failed(error) => search.state = SearchState::Failed(error),
+            SearchPageUpdate::Failed(error) => {
+                search.state = SearchState::Failed(error);
+                false
+            }
             SearchPageUpdate::Ready(results) => {
                 let previous = std::mem::take(&mut search.state);
                 match previous {
@@ -106,19 +110,23 @@ impl Page {
                             });
                             self.position.selection = ItemSelection::default();
                             self.position.scroll = 0;
+                            true
                         } else {
                             search.state = SearchState::Loading(Some(SearchLoad::Next(start)));
+                            false
                         }
                     }
                     SearchState::Loading(Some(SearchLoad::First)) => {
                         if results.start.is_some() {
                             search.state = SearchState::Loading(Some(SearchLoad::First));
+                            false
                         } else {
                             search.pages = vec![VisitedPage {
                                 data: Rc::new(results),
                                 primary: None,
                             }];
                             search.active = 0;
+                            true
                         }
                     }
                     _ if search.pages.is_empty() => {
@@ -126,15 +134,20 @@ impl Page {
                             data: Rc::new(results),
                             primary: None,
                         });
+                        true
                     }
-                    _ => {}
+                    _ => false,
                 }
             }
+        };
+        if page_changed || search.pages.is_empty() {
+            self.project_workspace_search(height);
+        } else {
+            self.update_search_header();
         }
-        self.project_workspace_search(height);
     }
 
-    pub(super) fn restore_search_match(&mut self, id: &str, height: u16) -> bool {
+    pub(super) fn reveal_search_match(&mut self, primary: &str, height: u16) -> bool {
         let PageRows::WorkspaceSearch(search) = &mut self.rows else {
             return false;
         };
@@ -142,7 +155,7 @@ impl Page {
             page.data
                 .matches
                 .iter()
-                .any(|found| found.id() == id && found.row(&search.filter).is_some())
+                .any(|found| found.id() == primary && found.row(&search.filter).is_some())
         }) else {
             return false;
         };
@@ -150,16 +163,11 @@ impl Page {
             .primary
             .clone_from(&self.position.selection.primary);
         search.active = index;
-        self.position.selection = ItemSelection {
-            primary: Some(id.to_owned()),
-            ..ItemSelection::default()
-        };
-        self.position.scroll = 0;
         self.project_workspace_search(height);
         true
     }
 
-    fn project_workspace_search(&mut self, height: u16) {
+    fn update_search_header(&mut self) {
         let PageRows::WorkspaceSearch(search) = &self.rows else {
             unreachable!("a search projection owns its result pages");
         };
@@ -174,14 +182,24 @@ impl Page {
         }
         if let Some(current) = search.current() {
             current.append_header(&mut self.display.header, pattern, search.active);
+        } else {
+            self.display.header.push_str("workspace search:");
+            self.display.header.push_str(pattern);
+        }
+    }
+
+    fn project_workspace_search(&mut self, height: u16) {
+        self.update_search_header();
+        let PageRows::WorkspaceSearch(search) = &self.rows else {
+            unreachable!("a search projection owns its result pages");
+        };
+        if let Some(current) = search.current() {
             self.display.rows = current
                 .matches
                 .iter()
                 .filter_map(|found| found.row(&search.filter))
                 .collect();
         } else {
-            self.display.header.push_str("workspace search:");
-            self.display.header.push_str(pattern);
             self.display.rows.clear();
         }
         self.position.selection.reconcile(&self.display.rows);

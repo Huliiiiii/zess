@@ -1,8 +1,8 @@
 use super::*;
 use zess_protocol::workspace_view::{DiffFocus, LayerContent};
-use zess_text::TrackedSelection;
+use zess_text::TrackedJump;
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 pub(in crate::workbench) struct GitJump {
     side: DiffSide,
     target: DiffTarget,
@@ -10,40 +10,38 @@ pub(in crate::workbench) struct GitJump {
     point: GitPoint,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 enum Comparison {
-    Project { combined: bool },
-    File { buffer: u64 },
+    Project {
+        combined: bool,
+        viewport: project::ProjectViewport,
+    },
+    File {
+        buffer: u64,
+        viewport: FileViewport,
+    },
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 pub(super) struct GitPoint {
     focus: DiffFocus,
-    selection: TrackedSelection,
+    jump: TrackedJump,
 }
 
 impl GitPoint {
-    fn capture(
-        editor: &mut DiffEditor,
-        documents: &mut Documents,
-        selection: Option<zess_text::Selection>,
-    ) -> Option<Self> {
-        let follows_current = editor.follows_current();
-        let (focus, text, view) = if let Some(text) = editor.active_baseline_mut() {
-            let focus = if follows_current {
-                DiffFocus::SplitDeletion
-            } else {
-                DiffFocus::Baseline
-            };
-            (focus, text, BASELINE_VIEW)
+    fn capture(editor: &mut DiffEditor, documents: &mut Documents) -> Option<Self> {
+        let focus = editor.focus();
+        let (text, view) = if let Some(text) = editor.active_baseline_mut() {
+            (text, BASELINE_VIEW)
         } else {
             let DocumentPane { buffer_id, view_id } = editor.pane;
             documents.position(buffer_id, view_id)?;
-            (DiffFocus::Current, documents.text_mut(buffer_id)?, view_id)
+            (documents.text_mut(buffer_id)?, view_id)
         };
-        let selection =
-            text.track_selection(selection.unwrap_or_else(|| text.view(view).selection().clone()));
-        Some(Self { focus, selection })
+        Some(Self {
+            focus,
+            jump: text.track_jump(view),
+        })
     }
 
     const fn source(&self) -> SectionSource {
@@ -55,7 +53,7 @@ impl GitPoint {
     }
 
     pub(super) fn restore(&self, editor: &mut DiffEditor, documents: &mut Documents) {
-        editor.restore_jump_selection(documents, self.focus, self.selection.selection());
+        editor.restore_jump(documents, self.focus, &self.jump);
     }
 }
 
@@ -63,21 +61,23 @@ impl Workbench {
     pub(in crate::workbench) fn git_jump_location(
         &mut self,
         pane: DocumentPane,
-        selection: Option<zess_text::Selection>,
     ) -> Option<GitJump> {
         let project = self.project_diff_pane(pane.view_id);
         let git = self.git.as_mut()?;
         let comparison = if project {
+            let project = git.project()?;
             Comparison::Project {
-                combined: git.project()?.active_combined(),
+                combined: project.active_combined(),
+                viewport: project.jump_viewport(&mut self.documents)?,
             }
         } else {
             Comparison::File {
                 buffer: pane.buffer_id,
+                viewport: git.comparison.as_ref()?.file_viewport(&mut self.documents),
             }
         };
         let editor = git.active_editor_mut(pane)?;
-        let point = GitPoint::capture(editor, &mut self.documents, selection)?;
+        let point = GitPoint::capture(editor, &mut self.documents)?;
         let (side, target) = editor.target();
         Some(GitJump {
             side,
@@ -103,7 +103,10 @@ impl Workbench {
             point,
         } = location;
         match *comparison {
-            Comparison::Project { combined } => {
+            Comparison::Project {
+                combined,
+                ref viewport,
+            } => {
                 let Some(file) = self
                     .git
                     .as_ref()
@@ -122,41 +125,34 @@ impl Workbench {
                     .projects
                     .get_mut(&Some(layer))
                     .unwrap();
-                project.restore_jump(file, *side, combined, point, &mut self.documents);
+                project.restore_jump(file, *side, combined, point, viewport, &mut self.documents);
                 self.sync_git_project_sidebar();
                 self.activate_git_project();
             }
-            Comparison::File { buffer } => {
-                let Some(editor) = self.git.as_ref().and_then(|git| git.comparison.as_ref()) else {
+            Comparison::File {
+                buffer,
+                ref viewport,
+            } => {
+                let pane = DocumentPane {
+                    view_id: view,
+                    buffer_id: buffer,
+                };
+                if self.git.as_ref().is_none_or(|git| git.comparison.is_none()) {
                     if *side != DiffSide::Unstaged
                         || !self.can_reopen_comparison(layer, buffer, target, state)
-                        || self
-                            .git
-                            .as_ref()
-                            .is_some_and(|git| !matches!(git.query, ComparisonQuery::Idle))
+                        || self.git.as_ref().is_some_and(|git| {
+                            !matches!(git.query, ComparisonQuery::Idle)
+                                && git.query.jump_layer() != Some(layer)
+                        })
                     {
                         return Ok(JumpRestore::Unavailable);
                     }
-                    let git = self
-                        .git
-                        .get_or_insert_with(|| GitWorkspace::new(self.pages.sibling(), false));
-                    git.read_comparison(ComparisonRequest {
-                        view_id: Some(view),
-                        side: *side,
-                        target: target.clone(),
-                        intent: ComparisonIntent::Jump {
-                            layer,
-                            buffer,
-                            point: point.clone(),
-                        },
-                    });
-                    return Ok(JumpRestore::Waiting);
-                };
-                if editor.pane
-                    != (DocumentPane {
-                        view_id: view,
-                        buffer_id: buffer,
-                    })
+                    if !self.reopen_git_comparison(layer, pane, target, viewport.layout)? {
+                        return Ok(JumpRestore::Waiting);
+                    }
+                }
+                let editor = self.git.as_ref().unwrap().comparison.as_ref().unwrap();
+                if editor.pane != pane
                     || self.stack_top(view) != Some(layer)
                     || editor.target() != (*side, target)
                     || editor
@@ -165,12 +161,55 @@ impl Workbench {
                 {
                     return Ok(JumpRestore::Unavailable);
                 }
-                self.reveal_stack_layer(layer)?;
+                if !editor.section_layout_ready(&self.documents) {
+                    return Ok(JumpRestore::Waiting);
+                }
                 let editor = self.git.as_mut().unwrap().comparison.as_mut().unwrap();
                 point.restore(editor, &mut self.documents);
+                editor.restore_file_viewport(viewport, &self.documents);
             }
         }
         Ok(JumpRestore::Restored)
+    }
+
+    fn reopen_git_comparison(
+        &mut self,
+        layer: u64,
+        pane: DocumentPane,
+        target: &DiffTarget,
+        layout: Layout,
+    ) -> Result<bool> {
+        let git = self
+            .git
+            .get_or_insert_with(|| GitWorkspace::new(self.pages.sibling(), false));
+        match &mut git.query {
+            ComparisonQuery::Idle => {
+                git.read_comparison(ComparisonRequest {
+                    view_id: Some(pane.view_id),
+                    side: DiffSide::Unstaged,
+                    target: target.clone(),
+                    intent: ComparisonIntent::Jump { layer },
+                });
+                return Ok(false);
+            }
+            ComparisonQuery::Reading(_) | ComparisonQuery::Invalidated(_) => return Ok(false),
+            ComparisonQuery::PreparingJump(_, editor) => {
+                editor.poll_comparison(&self.documents);
+                if !editor.section_layout_ready(&self.documents) {
+                    return Ok(false);
+                }
+            }
+        }
+        let ComparisonQuery::PreparingJump(_, mut editor) = std::mem::take(&mut git.query) else {
+            unreachable!("only a prepared comparison can be reopened");
+        };
+        self.reveal_stack_layer(layer)?;
+        editor.change_layout(Some(layout));
+        let git = self.git.as_mut().unwrap();
+        git.comparison_layer = Some(layer);
+        git.previous = Some(pane);
+        git.comparison = Some(*editor);
+        Ok(true)
     }
 
     fn can_reopen_comparison(
@@ -188,10 +227,10 @@ impl Workbench {
     }
 
     pub(in crate::workbench) fn cancel_pending_git_jump(&mut self) {
-        if let Some(git) = &self.git
-            && let ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request) =
-                &git.query
-            && matches!(request.intent, ComparisonIntent::Jump { .. })
+        if self
+            .git
+            .as_ref()
+            .is_some_and(|git| git.query.jump_layer().is_some())
         {
             self.close_document_comparison();
         }
@@ -199,30 +238,51 @@ impl Workbench {
 
     pub(super) fn complete_git_jump(
         &mut self,
-        request: &ComparisonRequest,
+        request: ComparisonRequest,
         layer: u64,
-        buffer: u64,
         outcome: GitComparisonOutcome,
         state: &SessionSnapshot,
     ) -> Result<()> {
-        if !self.confirm_git_jump(layer) {
+        let Some(GitJump {
+            comparison: Comparison::File { buffer, .. },
+            target,
+            ..
+        }) = self.confirm_git_jump(layer)
+        else {
             self.close_document_comparison();
             self.cancel_jump_replay();
             return Ok(());
-        }
+        };
         if let GitComparisonOutcome::Document(document) = outcome
-            && document.buffer_id == buffer
-            && matches!(&document.comparison, GitComparison::Unstaged { target, .. } if *target == request.target)
-            && self.can_reopen_comparison(layer, buffer, &request.target, state)
-            && self.stack_layer_view(layer) == request.view_id
+            && document.buffer_id == *buffer
+            && let GitComparison::Unstaged {
+                target: loaded,
+                baseline,
+            } = &document.comparison
+            && loaded == target
+            && self.can_reopen_comparison(layer, *buffer, target, state)
+            && let Some(view_id) = request.view_id
+            && self.stack_layer_view(layer) == Some(view_id)
         {
-            self.reveal_stack_layer(layer)?;
-            self.git.as_mut().unwrap().comparison_layer = Some(layer);
-            self.open_git_comparison(buffer, document.comparison, request, state);
-            self.finish_git_jump(layer, true, state)
+            let pane = DocumentPane {
+                buffer_id: *buffer,
+                view_id,
+            };
+            let lines = self.publish_git_worktree(
+                &state.workspace_root,
+                pane.buffer_id,
+                &request.target.path,
+                baseline,
+            );
+            let mut editor = DiffEditor::comparison(pane, document.comparison);
+            editor.share_comparison_lines(lines);
+            self.git.as_mut().unwrap().query =
+                ComparisonQuery::PreparingJump(request, Box::new(editor));
+            self.poll_git_jump(state)?;
+            Ok(())
         } else {
             self.close_document_comparison();
-            self.finish_git_jump(layer, false, state)
+            self.skip_git_jump(state)
         }
     }
 }

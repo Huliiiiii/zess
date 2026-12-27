@@ -337,8 +337,9 @@ fn jumping_within_a_document_restores_the_first_cursor_without_adding_a_layer() 
             Ok(TextEffect::default())
         })
         .unwrap();
+    let source = workbench.jump_source(pane);
     workbench
-        .document_location_opened(pane, 7, Some(6), 1, &state)
+        .document_location_opened(source, 7, Some(6), 1, &state)
         .unwrap();
     assert_eq!(workbench.documents.position(7, pane.view_id), Some((0, 6)));
     assert_eq!(buffers(&workbench, 1), [7]);

@@ -5,7 +5,7 @@ use zess_ui::Frame;
 
 use super::{presentation::add_subframe, *};
 use crate::pages::live_diff::{
-    BASELINE_VIEW, ComparisonLines, Editor as DiffEditor, Layout, SectionSource,
+    BASELINE_VIEW, ComparisonLines, Editor as DiffEditor, FileViewport, Layout, SectionSource,
     has_explicit_selection,
 };
 use crate::statusline::loading_text;
@@ -70,8 +70,6 @@ enum ComparisonIntent {
     Open,
     Jump {
         layer: u64,
-        buffer: u64,
-        point: jumps::GitPoint,
     },
     Reconnect,
     Refresh,
@@ -94,6 +92,22 @@ enum ComparisonQuery {
     Idle,
     Reading(ComparisonRequest),
     Invalidated(ComparisonRequest),
+    PreparingJump(ComparisonRequest, Box<DiffEditor>),
+}
+
+impl ComparisonQuery {
+    const fn jump_layer(&self) -> Option<u64> {
+        let request = match self {
+            Self::Idle => return None,
+            Self::Reading(request)
+            | Self::Invalidated(request)
+            | Self::PreparingJump(request, _) => request,
+        };
+        match request.intent {
+            ComparisonIntent::Jump { layer } => Some(layer),
+            _ => None,
+        }
+    }
 }
 
 pub(super) enum CursorHunk {
@@ -828,7 +842,10 @@ impl Workbench {
     pub(super) fn invalidate_git_sidebar_comparison(&mut self, paths: Option<&[String]>) {
         if let Some(git) = &mut self.git {
             git.invalidate_comparisons(paths);
-            if git.projects.is_empty() || git.comparison_layer.is_some() {
+            if git.projects.is_empty()
+                || git.comparison_layer.is_some()
+                || git.query.jump_layer().is_some()
+            {
                 self.refresh_single_comparison(paths);
             }
         }
@@ -845,6 +862,12 @@ impl Workbench {
                 if paths.is_none_or(|paths| paths.contains(&request.target.path)) =>
             {
                 git.query = ComparisonQuery::Invalidated(request);
+                return;
+            }
+            ComparisonQuery::PreparingJump(request, _)
+                if paths.is_none_or(|paths| paths.contains(&request.target.path)) =>
+            {
+                git.read_comparison(request);
                 return;
             }
             pending => {
@@ -889,7 +912,8 @@ impl Workbench {
             for project in git.projects.values_mut() {
                 project.discard_comparison_documents(&retired);
             }
-            let reconnect_single = git.comparison_layer.is_some();
+            let reconnect_single =
+                git.comparison_layer.is_some() || git.query.jump_layer().is_some();
             if !reconnect_single {
                 git.query = ComparisonQuery::Idle;
             }
@@ -919,6 +943,7 @@ impl Workbench {
                     self.refresh_single_comparison(None);
                 }
             }
+            ComparisonQuery::PreparingJump(request, _) => git.read_comparison(request),
             ComparisonQuery::Reading(mut request) | ComparisonQuery::Invalidated(mut request) => {
                 if git
                     .comparison
@@ -947,7 +972,11 @@ impl Workbench {
                 project.update_baseline(buffer, baseline, lines);
             }
         }
-        if let Some(comparison) = self.git.as_mut().and_then(|git| git.comparison.as_mut())
+        if let Some(git) = &mut self.git
+            && let Some(comparison) = match &mut git.query {
+                ComparisonQuery::PreparingJump(_, editor) => Some(editor.as_mut()),
+                _ => git.comparison.as_mut(),
+            }
             && comparison.pane.buffer_id == buffer
         {
             comparison.set_baseline(baseline.clone());
@@ -1095,10 +1124,7 @@ impl Workbench {
             buffer_id,
             view_id: previous.view_id,
         };
-        let focus = matches!(
-            request.intent,
-            ComparisonIntent::Open | ComparisonIntent::Jump { .. }
-        );
+        let focus = matches!(request.intent, ComparisonIntent::Open);
         if !focus
             && !matches!(request.intent, ComparisonIntent::Reconnect)
             && !git
@@ -1140,9 +1166,6 @@ impl Workbench {
         }
         panes.set_buffer(pane.view_id, pane.buffer_id);
         self.documents.open(pane.buffer_id);
-        if let ComparisonIntent::Jump { point, .. } = &request.intent {
-            point.restore(git.comparison.as_mut().unwrap(), &mut self.documents);
-        }
         if let Some(position) = previous_position {
             self.positions
                 .insert((pane.buffer_id, pane.view_id), position);
@@ -1164,14 +1187,18 @@ impl Workbench {
         };
         let request = match std::mem::take(&mut git.query) {
             ComparisonQuery::Idle => return Ok(()),
+            pending @ ComparisonQuery::PreparingJump(..) => {
+                git.query = pending;
+                return Ok(());
+            }
             ComparisonQuery::Reading(request) => request,
             ComparisonQuery::Invalidated(request) => {
                 git.read_comparison(request);
                 return Ok(());
             }
         };
-        if let ComparisonIntent::Jump { layer, buffer, .. } = request.intent {
-            return self.complete_git_jump(&request, layer, buffer, outcome, state);
+        if let ComparisonIntent::Jump { layer } = request.intent {
+            return self.complete_git_jump(request, layer, outcome, state);
         }
         if let ComparisonIntent::Symbol { revision, selected } = request.intent {
             self.receive_git_project_symbol(
@@ -1455,7 +1482,7 @@ impl Workbench {
                     .as_ref()
                     .and_then(GitWorkspace::project)
                     .and_then(|project| self.panes.as_ref()?.get(project.view_id))
-                    .and_then(|pane| self.pane_jump_location(pane, None));
+                    .and_then(|pane| self.pane_jump_location(pane));
                 self.begin_git_project_hunk_jump(motion, origin);
                 return Ok(true);
             }
@@ -1839,10 +1866,15 @@ impl Workbench {
                 .active_editor(pane)
                 .context("wait for the Git comparison to finish")?;
             let (_, target) = editor.target();
-            effects.push(Effect::OpenComparisonSource {
-                source: editor.pane,
+            let source = editor.pane;
+            let action = CommandAction::OpenComparisonSource {
+                source_buffer_id: source.buffer_id,
                 path: target.path.clone(),
                 line: editor.source_line(&self.documents)?,
+            };
+            effects.push(Effect::DocumentJump {
+                source: self.jump_source(source),
+                action,
             });
             return Ok(true);
         }
@@ -1914,16 +1946,20 @@ impl Workbench {
                 anyhow::bail!("buffer is read-only");
             }
             _ => {
-                let Some(text) = comparison.active_baseline_mut() else {
-                    return Ok(false);
-                };
                 let Some(command) = TextCommand::parse(name) else {
                     return Ok(false);
                 };
+                if comparison.active_baseline().is_none() {
+                    return Ok(false);
+                }
+                let origin = command
+                    .starts_jump()
+                    .then(|| self.pane_jump_location(pane))
+                    .flatten();
+                let (text, pane) = self.active_git_baseline_mut().unwrap();
                 text.set_registers(registers);
                 let effect = text.execute(BASELINE_VIEW, command)?;
-                let target = TextTarget::GitBaseline(comparison.pane);
-                self.text_effect(target, effect, effects);
+                self.finish_text_input(TextTarget::GitBaseline(pane), effect, origin, effects);
             }
         }
         Ok(true)

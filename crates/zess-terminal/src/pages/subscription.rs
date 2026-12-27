@@ -1,8 +1,21 @@
 use super::*;
 
 enum SourceNavigationTarget {
-    SelectedItem(Option<String>),
+    SelectedItem(Option<Box<ItemJumpOrigin>>),
     ExplicitComparison,
+}
+
+impl SourceNavigationTarget {
+    fn matches(&self, primary: Option<&str>) -> bool {
+        match self {
+            Self::SelectedItem(item) => {
+                item.as_ref()
+                    .and_then(|item| item.selection.primary.as_deref())
+                    == primary
+            }
+            Self::ExplicitComparison => true,
+        }
+    }
 }
 
 struct PendingSourceNavigation {
@@ -20,7 +33,7 @@ pub(super) struct PageSubscription {
 }
 
 pub(super) enum PageReply {
-    SourceNavigation,
+    SourceNavigation(Option<ItemJumpOrigin>),
     Projection,
     Effects,
 }
@@ -41,40 +54,6 @@ impl PageSubscription {
         self.generation
     }
 
-    fn record_update(
-        &mut self,
-        event: &ResourceEvent,
-        primary: Option<&str>,
-        preserve_source_navigation: bool,
-    ) {
-        if !matches!(event, ResourceEvent::Register) {
-            self.advance();
-        }
-        if matches!(event, ResourceEvent::FilterChanged) {
-            self.filter_pending = true;
-        }
-        let selected_item = || SourceNavigationTarget::SelectedItem(primary.map(str::to_owned));
-        let (fullscreen, target) = match event {
-            ResourceEvent::OpenSource { fullscreen, .. }
-            | ResourceEvent::CommitSource { fullscreen, .. } => (*fullscreen, selected_item()),
-            ResourceEvent::OpenGitComparison { .. } | ResourceEvent::OpenGitSymbol { .. } => {
-                (false, SourceNavigationTarget::ExplicitComparison)
-            }
-            _ => {
-                self.reconcile_source_navigation(primary);
-                if event.supersedes_source_navigation() && !preserve_source_navigation {
-                    self.cancel_source_navigation();
-                }
-                return;
-            }
-        };
-        self.source_navigation = Some(PendingSourceNavigation {
-            generation: self.generation,
-            fullscreen,
-            target,
-        });
-    }
-
     pub(super) fn accept(
         &mut self,
         update: &ResourceUpdate,
@@ -92,10 +71,14 @@ impl PageSubscription {
                 return None;
             }
             let pending = self.source_navigation.take()?;
-            return match pending.target {
-                SourceNavigationTarget::SelectedItem(item) if item.as_deref() != primary => None,
-                _ => Some(PageReply::SourceNavigation),
+            if !pending.target.matches(primary) {
+                return None;
+            }
+            let origin = match pending.target {
+                SourceNavigationTarget::SelectedItem(item) => item.map(|item| *item),
+                SourceNavigationTarget::ExplicitComparison => None,
             };
+            return Some(PageReply::SourceNavigation(origin));
         }
         match update.generation.cmp(&self.generation) {
             std::cmp::Ordering::Greater => None,
@@ -109,9 +92,11 @@ impl PageSubscription {
     }
 
     pub(super) fn reconcile_source_navigation(&mut self, primary: Option<&str>) {
-        if self.source_navigation.as_ref().is_some_and(|pending| {
-            matches!(&pending.target, SourceNavigationTarget::SelectedItem(item) if item.as_deref() != primary)
-        }) {
+        if self
+            .source_navigation
+            .as_ref()
+            .is_some_and(|pending| !pending.target.matches(primary))
+        {
             self.cancel_source_navigation();
         }
     }
@@ -128,6 +113,44 @@ impl PageSubscription {
 }
 
 impl Page {
+    fn record_update(&mut self, event: &ResourceEvent) -> Option<u64> {
+        let navigation = match event {
+            ResourceEvent::OpenSource { fullscreen, .. }
+            | ResourceEvent::CommitSource { fullscreen, .. } => {
+                let origin = self.item_jump_origin(&self.position.selection);
+                Some((
+                    *fullscreen,
+                    SourceNavigationTarget::SelectedItem(origin.map(Box::new)),
+                ))
+            }
+            ResourceEvent::OpenGitComparison { .. } | ResourceEvent::OpenGitSymbol { .. } => {
+                Some((false, SourceNavigationTarget::ExplicitComparison))
+            }
+            _ => None,
+        };
+        let subscription = self.subscription.as_mut()?;
+        if !matches!(event, ResourceEvent::Register) {
+            subscription.advance();
+        }
+        if matches!(event, ResourceEvent::FilterChanged) {
+            subscription.filter_pending = true;
+        }
+        if let Some((fullscreen, target)) = navigation {
+            subscription.source_navigation = Some(PendingSourceNavigation {
+                generation: subscription.generation,
+                fullscreen,
+                target,
+            });
+        } else if event.supersedes_source_navigation()
+            && self.position.source.kind.as_str() != "git-sidebar"
+        {
+            subscription.cancel_source_navigation();
+        } else {
+            subscription.reconcile_source_navigation(self.position.selection.primary.as_deref());
+        }
+        Some(subscription.id)
+    }
+
     pub(super) fn generation(&self) -> u64 {
         self.subscription
             .as_ref()
@@ -199,20 +222,15 @@ impl Page {
                 return None;
             }
         }
-        let subscription = self.subscription.as_mut()?;
-        let subscription_id = subscription.id;
-        subscription.record_update(
-            &event,
-            self.position.selection.primary.as_deref(),
-            self.position.source.kind.as_str() == "git-sidebar",
-        );
+        let subscription_id = self.record_update(&event)?;
+        let current = self.generation();
         if matches!(event, ResourceEvent::Resize)
             && let PreviewFocus::Local(generation)
             | PreviewFocus::Requested(generation)
             | PreviewFocus::RequestedCommitDiff(generation) = &mut self.preview_focus
-            && *generation + 1 == subscription.generation
+            && *generation + 1 == current
         {
-            *generation = subscription.generation;
+            *generation = current;
         }
         Some(ClientMessage::Resource {
             request: ResourceRequest::Update {

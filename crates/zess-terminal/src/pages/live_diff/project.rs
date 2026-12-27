@@ -1125,50 +1125,62 @@ impl Editor {
         documents: &Documents,
         layout: Layout,
         row: usize,
-    ) -> Option<(SectionSource, usize, usize)> {
-        let part = self
-            .wrapping(layout)
-            .map_or(0, |wrap| wrap.continuation(row));
-        let row = self.section_unfolded_row(layout, row);
-        let entry = SectionRow::at(self.section_changes(layout), row, layout);
-        if let Some(line) = entry
+    ) -> Option<SourcePosition> {
+        let raw = self.section_unfolded_row(layout, row);
+        let mut entry = SectionRow::at(self.section_changes(layout), raw, layout);
+        let wrapping = self.wrapping(layout);
+        if let Some(wrap) = wrapping {
+            wrap.project(row, &mut entry);
+        }
+        let (source, text, line) = if let Some(line) = entry
             .original
             .filter(|&line| line < self.published.index.line_count())
         {
-            return Some((SectionSource::Baseline, line, part));
-        }
-        let lines = self.displayed_text(documents)?.line_count();
-        entry
-            .current
-            .filter(|&line| line < lines)
-            .map(|line| (SectionSource::Current, line, part))
+            (SectionSource::Baseline, &self.published.index, line)
+        } else {
+            let text = self.displayed_text(documents)?;
+            (
+                SectionSource::Current,
+                text,
+                entry.current.filter(|&line| line < text.line_count())?,
+            )
+        };
+        let offset = wrapping
+            .and_then(|wrap| wrap.continuation_start(row, source))
+            .map_or(0, |start| start - text.line_to_char(line));
+        Some(SourcePosition {
+            source,
+            line,
+            offset,
+        })
     }
 
     pub(crate) fn section_top_row(
         &self,
         documents: &Documents,
         layout: Layout,
-        (source, line, part): (SectionSource, usize, usize),
+        point: SourcePosition,
     ) -> usize {
-        let baseline = source == SectionSource::Baseline;
-        let lines = if baseline {
-            self.published.index.line_count()
-        } else {
-            self.displayed_text(documents)
-                .map_or(1, TextBuffer::line_count)
+        let text = match point.source {
+            SectionSource::Baseline => &self.published.index,
+            SectionSource::Current => {
+                let Some(text) = self.displayed_text(documents) else {
+                    return 0;
+                };
+                text
+            }
         };
-        let line = line.min(lines.saturating_sub(1));
-        let raw = section_source_row(self.section_changes(layout), layout, line, baseline);
+        let line = point.line.min(text.line_count().saturating_sub(1));
+        let raw = section_source_row(
+            self.section_changes(layout),
+            layout,
+            line,
+            point.source == SectionSource::Baseline,
+        );
         let row = self.section_display_row(layout, raw);
-        let next = row.saturating_add(part);
-        if self
-            .wrapping(layout)
-            .is_some_and(|wrap| wrap.line(next) == wrap.line(row))
-        {
-            next
-        } else {
-            row
-        }
+        self.wrapping(layout).map_or(row, |wrap| {
+            row + wrap.cursor_offset(row, point.source, text.line_to_char(line) + point.offset)
+        })
     }
 
     pub(crate) fn expand_section_row(&mut self, layout: Layout, row: usize) -> bool {
@@ -1866,11 +1878,11 @@ impl Editor {
         self.focus_side(side, documents)
     }
 
-    pub(crate) fn restore_jump_selection(
+    pub(crate) fn restore_jump(
         &mut self,
         documents: &mut Documents,
         focus: DiffFocus,
-        selection: zess_text::Selection,
+        jump: &zess_text::TrackedJump,
     ) {
         self.cancel_hunk_navigation();
         let source = if focus.is_baseline() {
@@ -1879,13 +1891,7 @@ impl Editor {
             SectionSource::Current
         };
         self.move_section_cursor(documents, source, |text, view| {
-            let length = text.rope().len_chars();
-            let selection = selection.transform(|mut range| {
-                range.head = range.head.min(length);
-                range.anchor = range.anchor.min(length);
-                range
-            });
-            text.restore_selection(view, selection);
+            text.restore_jump(view, jump);
         });
         self.focus = focus;
     }
@@ -2181,10 +2187,6 @@ impl Editor {
         self.worktree.positions.clear();
         self.unified = unified_rows.map(|rows| UnifiedViewport {
             scroll: self.section_unfolded_row(viewport.layout, viewport.first_display_row),
-            cursor: Some((
-                self.focus.is_baseline(),
-                self.section_cursor_raw(documents, viewport.layout),
-            )),
             rows,
             ..UnifiedViewport::default()
         });

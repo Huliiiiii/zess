@@ -834,8 +834,8 @@ fn project_diff_opens_the_worktree_at_the_focused_baseline_line() {
     let effects = workbench.key("space", &state, 100).unwrap();
     assert!(matches!(
         effects.as_slice(),
-        [Effect::OpenComparisonSource { source: actual, path, line: 17 }]
-            if *actual == source && path == "review.txt"
+        [Effect::DocumentJump { source: actual, action: CommandAction::OpenComparisonSource { path, line: 17, .. } }]
+            if actual.pane == source && path == "review.txt"
     ));
     assert!(workbench.active_git_project());
 }
@@ -1646,6 +1646,73 @@ fn open_file_diff(baseline: &str, current: &str) -> (Workbench, SessionSnapshot,
 }
 
 #[test]
+fn jumping_back_tracks_the_scrolled_top_of_an_added_run_across_edits() {
+    let current = numbered_lines("added", 1..=85);
+    let baseline = "old first\n";
+    for project in [true, false] {
+        let (mut workbench, mut state) = if project {
+            let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+            let [read] = comparison_reads(&workbench).try_into().unwrap();
+            publish_project_file(&mut workbench, &state, &read, 7, baseline, &current);
+            project_frame_with_deletion(&mut workbench, &state, "old first");
+            command(&mut workbench, &state, "focus-right");
+            (workbench, state)
+        } else {
+            let (workbench, state, _) = open_file_diff(baseline, &current);
+            (workbench, state)
+        };
+        command(&mut workbench, &state, "git.diff.layout.unified");
+        let before = workbench.render(&state, 100, 12).unwrap();
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            mouse(&mut workbench, &state, &before, kind, "added 03");
+        }
+        state.editor_options.scroll_lines = if project { 31 } else { 29 };
+        mouse(
+            &mut workbench,
+            &state,
+            &before,
+            MouseKind::ScrollDown,
+            "added 03",
+        );
+        let scrolled = workbench.render(&state, 100, 12).unwrap();
+        let top = u16::from(!project);
+        assert_eq!(hit(&scrolled, "added 30").1, top);
+        assert!(scrolled.cursor.is_none());
+
+        command(&mut workbench, &state, "goto-file-start");
+        workbench.render(&state, 100, 12).unwrap();
+        let pane = workbench.active_pane().unwrap();
+        workbench
+            .documents
+            .edit(pane.buffer_id, pane.view_id, |text| {
+                text.replace_line_range(pane.view_id, 0..0, "prefix A\nprefix B\n".into())
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            workbench.poll_git_comparison();
+            let frame = workbench.render(&state, 100, 12).unwrap();
+            if frame
+                .rows
+                .iter()
+                .any(|row| fixtures::row_text(row).contains("3 added 01"))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the comparison did not show the original first line at line 3"
+            );
+            std::thread::yield_now();
+        }
+        command(&mut workbench, &state, "jump-backward");
+        let restored = workbench.render(&state, 100, 12).unwrap();
+        assert_eq!(hit(&restored, "added 30").1, top, "project = {project}");
+        assert!(restored.cursor.is_none());
+    }
+}
+
+#[test]
 fn single_file_split_keeps_both_sides_of_a_hunk_visible_after_a_long_deletion() {
     let context = "context\n".repeat(30);
     let removed = "removed\n".repeat(12);
@@ -1654,12 +1721,138 @@ fn single_file_split_keeps_both_sides_of_a_hunk_visible_after_a_long_deletion() 
         &format!("new first\n{context}gap\nnew target\n{context}"),
     );
     command(&mut workbench, &state, HunkMotion::Last.id());
+    let frame = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(hit(&frame, "old target").1, 5);
+    assert_eq!(hit(&frame, "new target").1, 5);
+
+    command(&mut workbench, &state, "jump-backward");
+    let frame = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(hit(&frame, "old first").1, 1);
+    command(&mut workbench, &state, "jump-forward");
     for _ in 0..2 {
         let frame = workbench.render(&state, 100, 13).unwrap();
         assert_eq!(hit(&frame, "old target").1, 5);
         assert_eq!(hit(&frame, "new target").1, 5);
         assert_eq!(frame.cursor, Some(hit(&frame, "new target")));
     }
+}
+
+#[test]
+fn returning_from_source_restores_the_file_viewport_after_comparison_publication() {
+    let context = "context\n".repeat(30);
+    let removed = "removed\n".repeat(12);
+    let baseline = format!("old first\n{context}{removed}gap\nold target\n{context}");
+    let current = format!("new first\n{context}gap\nnew target\n{context}");
+    for layout in ["git.diff.layout.split", "git.diff.layout.unified"] {
+        let (mut workbench, state, _) = open_file_diff(&baseline, &current);
+        command(&mut workbench, &state, layout);
+        command(&mut workbench, &state, HunkMotion::Last.id());
+        let before = workbench.render(&state, 100, 13).unwrap();
+        let old = hit(&before, "old target");
+        let new = hit(&before, "new target");
+        assert_eq!(before.cursor, Some(new));
+
+        let effects = command(&mut workbench, &state, "preview.open-source");
+        let Some(Effect::DocumentJump {
+            source,
+            action: CommandAction::OpenComparisonSource { .. },
+        }) = effects.into_iter().next()
+        else {
+            panic!("opening the comparison source should request a document location");
+        };
+        let buffer_id = source.pane.buffer_id;
+        workbench
+            .document_location_opened(source, buffer_id, Some(0), 2, &state)
+            .unwrap();
+        command(&mut workbench, &state, "jump-backward");
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        publish_comparison(
+            &mut workbench,
+            &state,
+            &read,
+            buffer_id,
+            GitComparison::Unstaged {
+                target: read.3.clone(),
+                baseline: index_snapshot("note.txt", "index", &baseline),
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !workbench.active_git_comparison() {
+            workbench.poll_git_comparison();
+            workbench.poll_git_jump(&state).unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let after = workbench.render(&state, 100, 13).unwrap();
+        assert_eq!(hit(&after, "old target"), old);
+        assert_eq!(hit(&after, "new target"), new);
+        assert_eq!(after.cursor, Some(new));
+    }
+}
+
+#[test]
+fn cancelling_or_jumping_back_from_search_restores_the_unified_diff_viewport() {
+    let context = "context\n".repeat(30);
+    let (mut workbench, state, _) = open_file_diff(
+        &format!("old first\n{context}target"),
+        &format!("new first\n{context}target"),
+    );
+    git_filter_bindings(&mut workbench);
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    let frame = workbench.render(&state, 100, 13).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollUp,
+        "new first",
+    );
+    let before = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(hit(&before, "old first").1, 1);
+
+    for key in ["Esc", "Enter"] {
+        command(&mut workbench, &state, "search-forward");
+        workbench.paste("target", &state).unwrap();
+        hit(&workbench.render(&state, 100, 13).unwrap(), "target");
+        workbench.key(key, &state, 100).unwrap();
+        if key == "Enter" {
+            command(&mut workbench, &state, "jump-backward");
+        }
+        let after = workbench.render(&state, 100, 13).unwrap();
+        assert_eq!(hit(&after, "old first").1, 1);
+        assert_eq!(after.cursor, before.cursor);
+    }
+}
+
+#[test]
+fn horizontal_motion_resumes_following_after_returning_to_a_scrolled_unified_diff() {
+    let context = numbered_lines("context", 1..30);
+    let (mut workbench, mut state, _) = open_file_diff(
+        &format!("old first\n{context}"),
+        &format!("new first\n{context}"),
+    );
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    let frame = workbench.render(&state, 100, 13).unwrap();
+    state.editor_options.scroll_lines = 4;
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "new first",
+    );
+    let scrolled = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(scrolled.cursor, None);
+    command(&mut workbench, &state, "goto-file-end");
+    workbench.render(&state, 100, 13).unwrap();
+    command(&mut workbench, &state, "jump-backward");
+    let restored = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(restored.cursor, None);
+    assert_eq!(hit(&restored, "context 04"), hit(&scrolled, "context 04"));
+
+    command(&mut workbench, &state, "move-right");
+    let moved = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(moved.cursor, Some(hit(&moved, "ew first")));
 }
 
 #[test]
@@ -1820,7 +2013,65 @@ fn project_hunk_navigation_reveals_the_full_deletion_only_when_needed() {
             expected_row,
             "{deleted} deletions"
         );
+
+        command(&mut workbench, &state, HunkMotion::Previous.id());
+        workbench.render(&state, 100, 12).unwrap();
+        command(&mut workbench, &state, "jump-backward");
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        assert_eq!(hit(&frame, "removed").1, expected_row);
+        assert_eq!(frame.cursor, Some(hit(&frame, "removed")));
     }
+}
+
+#[test]
+fn project_text_jump_reveals_a_visible_cursor_after_resize_but_respects_wheel_scrolling() {
+    let (mut workbench, mut state) = open_project_diff_for(&["note.txt"]);
+    state.editor_options.scroll_lines = 4;
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let context = "one\ntwo\nthree\nfour\nfive\nsix\n";
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        &format!("old first\n{context}removed\nremoved two\n{context}old last"),
+        &format!("new first\n{context}{context}new last"),
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old first");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, HunkMotion::Next.id());
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(frame.cursor, Some(hit(&frame, "removed")));
+    assert_eq!(hit(&frame, "removed").1, 8);
+
+    command(&mut workbench, &state, "goto-file-start");
+    let start = workbench.render(&state, 100, 6).unwrap();
+    assert_eq!(start.cursor, Some(hit(&start, "old first")));
+    command(&mut workbench, &state, "jump-backward");
+    let frame = workbench.render(&state, 100, 6).unwrap();
+    assert_eq!(frame.cursor, Some(hit(&frame, "removed")));
+
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "removed",
+    );
+    let scrolled = workbench.render(&state, 100, 6).unwrap();
+    assert_eq!(scrolled.cursor, None);
+    assert_eq!(hit(&scrolled, "removed two").1, 0);
+    command(&mut workbench, &state, "goto-file-start");
+    let start = workbench.render(&state, 100, 6).unwrap();
+    assert_eq!(start.cursor, Some(hit(&start, "old first")));
+    command(&mut workbench, &state, "jump-backward");
+    let frame = workbench.render(&state, 100, 6).unwrap();
+    assert_eq!(frame.cursor, None);
+    assert_eq!(hit(&frame, "removed two").1, 0);
+
+    command(&mut workbench, &state, "move-right");
+    let moved = workbench.render(&state, 100, 6).unwrap();
+    assert_eq!(moved.cursor, Some(hit(&moved, "emoved")));
 }
 
 #[test]
@@ -1991,6 +2242,50 @@ fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_compar
         }
         assert_eq!(workbench.active_document(&state).unwrap().buffer_id, buffer);
         assert_eq!(workbench.documents.position(buffer, 1).unwrap().0, line);
+    }
+}
+
+#[test]
+fn jumping_back_rewraps_the_first_visible_character_of_the_project_diff() {
+    for layout in ["git.diff.layout.split", "git.diff.layout.unified"] {
+        let (mut workbench, mut state) = open_project_diff_for(&["note.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        let run = (1000..1600).map(|n| n.to_string()).collect::<String>();
+        let current = format!("start\nsecond\n{run}\n");
+        publish_project_file(&mut workbench, &state, &read, 7, "old\n", &current);
+        project_frame_with_deletion(&mut workbench, &state, "old");
+        command(&mut workbench, &state, layout);
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            mouse(&mut workbench, &state, &frame, kind, "second");
+        }
+        state.editor_options.scroll_lines = 9;
+        mouse(
+            &mut workbench,
+            &state,
+            &frame,
+            MouseKind::ScrollDown,
+            "second",
+        );
+        let scrolled = workbench.render(&state, 100, 12).unwrap();
+        let row = fixtures::row_text(&scrolled.rows[0]);
+        let digits = row
+            .split(|c: char| !c.is_ascii_digit())
+            .find(|word| word.len() > 8)
+            .unwrap();
+        let anchor = &digits[..8];
+        assert!(scrolled.cursor.is_none());
+        command(&mut workbench, &state, "goto-file-start");
+        let start = workbench.render(&state, 155, 12).unwrap();
+        assert_eq!(start.cursor, Some(hit(&start, "start")));
+        command(&mut workbench, &state, "jump-backward");
+        let restored = workbench.render(&state, 155, 12).unwrap();
+        assert!(
+            fixtures::row_text(&restored.rows[0]).contains(anchor),
+            "{layout}: {anchor}, {:?}",
+            fixtures::row_text(&restored.rows[0])
+        );
+        assert!(restored.cursor.is_none());
     }
 }
 

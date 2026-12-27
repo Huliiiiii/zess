@@ -1359,18 +1359,6 @@ impl Documents {
         Some(self.view(buffer, view)?.cursor())
     }
 
-    pub(super) fn track_view_selection(
-        &mut self,
-        pane: DocumentPane,
-        selection: Option<zess_text::Selection>,
-    ) -> Option<zess_text::TrackedSelection> {
-        let doc = self.copies.get_mut(&pane.buffer_id)?;
-        doc.ensure_view(pane.view_id);
-        let selection =
-            selection.unwrap_or_else(|| doc.text.view(pane.view_id).selection().clone());
-        Some(doc.text.track_selection(selection))
-    }
-
     pub(super) fn definition_source(&mut self, pane: DocumentPane) -> Option<(usize, usize)> {
         let doc = self.copies.get_mut(&pane.buffer_id)?;
         doc.ensure_view(pane.view_id);
@@ -1380,12 +1368,6 @@ impl Documents {
 
     pub(crate) fn selection_count(&self, buffer: u64, view: u64) -> Option<usize> {
         Some(self.view(buffer, view)?.selection_count())
-    }
-
-    pub(crate) fn has_pending_input(&self, buffer: u64, view: u64) -> bool {
-        self.copies
-            .get(&buffer)
-            .is_some_and(|doc| doc.text.has_pending_input(view))
     }
 
     pub(crate) fn restore_view(

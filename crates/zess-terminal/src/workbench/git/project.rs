@@ -11,17 +11,24 @@ use zess_protocol::{
     resource::{GitComparisonDocument, ProjectChange},
     workspace_view::{self, ProjectPosition},
 };
-use zess_ui::{FrameRow, ScrollDirection, Span, fit};
+use zess_ui::{FrameRow, ScrollDirection, ScrollMode, Span, fit};
 
 use super::*;
 use crate::{
     pages::live_diff::{
         CombinedSection, Layout, ProjectHunks, SectionSelection, SectionSource, SectionViewport,
-        header, hunk_cursor_offset, hunk_source,
+        SourcePosition, ViewportAnchor, header, hunk_cursor_offset, hunk_source,
     },
     statusline::{LOADING_DELAY, Statuslines, Target},
     workbench::presentation::add_rows,
 };
+
+#[derive(PartialEq)]
+pub(super) struct ProjectViewport {
+    path: String,
+    row: usize,
+    line: Option<ViewportAnchor>,
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct SectionPosition {
@@ -450,7 +457,7 @@ pub(super) struct ProjectDiff {
     pub(super) previous: Option<DocumentPane>,
     active: usize,
     top: SectionPosition,
-    top_line: Option<(SectionSource, usize, usize)>,
+    top_line: Option<SourcePosition>,
     direction: ScrollDirection,
     layout: Layout,
     folds_open: bool,
@@ -596,7 +603,7 @@ impl ProjectDiff {
                     .map(|cursor| (cursor.line.0 == SectionSource::Baseline, cursor.line.1)),
                 top_line: self
                     .top_line
-                    .map(|(source, row, _)| (source == SectionSource::Baseline, row)),
+                    .map(|point| (point.source == SectionSource::Baseline, point.line)),
             }),
         }
     }
@@ -635,7 +642,7 @@ impl ProjectDiff {
         });
         self.top_line = saved
             .top_line
-            .map(|(baseline, row)| (Self::hunk_source(baseline), row, 0));
+            .map(|(baseline, row)| SourcePosition::line(Self::hunk_source(baseline), row));
         self.cursor = ViewportCursor::Last(saved.cursor.map(|(baseline, row)| SectionCursor {
             file: active,
             continuation: 0,
@@ -1654,12 +1661,24 @@ impl ProjectDiff {
         Some(index)
     }
 
+    pub(super) fn jump_viewport(&self, documents: &mut Documents) -> Option<ProjectViewport> {
+        Some(ProjectViewport {
+            path: self.files.get(self.top.file)?.path.clone(),
+            row: self.top.row,
+            line: self
+                .top_line
+                .zip(self.editor(self.top.file))
+                .map(|(point, editor)| editor.track_viewport_anchor(documents, point)),
+        })
+    }
+
     pub(super) fn restore_jump(
         &mut self,
         file: usize,
         side: DiffSide,
         combined: bool,
         point: &jumps::GitPoint,
+        viewport: &ProjectViewport,
         documents: &mut Documents,
     ) {
         self.jump(file);
@@ -1677,6 +1696,21 @@ impl ProjectDiff {
             .expect("the selected comparison was loaded before the jump");
         point.restore(editor, documents);
         editor.reveal_section_cursor(documents, layout);
+
+        if let Some(file) = self.file(&viewport.path) {
+            self.set_top(SectionPosition {
+                file,
+                row: viewport.row,
+            });
+            self.top_line = viewport
+                .line
+                .as_ref()
+                .and_then(|anchor| anchor.resolve(documents));
+        } else {
+            self.active_editor_mut()
+                .unwrap()
+                .set_scroll_mode(documents, ScrollMode::FollowSelection);
+        }
     }
 
     fn jump(&mut self, file: usize) {
@@ -1924,7 +1958,7 @@ impl ProjectDiff {
         direction: ScrollDirection,
         distance: usize,
         height: usize,
-        documents: &Documents,
+        documents: &mut Documents,
     ) {
         self.cancel_hunk_jump();
         if self.files.is_empty() {
@@ -1973,6 +2007,9 @@ impl ProjectDiff {
                 Layout::Unified => SectionEntry::Vertical { row, column: 0 },
                 Layout::Split => SectionEntry::Row(row),
             });
+        }
+        if let Some(editor) = self.active_editor_mut() {
+            editor.set_scroll_mode(documents, ScrollMode::UserControlled);
         }
         self.set_top(next);
     }
@@ -2909,10 +2946,14 @@ impl ProjectDiff {
             .row
             .min(self.rows(self.top.file, documents).saturating_sub(1));
         let cursor = self.source_cursor(documents);
-        if cursor != self.cursor.last()
+        let follow = self
+            .active_editor()
+            .is_none_or(|editor| editor.scroll_mode(documents) == ScrollMode::FollowSelection);
+        if follow
+            && self.enter_row.is_none()
             && let Some(position) = self.cursor_position(documents)
         {
-            if let ViewportCursor::RevealHunk = self.cursor
+            if matches!(self.cursor, ViewportCursor::RevealHunk)
                 && let Some(editor) = self.active_editor()
                 && let Some(rows) = editor.section_hunk_rows(documents, layout)
             {

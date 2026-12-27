@@ -21,7 +21,7 @@ use zess_protocol::{
         ResourceCacheInvalidation, ResourceEvent, ResourceRequest, ResourceUpdate,
         ResourceUpdateKind,
     },
-    workspace_view::pages::{PagePosition, PageTabPosition, PageWorkspace},
+    workspace_view::pages::{PagePosition, PageTabPosition, PageWorkspace, PreviewPosition},
 };
 use zess_text::TextPromptKind;
 use zess_ui::{Display, Frame, MouseEvent, MouseKind, RowColumns};
@@ -56,6 +56,20 @@ use project_symbols::ProjectDocuments;
 use render_cache::RenderCache;
 use subscription::PageSubscription;
 use workspace_search::WorkspaceSearch;
+
+#[derive(PartialEq)]
+struct ItemViewport {
+    top: Option<(String, usize)>,
+    scroll: usize,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct ItemJumpOrigin {
+    selection: ItemSelection,
+    viewport: ItemViewport,
+    preview: Option<PreviewPosition>,
+    selecting: bool,
+}
 
 struct PageIdentity {
     view_id: u64,
@@ -255,10 +269,38 @@ impl Page {
     }
 
     fn own_preview(&mut self) {
-        if self.is_git() {
-            self.preview_primary
-                .clone_from(&self.position.selection.primary);
+        self.preview_primary
+            .clone_from(&self.position.selection.primary);
+        self.restore_preview_position();
+    }
+
+    fn restore_preview_position(&mut self) {
+        if let Some(preview) = &self.position.preview
+            && self.preview_primary == self.position.selection.primary
+            && !self.previews.retains_stale_content()
+            && self.previews.restore(preview)
+        {
+            self.position.preview = None;
         }
+    }
+
+    fn item_jump_origin(&self, selection: &ItemSelection) -> Option<ItemJumpOrigin> {
+        selection.primary.as_ref()?;
+        let preview = if selection.primary != self.position.selection.primary {
+            None
+        } else if self.position.preview.is_some() {
+            self.position.preview.clone()
+        } else if self.preview_primary == selection.primary {
+            self.previews.snapshot()
+        } else {
+            None
+        };
+        Some(ItemJumpOrigin {
+            selection: selection.clone(),
+            viewport: self.item_viewport(),
+            preview,
+            selecting: self.position.mode == ModeId::SELECT,
+        })
     }
 
     fn preview_key(&self, width: u16, height: u16) -> Option<PageCacheKey> {
@@ -341,6 +383,35 @@ impl Page {
         usize::from(header)..end
     }
 
+    fn item_viewport(&self) -> ItemViewport {
+        let scroll = self.position.scroll;
+        let top = self
+            .display
+            .rows
+            .iter()
+            .skip(scroll)
+            .enumerate()
+            .find(|(_, row)| !row.id.is_empty())
+            .map(|(offset, row)| (row.id.clone(), offset));
+        ItemViewport { top, scroll }
+    }
+
+    fn restore_item_viewport(&mut self, viewport: &ItemViewport, height: u16) {
+        let rows = &self.display.rows;
+        let top = viewport.top.as_ref().and_then(|(id, offset)| {
+            rows.iter()
+                .position(|row| row.id == *id)
+                .map(|index| index.saturating_sub(*offset))
+        });
+        self.position.scroll =
+            top.unwrap_or(viewport.scroll)
+                .min(zess_ui::scroll_limit_with_margin(
+                    rows.len(),
+                    self.item_rows(height).len(),
+                    5,
+                ));
+    }
+
     fn begin_jump(&mut self, frame_height: u16) {
         self.jump = zess_ui::ItemJump::new(
             self.display
@@ -410,7 +481,7 @@ impl Page {
             position.source.argument = json!({"project_symbols": documents.buffer.documents()});
         }
         position.files_expanded = self.files_expansion();
-        position.preview = self.previews.snapshot().or(position.preview);
+        position.preview = position.preview.or_else(|| self.previews.snapshot());
         self.save_filter_position(&mut position);
         position.map_mode(|mode| self.transport.identities.mode_name(mode).to_string())
     }
@@ -496,6 +567,7 @@ impl PageTransport {
 pub(crate) struct PagePublication {
     pub(crate) requests: Vec<HostRequest>,
     pub(crate) document: Option<PageDocument>,
+    pub(crate) source_item: Option<ItemJumpOrigin>,
     pub(crate) git_comparison: Option<GitComparisonOutcome>,
     pub(crate) git_worktree_changes: GitWorktreeChanges,
 }
@@ -605,34 +677,54 @@ impl Pages {
             .is_some_and(|page| matches!(page.rows, PageRows::WorkspaceSearch(_)))
     }
 
-    pub(crate) fn restore_jump_item(&mut self, page_id: PageId, id: &str) -> bool {
-        let Some(page) = self
+    pub(crate) fn item_jump_origin(
+        &self,
+        selection: Option<&ItemSelection>,
+    ) -> Option<ItemJumpOrigin> {
+        let page = self.stack.last()?;
+        page.item_jump_origin(selection.unwrap_or(&page.position.selection))
+    }
+
+    pub(crate) fn restore_jump_item(&mut self, page_id: PageId, origin: &ItemJumpOrigin) -> bool {
+        let Some(index) = self
             .stack
-            .iter_mut()
-            .find(|page| page.position.page_id == page_id)
+            .iter()
+            .position(|page| page.position.page_id == page_id)
         else {
             return false;
         };
-        if matches!(page.rows, PageRows::WorkspaceSearch(_)) {
-            return page.restore_search_match(id, self.height);
-        }
-        let height = page.item_rows(self.height).len();
-        let mut items = page.items(height);
-        let Some(row) = items.rows.position(Some(id)) else {
+        let page = &mut self.stack[index];
+        let Some(primary) = origin.selection.primary.as_deref() else {
             return false;
         };
-        if items.selection.primary.as_deref() == Some(id) {
-            return true;
-        }
-        items.selecting = false;
-        if !items.choose(row, false) {
+        if matches!(page.rows, PageRows::WorkspaceSearch(_)) {
+            if !page.reveal_search_match(primary, self.height) {
+                return false;
+            }
+        } else if !page.display.rows.iter().any(|row| row.id == primary) {
             return false;
         }
-        if page.subscription.is_some() {
+
+        let mut selection = origin.selection.clone();
+        selection.reconcile(&page.display.rows);
+        let changed = page.position.selection != selection;
+        page.position.selection = selection;
+        if matches!(page.position.mode, ModeId::NORMAL | ModeId::SELECT) {
+            page.position.mode = if origin.selecting {
+                ModeId::SELECT
+            } else {
+                ModeId::NORMAL
+            };
+        }
+        page.restore_item_viewport(&origin.viewport, self.height);
+        if changed && page.subscription.is_some() {
             self.update(ResourceEvent::Select {
                 navigation: ItemNavigation::Jump,
             });
         }
+        let page = &mut self.stack[index];
+        page.position.preview.clone_from(&origin.preview);
+        page.restore_preview_position();
         true
     }
 
@@ -1582,6 +1674,12 @@ impl Pages {
                 ResourceEvent::Refresh => page.begin_workspace_search_refresh(),
                 _ => {}
             }
+        }
+        if matches!(
+            event,
+            ResourceEvent::Select { .. } | ResourceEvent::FilterChanged
+        ) {
+            page.position.preview = None;
         }
         if page.subscription.is_some() && matches!(event, ResourceEvent::Select { .. }) {
             self.transport

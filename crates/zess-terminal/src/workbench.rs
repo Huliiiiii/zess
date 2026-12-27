@@ -14,8 +14,8 @@ use zess_plugin::{
 #[cfg(test)]
 use zess_protocol::resource::PageFilter;
 use zess_protocol::{
-    BufferKind, ClientActionKind, CommandAction, CommandTarget, SessionSnapshot, ViewSelection,
-    ViewSnapshot,
+    BufferKind, ClientActionKind, CommandAction, CommandOutcome, CommandTarget, SessionSnapshot,
+    ViewSelection, ViewSnapshot,
     bindings::BindingCommand,
     document::DocumentEvent,
     resource::{
@@ -60,10 +60,6 @@ use surface::{Fullscreen, PaneSurface, WriteOrQuit};
 #[cfg(test)]
 mod tests;
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "The workbench emits short-lived batches of effects with commands stored inline until the client loop submits them."
-)]
 pub(super) enum Effect {
     Command(CommandAction),
     IndexWriteFailed,
@@ -74,15 +70,9 @@ pub(super) enum Effect {
         view_id: u64,
         path: Option<String>,
     },
-    OpenComparisonSource {
-        source: DocumentPane,
-        path: String,
-        line: usize,
-    },
-    OpenFileReferences {
-        source: DocumentPane,
-        source_path: Option<String>,
-        references: Vec<String>,
+    DocumentJump {
+        source: JumpSource,
+        action: CommandAction,
     },
     ClipboardRead {
         id: u64,
@@ -118,7 +108,7 @@ impl From<DocumentPane> for TextTarget {
 }
 
 enum PromptTarget {
-    Text(TextTarget, TextPromptKind),
+    Text(TextTarget, TextPromptKind, Option<JumpLocation>),
     Filter {
         page: (PageId, Option<u64>),
         git_origin: Option<git::GitFilterSelection>,
@@ -130,9 +120,13 @@ enum PromptTarget {
     },
 }
 
-struct DocumentJump {
-    source: DocumentPane,
+pub(super) struct JumpSource {
+    pane: DocumentPane,
     origin: Option<JumpLocation>,
+}
+
+struct DocumentJump {
+    source: JumpSource,
     buffer_id: u64,
     position: Option<usize>,
     version: u64,
@@ -202,7 +196,7 @@ pub(super) struct Workbench {
     initial_lines: BTreeMap<(u64, u64), usize>,
     document_jump: Option<DocumentJump>,
     prompt: Option<PromptTarget>,
-    clipboard: Option<(TextTarget, ClipboardRead)>,
+    clipboard: Option<(TextTarget, ClipboardRead, Option<JumpLocation>)>,
     draft: Option<Draft>,
     submitted_prompt: Option<(u64, String)>,
     page_count: CommandCount,
@@ -753,7 +747,7 @@ impl Workbench {
 
     fn reconcile_text_prompt(&mut self, state: &SessionSnapshot) {
         self.reconcile_filter_prompt();
-        let Some(PromptTarget::Text(target, kind)) = self.prompt else {
+        let Some(PromptTarget::Text(target, kind, _)) = self.prompt else {
             return;
         };
         let pending = self.with_active_text(target, state, |text, view| text.pending_prompt(view));
@@ -1101,19 +1095,25 @@ impl Workbench {
         self.discard_unused_scratch(previous.buffer_id, buffer_id, state)
     }
 
+    fn jump_source(&mut self, pane: DocumentPane) -> JumpSource {
+        JumpSource {
+            pane,
+            origin: self.pane_jump_location(pane),
+        }
+    }
+
     fn apply_document_jump(&mut self, state: &SessionSnapshot) -> Result<()> {
         let Some(jump) = self.document_jump.take() else {
             return Ok(());
         };
         let DocumentJump {
-            source,
+            ref source,
             buffer_id,
             position,
             version,
-            ..
         } = jump;
         if !self.workspace_available()
-            || self.active_pane() != Some(source)
+            || self.active_pane() != Some(source.pane)
             || !is_document(state, buffer_id)
         {
             return Ok(());
@@ -1130,8 +1130,8 @@ impl Workbench {
                 return Ok(());
             }
         }
-        let view = source.view_id;
-        if jump
+        let view = source.pane.view_id;
+        if source
             .origin
             .as_ref()
             .is_some_and(|origin| !self.jump_origin_is_current(origin))
@@ -1145,20 +1145,20 @@ impl Workbench {
                 Ok(TextEffect::default())
             })?;
         }
-        self.record_jump(jump.origin);
+        self.record_jump(jump.source.origin);
         Ok(())
     }
 
-    pub(super) fn document_location_opened(
+    fn document_location_opened(
         &mut self,
-        source: DocumentPane,
+        source: JumpSource,
         buffer_id: u64,
         position: Option<usize>,
         version: u64,
         state: &SessionSnapshot,
     ) -> Result<()> {
         if !self.workspace_available()
-            || self.active_pane() != Some(source)
+            || self.active_pane() != Some(source.pane)
             || !is_document(state, buffer_id)
         {
             return Ok(());
@@ -1166,7 +1166,6 @@ impl Workbench {
         self.documents.open(buffer_id);
         self.document_jump = Some(DocumentJump {
             source,
-            origin: self.jump_location(),
             buffer_id,
             position,
             version,
@@ -1174,25 +1173,36 @@ impl Workbench {
         self.apply_document_jump(state)
     }
 
-    pub(super) fn definition_found(
+    pub(super) fn complete_document_jump(
         &mut self,
-        source_buffer_id: u64,
-        source_version: u64,
-        buffer_id: u64,
-        position: usize,
-        version: u64,
+        source: JumpSource,
+        outcome: &CommandOutcome,
         state: &SessionSnapshot,
-    ) -> Result<()> {
-        let Some(source) = self
-            .active_document(state)
-            .filter(|pane| pane.buffer_id == source_buffer_id)
-        else {
-            return Ok(());
+    ) -> Result<bool> {
+        let (buffer_id, position, version) = match *outcome {
+            CommandOutcome::DocumentLocationOpened {
+                buffer_id,
+                position,
+                version,
+            } => (buffer_id, position, version),
+            CommandOutcome::DefinitionFound {
+                source_buffer_id,
+                source_version,
+                buffer_id,
+                position,
+                version,
+            } if self
+                .active_document(state)
+                .is_some_and(|pane| pane.buffer_id == source_buffer_id)
+                && self.documents.synchronized_version(source_buffer_id)
+                    == Some(source_version) =>
+            {
+                (buffer_id, Some(position), version)
+            }
+            _ => return Ok(false),
         };
-        if self.documents.synchronized_version(source_buffer_id) != Some(source_version) {
-            return Ok(());
-        }
-        self.document_location_opened(source, buffer_id, Some(position), version, state)
+        self.document_location_opened(source, buffer_id, position, version, state)?;
+        Ok(true)
     }
 
     pub(super) fn cancel_document_jump(&mut self) {
@@ -1520,17 +1530,23 @@ impl Workbench {
         effect: TextEffect,
         effects: &mut Vec<Effect>,
     ) {
-        let target = target.into();
+        self.finish_text_input(target.into(), effect, None, effects);
+    }
+
+    fn finish_text_input(
+        &mut self,
+        target: TextTarget,
+        effect: TextEffect,
+        mut origin: Option<JumpLocation>,
+        effects: &mut Vec<Effect>,
+    ) {
         if effect.changed
             && let TextTarget::Document(pane) = target
         {
             self.keep_edited_document(pane);
         }
-        if let TextTarget::Document(pane) | TextTarget::GitBaseline(pane) = target
-            && effect.jump_origin.is_some()
-        {
-            let origin = self.pane_jump_location(pane, effect.jump_origin);
-            self.record_jump(origin);
+        if effect.jumped {
+            self.record_jump(origin.take());
         }
         if !effect.changed {
             self.promote_git_project_selection(target);
@@ -1557,11 +1573,11 @@ impl Workbench {
                 id: read.id,
                 primary: read.register == '*',
             });
-            self.clipboard = Some((target, read));
+            self.clipboard = Some((target, read, origin.take()));
         }
         if let Some(kind) = effect.prompt {
             self.close_filter_prompt();
-            self.prompt = Some(PromptTarget::Text(target, kind));
+            self.prompt = Some(PromptTarget::Text(target, kind, origin));
             self.editor.open_prompt(
                 kind.prompt_label().into(),
                 String::new(),
@@ -1578,7 +1594,7 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        if let Some((target, read)) = self.clipboard.take_if(|(_, read)| read.id == id)
+        if let Some((target, read, origin)) = self.clipboard.take_if(|(_, read, _)| read.id == id)
             && let Some(outcome) = self.with_active_text(target, state, |buffer, view| {
                 if !read.is_pending_in(buffer, view) {
                     return Ok(TextEffect::default());
@@ -1587,13 +1603,68 @@ impl Workbench {
             })
         {
             match outcome {
-                Ok(effect) => self.text_effect(target, effect, &mut effects),
+                Ok(effect) => self.finish_text_input(target, effect, origin, &mut effects),
                 Err(error) => effects.push(Effect::Error(zess_error::ErrorReport::capture(
                     &error.context("paste from clipboard"),
                 ))),
             }
         }
         effects
+    }
+
+    fn notify_filter_prompt(&mut self, event: PromptEvent, page: (PageId, Option<u64>)) {
+        if matches!(event, PromptEvent::Cancel) || self.focused_filter_list() != Some(page) {
+            self.close_filter_prompt();
+            return;
+        }
+        let previous = self.git_filter_selection();
+        let pages = if self.git_sidebar_focused() {
+            &mut self.git.as_mut().unwrap().pages
+        } else {
+            &mut self.pages
+        };
+        if self.editor.filter_prompt_event(pages, event) {
+            self.prompt = None;
+        }
+        self.follow_git_filter(previous);
+    }
+
+    fn notify_text_prompt(
+        &mut self,
+        target: TextTarget,
+        kind: TextPromptKind,
+        event: PromptEvent,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) {
+        let text = self.editor.prompt_text().to_owned();
+        let result = self.with_active_text(target, state, |buffer, view| match event {
+            PromptEvent::Changed => buffer.preview_prompt(view, kind, &text),
+            PromptEvent::Submit => buffer.submit_prompt(view, kind, &text),
+            PromptEvent::Cancel => {
+                buffer.cancel_pending_command(view);
+                Ok(TextEffect::default())
+            }
+        });
+        let effect = match result {
+            None => return self.reconcile_text_prompt(state),
+            Some(Err(error)) => return self.editor.set_prompt_error(error.to_string()),
+            Some(Ok(effect)) => effect,
+        };
+        if matches!(event, PromptEvent::Changed) {
+            return;
+        }
+        let Some(PromptTarget::Text(_, _, origin)) = self.prompt.take() else {
+            unreachable!("the text prompt owns the pending search");
+        };
+        self.editor.reset_input();
+        if !effect.jumped
+            && let Some(origin) = &origin
+            && let Err(error) = self.cancel_search_preview(origin, state)
+        {
+            effects.push(Effect::Error(zess_error::ErrorReport::capture(&error)));
+        }
+        self.finish_text_input(target, effect, origin, effects);
     }
 
     fn notify_prompt(
@@ -1608,54 +1679,13 @@ impl Workbench {
         if self.submitted_prompt.is_some() {
             return;
         }
-        let text = self.editor.prompt_text().to_owned();
-        let query = self.editor.query_kind().unwrap_or_default();
-        let query_kind = match query {
-            QueryKind::Plain => FilterKind::Plain,
-            QueryKind::Glob => FilterKind::Glob,
-            QueryKind::Regex => FilterKind::Regex,
-        };
         match *target {
-            PromptTarget::Text(target, kind) => {
-                let result = self.with_active_text(target, state, |buffer, view| match event {
-                    PromptEvent::Changed => buffer.preview_prompt(view, kind, &text),
-                    PromptEvent::Submit => buffer.submit_prompt(view, kind, &text),
-                    PromptEvent::Cancel => {
-                        buffer.cancel_pending_command(view);
-                        Ok(TextEffect::default())
-                    }
-                });
-                match result {
-                    None => {
-                        self.reconcile_text_prompt(state);
-                        return;
-                    }
-                    Some(Ok(effect)) => self.text_effect(target, effect, effects),
-                    Some(Err(error)) => {
-                        self.editor.set_prompt_error(error.to_string());
-                        return;
-                    }
-                }
+            PromptTarget::Text(target, kind, _) => {
+                return self.notify_text_prompt(target, kind, event, state, effects);
             }
-            PromptTarget::Filter { page, .. } => {
-                if matches!(event, PromptEvent::Cancel) || self.focused_filter_list() != Some(page)
-                {
-                    self.close_filter_prompt();
-                    return;
-                }
-                let previous = self.git_filter_selection();
-                let pages = if self.git_sidebar_focused() {
-                    &mut self.git.as_mut().unwrap().pages
-                } else {
-                    &mut self.pages
-                };
-                if self.editor.filter_prompt_event(pages, event) {
-                    self.prompt = None;
-                }
-                self.follow_git_filter(previous);
-                return;
-            }
+            PromptTarget::Filter { page, .. } => return self.notify_filter_prompt(event, page),
             PromptTarget::WorkspaceSearch => {
+                let text = self.editor.prompt_text().to_owned();
                 if matches!(event, PromptEvent::Submit) && !text.is_empty() {
                     if let Err(error) = zess_filter::Filter::compile_smart_regex(&text) {
                         self.editor.set_prompt_error(error.to_string());
@@ -1668,6 +1698,12 @@ impl Workbench {
                 ref purpose,
                 ref confirmation,
             } => {
+                let text = self.editor.prompt_text().to_owned();
+                let query_kind = match self.editor.query_kind().unwrap_or_default() {
+                    QueryKind::Plain => FilterKind::Plain,
+                    QueryKind::Glob => FilterKind::Glob,
+                    QueryKind::Regex => FilterKind::Regex,
+                };
                 if matches!(event, PromptEvent::Changed) {
                     self.pages.prompt_changed(purpose, text, query_kind);
                 } else {
@@ -1904,6 +1940,18 @@ impl Workbench {
         Ok(())
     }
 
+    pub(super) fn page_command_origin(
+        &self,
+        subscription_id: u64,
+        selection: &zess_plugin::ItemSelection,
+    ) -> Option<crate::pages::ItemJumpOrigin> {
+        self.other_pages
+            .values()
+            .chain([&self.pages])
+            .find(|pages| pages.subscription() == Some(subscription_id))?
+            .item_jump_origin(Some(selection))
+    }
+
     fn background_page(&self, subscription_id: u64) -> Option<u64> {
         self.other_pages
             .iter()
@@ -2028,7 +2076,7 @@ impl Workbench {
         &mut self,
         subscription_id: u64,
         document: &PageDocument,
-        source_item: Option<String>,
+        source_item: Option<crate::pages::ItemJumpOrigin>,
         state: &SessionSnapshot,
     ) -> Result<bool> {
         let owner = self.background_page(subscription_id);
@@ -2103,7 +2151,7 @@ impl Workbench {
         origin: u64,
         navigation: Vec<Navigation>,
         document: Option<PageDocument>,
-        source_item: Option<String>,
+        source_item: Option<crate::pages::ItemJumpOrigin>,
         state: &SessionSnapshot,
     ) -> Result<Option<Vec<Effect>>> {
         let Some(subscription_id) = self
@@ -2190,7 +2238,12 @@ impl Workbench {
                 let publication = self.git.as_mut().unwrap().pages.apply(update);
                 self.apply_git_worktree_changes(&publication.git_worktree_changes);
                 if let Some(document) = publication.document
-                    && !self.page_document_opened(subscription_id, &document, None, state)?
+                    && !self.page_document_opened(
+                        subscription_id,
+                        &document,
+                        publication.source_item,
+                        state,
+                    )?
                     && document.fullscreen
                 {
                     effects.push(Effect::Command(CommandAction::ClosePageDocument {
@@ -2290,7 +2343,12 @@ impl Workbench {
             self.update_git_project(state);
         }
         if let Some(document) = publication.document
-            && !self.page_document_opened(subscription_id, &document, None, state)?
+            && !self.page_document_opened(
+                subscription_id,
+                &document,
+                publication.source_item,
+                state,
+            )?
         {
             if document.fullscreen {
                 effects.push(Effect::Command(CommandAction::ClosePageDocument {
@@ -2459,10 +2517,12 @@ impl Workbench {
                 };
                 self.cancel_active_command(state);
                 ensure!(!references.is_empty(), "No file path in the selection");
-                effects.push(Effect::OpenFileReferences {
-                    source,
-                    source_path,
-                    references,
+                effects.push(Effect::DocumentJump {
+                    source: self.jump_source(source),
+                    action: CommandAction::OpenFileReferences {
+                        source_path,
+                        references,
+                    },
                 });
             }
             zess_protocol::GOTO_DEFINITION_COMMAND => {
@@ -2476,11 +2536,14 @@ impl Workbench {
                     .documents
                     .definition_source(pane)
                     .context("document has not loaded")?;
-                effects.push(Effect::Command(CommandAction::GotoDefinition {
-                    buffer_id: pane.buffer_id,
-                    row,
-                    column,
-                }));
+                effects.push(Effect::DocumentJump {
+                    source: self.jump_source(self.active_pane().context("no active pane")?),
+                    action: CommandAction::GotoDefinition {
+                        buffer_id: pane.buffer_id,
+                        row,
+                        column,
+                    },
+                });
             }
             "open" | "new"
                 if let Some(pane) = self.active_pane()
@@ -2911,21 +2974,27 @@ impl Workbench {
         if self.layer_pending(key, effects)? {
             return Ok(true);
         }
-        if let Some((text, pane)) = self.active_git_baseline_mut()
-            && text.has_pending_input(BASELINE_VIEW)
+        if let Some((text, pane)) = self.active_git_baseline() {
+            if text.has_pending_input(BASELINE_VIEW) {
+                let origin = text
+                    .awaiting_word_target(BASELINE_VIEW)
+                    .then(|| self.pane_jump_location(pane))
+                    .flatten();
+                let (text, _) = self.active_git_baseline_mut().unwrap();
+                let effect = text.input_text(BASELINE_VIEW, key)?;
+                self.finish_text_input(TextTarget::GitBaseline(pane), effect, origin, effects);
+                return Ok(true);
+            }
+        } else if let Some(pane) = self.active_document(state)
+            && let Some(text) = self.documents.text(pane.buffer_id)
+            && text.has_pending_input(pane.view_id)
         {
-            let effect = text.input_text(BASELINE_VIEW, key)?;
-            self.text_effect(TextTarget::GitBaseline(pane), effect, effects);
-            return Ok(true);
-        }
-        if self.active_git_baseline().is_none()
-            && let Some(pane) = self.active_document(state)
-            && self
-                .documents
-                .has_pending_input(pane.buffer_id, pane.view_id)
-        {
+            let origin = text
+                .awaiting_word_target(pane.view_id)
+                .then(|| self.jump_location())
+                .flatten();
             let effect = self.documents.input(pane.buffer_id, pane.view_id, key)?;
-            self.text_effect(pane, effect, effects);
+            self.finish_text_input(pane.into(), effect, origin, effects);
             return Ok(true);
         }
         if self

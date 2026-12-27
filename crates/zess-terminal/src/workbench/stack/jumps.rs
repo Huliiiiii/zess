@@ -1,5 +1,5 @@
 use super::*;
-use zess_text::{Selection, TrackedSelection};
+use zess_text::TrackedJump;
 
 #[derive(PartialEq)]
 pub(in crate::workbench) struct JumpLocation {
@@ -10,11 +10,8 @@ pub(in crate::workbench) struct JumpLocation {
 
 #[derive(PartialEq)]
 enum Position {
-    Document {
-        buffer: u64,
-        selection: TrackedSelection,
-    },
-    Item(String),
+    Document { buffer: u64, jump: TrackedJump },
+    Item(crate::pages::ItemJumpOrigin),
     Git(Box<git::GitJump>),
 }
 
@@ -67,28 +64,25 @@ impl Workbench {
     pub(in crate::workbench) fn page_jump_location(
         &mut self,
         pane: DocumentPane,
-        source_item: Option<String>,
+        source_item: Option<crate::pages::ItemJumpOrigin>,
     ) -> Option<JumpLocation> {
         let view = pane.view_id;
         self.initialize_stack(pane);
         self.page_navigation(pane);
-        let id =
-            source_item.or_else(|| self.pane_pages(view)?.primary_item().map(str::to_owned))?;
         Some(JumpLocation {
             view,
             layer: self.stack_top(view)?,
-            position: Position::Item(id),
+            position: Position::Item(source_item?),
         })
     }
 
     pub(in crate::workbench) fn jump_location(&mut self) -> Option<JumpLocation> {
-        self.pane_jump_location(self.active_pane()?, None)
+        self.pane_jump_location(self.active_pane()?)
     }
 
     pub(in crate::workbench) fn pane_jump_location(
         &mut self,
         pane: DocumentPane,
-        selection: Option<Selection>,
     ) -> Option<JumpLocation> {
         if !self.workspace_available() {
             return None;
@@ -99,13 +93,16 @@ impl Workbench {
         let layer = self.stack_top(view)?;
         let position = match self.pane_surface(view) {
             PaneSurface::Comparison | PaneSurface::ProjectDiff => {
-                Position::Git(Box::new(self.git_jump_location(pane, selection)?))
+                Position::Git(Box::new(self.git_jump_location(pane)?))
             }
-            PaneSurface::Page => Position::Item(self.pane_pages(view)?.primary_item()?.into()),
-            PaneSurface::Document { buffer_id } => Position::Document {
-                buffer: buffer_id,
-                selection: self.documents.track_view_selection(pane, selection)?,
-            },
+            PaneSurface::Page => Position::Item(self.pane_pages(view)?.item_jump_origin(None)?),
+            PaneSurface::Document { buffer_id } => {
+                let text = self.documents.text_for_view(pane)?;
+                Position::Document {
+                    buffer: buffer_id,
+                    jump: text.track_jump(view),
+                }
+            }
             _ => return None,
         };
         Some(JumpLocation {
@@ -192,6 +189,20 @@ impl Workbench {
         self.restore_hidden_views()
     }
 
+    pub(in crate::workbench) fn cancel_search_preview(
+        &mut self,
+        origin: &JumpLocation,
+        state: &SessionSnapshot,
+    ) -> Result<()> {
+        // PendingInput restores the text. A comparison also owns the outer viewport.
+        if self.jump_origin_is_current(origin)
+            && let Position::Git(location) = &origin.position
+        {
+            self.restore_git_jump(origin.layer, location, state)?;
+        }
+        Ok(())
+    }
+
     fn restore_jump(
         &mut self,
         target: &JumpLocation,
@@ -201,7 +212,7 @@ impl Workbench {
         let layer = target.layer;
         let live = self.stack_layer_view(layer) == Some(view);
         match &target.position {
-            Position::Document { buffer, selection } => {
+            Position::Document { buffer, jump } => {
                 if !self.documents.contains(*buffer)
                     || !is_document(state, *buffer)
                     || self.documents.is_reloading(*buffer)
@@ -233,12 +244,12 @@ impl Workbench {
                     return Ok(JumpRestore::Unavailable);
                 }
                 self.documents.edit(*buffer, view, |text| {
-                    text.restore_selection(view, selection.selection());
+                    text.restore_jump(view, jump);
                     Ok(TextEffect::default())
                 })?;
             }
             _ if !live => return Ok(JumpRestore::Unavailable),
-            Position::Item(id) => {
+            Position::Item(item) => {
                 let Some(LayerContent::Page(page)) = self.stack.layers[&view]
                     .iter()
                     .find(|entry| entry.id == layer)
@@ -246,7 +257,7 @@ impl Workbench {
                 else {
                     return Ok(JumpRestore::Unavailable);
                 };
-                if !self.pages.restore_jump_item(page.page_id, id) {
+                if !self.pages.restore_jump_item(page.page_id, item) {
                     return Ok(JumpRestore::Unavailable);
                 }
                 self.reveal_stack_layer(layer)?;
@@ -271,33 +282,50 @@ impl Workbench {
             && self.stack_top(origin.view) == Some(origin.layer)
     }
 
-    pub(in crate::workbench) fn confirm_git_jump(&self, layer: u64) -> bool {
-        self.stack.replay.as_ref().is_some_and(|replay| {
-            replay.target.layer == layer
-                && self.stack_layer_view(layer) == Some(replay.origin.view)
-                && self.jump_origin_is_current(&replay.origin)
-        })
+    pub(in crate::workbench) fn confirm_git_jump(&self, layer: u64) -> Option<&git::GitJump> {
+        let replay = self.stack.replay.as_ref()?;
+        let Position::Git(target) = &replay.target.position else {
+            return None;
+        };
+        (replay.target.layer == layer
+            && self.stack_layer_view(layer) == Some(replay.origin.view)
+            && self.jump_origin_is_current(&replay.origin))
+        .then_some(target)
     }
 
-    pub(in crate::workbench) fn finish_git_jump(
-        &mut self,
-        layer: u64,
-        restored: bool,
-        state: &SessionSnapshot,
-    ) -> Result<()> {
-        let Some(replay) = self
+    pub(crate) fn poll_git_jump(&mut self, state: &SessionSnapshot) -> Result<bool> {
+        let Some(replay) = self.stack.replay.as_ref() else {
+            return Ok(false);
+        };
+        if self.confirm_git_jump(replay.target.layer).is_none() {
+            self.cancel_jump_replay();
+            return Ok(false);
+        }
+        let replay = self.stack.replay.take().unwrap();
+        match self.restore_jump(&replay.target, state)? {
+            JumpRestore::Waiting => {
+                self.stack.replay = Some(replay);
+                return Ok(false);
+            }
+            JumpRestore::Restored => {
+                self.commit_jump(replay.origin, replay.forward, state)?;
+                self.navigate_jumps(replay.forward, replay.count - 1, state)?;
+            }
+            JumpRestore::Unavailable => {
+                self.cancel_pending_git_jump();
+                self.navigate_jumps(replay.forward, replay.count, state)?;
+            }
+        }
+        Ok(true)
+    }
+
+    pub(in crate::workbench) fn skip_git_jump(&mut self, state: &SessionSnapshot) -> Result<()> {
+        let replay = self
             .stack
             .replay
-            .take_if(|replay| replay.target.layer == layer)
-        else {
-            return Ok(());
-        };
-        let mut count = replay.count;
-        if restored {
-            self.commit_jump(replay.origin, replay.forward, state)?;
-            count -= 1;
-        }
-        self.navigate_jumps(replay.forward, count, state)
+            .take()
+            .expect("the comparison request belongs to the confirmed jump");
+        self.navigate_jumps(replay.forward, replay.count, state)
     }
 
     fn commit_jump(

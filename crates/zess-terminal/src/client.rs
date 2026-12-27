@@ -77,6 +77,9 @@ pub(super) fn run_client<C: Clipboard>(
         }
         ui.dirty |=
             session.workbench.poll_syntax() || session.workbench.statuslines.loading_due(now);
+        if let Some(remote) = &session.remote {
+            ui.dirty |= session.workbench.poll_git_jump(&remote.state)?;
+        }
         screen.render(terminal, &connection, &mut session, &mut ui, editing)?;
 
         let poll_timeout = session
@@ -258,9 +261,7 @@ impl<C: Clipboard> ClientSession<C> {
                         ui.show_notice("Workspace unavailable; command was not submitted");
                     }
                 }
-                workbench::Effect::OpenDocument { .. }
-                | workbench::Effect::OpenComparisonSource { .. }
-                | workbench::Effect::OpenFileReferences { .. }
+                workbench::Effect::OpenDocument { .. } | workbench::Effect::DocumentJump { .. }
                     if !synchronized =>
                 {
                     ui.show_notice("Workspace unavailable; command was not submitted");
@@ -271,28 +272,9 @@ impl<C: Clipboard> ClientSession<C> {
                         OperationCompletion::OpenDocument { view_id },
                     );
                 }
-                workbench::Effect::OpenComparisonSource { source, path, line } => {
-                    self.commands.enqueue(
-                        CommandAction::OpenComparisonSource {
-                            source_buffer_id: source.buffer_id,
-                            path,
-                            line,
-                        },
-                        OperationCompletion::DocumentLocationOpened { source },
-                    );
-                }
-                workbench::Effect::OpenFileReferences {
-                    source,
-                    source_path,
-                    references,
-                } => {
-                    self.commands.enqueue(
-                        CommandAction::OpenFileReferences {
-                            source_path,
-                            references,
-                        },
-                        OperationCompletion::DocumentLocationOpened { source },
-                    );
+                workbench::Effect::DocumentJump { source, action } => {
+                    self.commands
+                        .enqueue(action, OperationCompletion::DocumentJump(source));
                 }
                 workbench::Effect::ClipboardRead { id, primary } => {
                     self.clipboard.read_for_editor(id, primary);

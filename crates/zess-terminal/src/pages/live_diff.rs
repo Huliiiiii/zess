@@ -16,7 +16,7 @@ use zess_protocol::{
     workspace_view::{DiffFocus, DocumentPane},
 };
 use zess_text::{RenderResult, TextBuffer, TextEffect};
-use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, fit};
+use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, ScrollMode, Span, fit};
 
 use crate::documents::{Documents, OptimisticIndex};
 use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, HunkMarker, diff_line_number};
@@ -668,9 +668,7 @@ fn display_row(changes: &[AlignedChange], line: usize, baseline: bool) -> usize 
 #[derive(Default)]
 struct UnifiedViewport {
     scroll: usize,
-    cursor: Option<(bool, usize)>,
-    source_cursor: Option<(bool, usize)>,
-    top_line: Option<(bool, usize)>,
+    top_line: Option<SourcePosition>,
     rows: Vec<Option<UnifiedRow>>,
 }
 
@@ -681,16 +679,17 @@ impl UnifiedViewport {
         baseline_lines: usize,
         current_lines: usize,
         height: usize,
-        (baseline, cursor_line): (bool, usize),
+        (baseline, view): (bool, &zess_text::TextView),
         reveal: Option<Range<usize>>,
     ) {
-        let cursor_row = display_row(changes, cursor_line, baseline);
+        let cursor_row = display_row(changes, view.cursor().0, baseline);
         let line_count = current_lines
             + changes
                 .last()
                 .map_or(0, |change| change.display.end - change.lines.modified.end);
 
-        if let Some((baseline, line)) = self.top_line {
+        if let Some(SourcePosition { source, line, .. }) = self.top_line {
+            let baseline = source == SectionSource::Baseline;
             let lines = if baseline {
                 baseline_lines
             } else {
@@ -706,7 +705,7 @@ impl UnifiedViewport {
             self.scroll = cursor_row.saturating_sub(offset);
             self.top_line = None;
         }
-        if self.source_cursor != Some((baseline, cursor_line)) {
+        if view.scroll_mode() == ScrollMode::FollowSelection {
             if cursor_row < self.scroll {
                 self.scroll = cursor_row;
                 self.top_line = None;
@@ -714,9 +713,7 @@ impl UnifiedViewport {
                 self.scroll = cursor_row + 1 - height.max(1);
                 self.top_line = None;
             }
-            self.source_cursor = Some((baseline, cursor_line));
         }
-        self.cursor = Some((baseline, cursor_row));
         self.scroll = self.scroll.min(line_count.saturating_sub(height.max(1)));
         self.rows = (self.scroll..(self.scroll + height).min(line_count))
             .map(|row| Some(UnifiedRow::at(changes, row)))
@@ -727,16 +724,81 @@ impl UnifiedViewport {
             self.top_line = row
                 .original()
                 .filter(|&line| line < baseline_lines)
-                .map(|line| (true, line))
-                .or_else(|| row.current().map(|line| (false, line)));
+                .map(|line| SourcePosition::line(SectionSource::Baseline, line))
+                .or_else(|| {
+                    row.current()
+                        .map(|line| SourcePosition::line(SectionSource::Current, line))
+                });
         }
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct SplitScroll {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct SourcePosition {
+    pub(crate) source: SectionSource,
+    pub(crate) line: usize,
+    // Character offset within the line, independent of wrapping width.
+    offset: usize,
+}
+
+impl SourcePosition {
+    pub(crate) const fn line(source: SectionSource, line: usize) -> Self {
+        Self {
+            source,
+            line,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub(crate) enum ViewportAnchor {
+    Fixed(SourcePosition),
+    Current {
+        buffer: u64,
+        position: zess_text::TrackedSelection,
+    },
+}
+
+impl ViewportAnchor {
+    pub(crate) fn resolve(&self, documents: &Documents) -> Option<SourcePosition> {
+        match self {
+            Self::Fixed(point) => Some(*point),
+            Self::Current { buffer, position } => {
+                let text = documents.text(*buffer)?;
+                let start = position
+                    .selection()
+                    .primary()
+                    .from()
+                    .min(text.rope().len_chars());
+                let line = text.rope().char_to_line(start);
+                Some(SourcePosition {
+                    source: SectionSource::Current,
+                    line,
+                    offset: start - text.line_to_char(line),
+                })
+            }
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub(crate) struct FileViewport {
+    pub(crate) layout: Layout,
+    split: SplitScroll<ViewportAnchor>,
+    unified: Option<UnifiedPosition>,
+}
+
+#[derive(PartialEq)]
+struct UnifiedPosition {
+    scroll: usize,
+    top_line: Option<ViewportAnchor>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct SplitScroll<T = usize> {
     baseline: usize,
-    current: usize,
+    current: T,
     aligned_on_hunk: bool,
 }
 
@@ -1182,6 +1244,35 @@ impl Editor {
             .then_some(&mut self.published.index)
     }
 
+    pub(crate) const fn focus(&self) -> DiffFocus {
+        self.focus
+    }
+
+    pub(crate) fn scroll_mode(&self, documents: &Documents) -> ScrollMode {
+        if let Some(text) = self.active_baseline() {
+            text.view(BASELINE_VIEW).scroll_mode()
+        } else if documents
+            .position(self.pane.buffer_id, self.pane.view_id)
+            .is_some()
+        {
+            documents
+                .text(self.pane.buffer_id)
+                .unwrap()
+                .view(self.pane.view_id)
+                .scroll_mode()
+        } else {
+            ScrollMode::FollowSelection
+        }
+    }
+
+    pub(crate) fn set_scroll_mode(&mut self, documents: &mut Documents, mode: ScrollMode) {
+        if let Some(text) = self.active_baseline_mut() {
+            text.set_scroll_mode(BASELINE_VIEW, mode);
+        } else if let Some(text) = documents.text_for_view(self.pane) {
+            text.set_scroll_mode(self.pane.view_id, mode);
+        }
+    }
+
     pub(crate) fn focus_side(&mut self, side: SectionSource, documents: &mut Documents) -> bool {
         if matches!(self.focus, DiffFocus::SplitDeletion) {
             self.focus = DiffFocus::Baseline;
@@ -1210,8 +1301,12 @@ impl Editor {
                 });
             }
         } else if let Some(viewport) = &self.unified {
-            let display_cursor = viewport.cursor.map_or(viewport.scroll, |(_, row)| row);
             let projected = self.projected_changes(Layout::Unified);
+            let display_cursor = self
+                .cursor_source_line(documents)
+                .map_or(viewport.scroll, |(_, line)| {
+                    display_row(projected, line, false)
+                });
             let aligned = UnifiedRow::at(projected, display_cursor).original();
             let Some(line) = self
                 .published
@@ -1246,7 +1341,65 @@ impl Editor {
             self.published.index.set_view_top_line(BASELINE_VIEW, first);
             self.focus = DiffFocus::Baseline;
         }
+        self.set_scroll_mode(documents, ScrollMode::FollowSelection);
         true
+    }
+
+    pub(crate) fn track_viewport_anchor(
+        &self,
+        documents: &mut Documents,
+        point: SourcePosition,
+    ) -> ViewportAnchor {
+        let buffer = self.pane.buffer_id;
+        if point.source == SectionSource::Current
+            && let Some(text) = documents.text_mut(buffer)
+        {
+            let line = point.line.min(text.line_count().saturating_sub(1));
+            let start = (text.line_to_char(line) + point.offset).min(text.rope().len_chars());
+            return ViewportAnchor::Current {
+                buffer,
+                position: text.track_selection(zess_text::Selection::point(start)),
+            };
+        }
+        ViewportAnchor::Fixed(point)
+    }
+
+    pub(crate) fn file_viewport(&self, documents: &mut Documents) -> FileViewport {
+        let current = SourcePosition::line(SectionSource::Current, self.split_scroll.current);
+        FileViewport {
+            layout: self.layout,
+            split: SplitScroll {
+                current: self.track_viewport_anchor(documents, current),
+                baseline: self.split_scroll.baseline,
+                aligned_on_hunk: self.split_scroll.aligned_on_hunk,
+            },
+            unified: self.unified.as_ref().map(|viewport| UnifiedPosition {
+                scroll: viewport.scroll,
+                top_line: viewport
+                    .top_line
+                    .map(|point| self.track_viewport_anchor(documents, point)),
+            }),
+        }
+    }
+
+    pub(crate) fn restore_file_viewport(&mut self, viewport: &FileViewport, documents: &Documents) {
+        self.split_scroll = SplitScroll {
+            current: viewport
+                .split
+                .current
+                .resolve(documents)
+                .map_or(0, |point| point.line),
+            baseline: viewport.split.baseline,
+            aligned_on_hunk: viewport.split.aligned_on_hunk,
+        };
+        self.unified = viewport.unified.as_ref().map(|saved| UnifiedViewport {
+            scroll: saved.scroll,
+            top_line: saved
+                .top_line
+                .as_ref()
+                .and_then(|anchor| anchor.resolve(documents)),
+            ..UnifiedViewport::default()
+        });
     }
 
     pub(crate) fn change_layout(&mut self, layout: Option<Layout>) {
@@ -1964,10 +2117,10 @@ impl Editor {
         let width = area.width - gutter;
         let baseline_view = original_text.view(BASELINE_VIEW);
         let baseline = self.focus.is_baseline();
-        let cursor_line = if baseline {
-            baseline_view.cursor().0
+        let view = if baseline {
+            baseline_view
         } else {
-            document.view(pane.view_id).cursor().0
+            document.view(pane.view_id)
         };
         let split_scroll = if baseline {
             self.split_scroll.baseline
@@ -1983,7 +2136,7 @@ impl Editor {
             baseline_lines,
             current_lines,
             height,
-            (baseline, cursor_line),
+            (baseline, view),
             reveal,
         );
 
@@ -2336,6 +2489,7 @@ impl Editor {
                 self.worktree.dragging = false;
                 viewport.scroll = viewport.scroll.saturating_add_signed(delta);
                 viewport.top_line = None;
+                self.set_scroll_mode(documents, ScrollMode::UserControlled);
                 return Ok(true);
             }
             let Some(row) = usize::from(event.row)

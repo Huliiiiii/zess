@@ -188,12 +188,12 @@ impl Workbench {
         self.documents.remove_view(view_id);
         self.positions.retain(|(_, view), _| *view != view_id);
         self.initial_lines.retain(|(_, view), _| *view != view_id);
-        if matches!(self.prompt, Some(PromptTarget::Text(TextTarget::Document(pane), _)) if pane.view_id == view_id)
+        if matches!(self.prompt, Some(PromptTarget::Text(TextTarget::Document(pane), ..)) if pane.view_id == view_id)
         {
             self.prompt = None;
             self.editor.close_external_prompt();
         }
-        if matches!(self.clipboard, Some((TextTarget::Document(pane), _)) if pane.view_id == view_id)
+        if matches!(self.clipboard, Some((TextTarget::Document(pane), ..)) if pane.view_id == view_id)
         {
             self.clipboard = None;
         }

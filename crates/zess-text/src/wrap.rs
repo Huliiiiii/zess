@@ -120,6 +120,10 @@ impl Layout<'_> {
             });
             if top.is_none() && next.is_none_or(|next| anchor < next) {
                 top = Some(index.saturating_add_signed(vertical));
+                if follow {
+                    // The requested row remains first even if EOF leaves empty space below it.
+                    rows.drain(..rows.len() - 1);
+                }
             }
             if let Some(top) = top
                 && index >= top.saturating_add(self.height - 1)
@@ -172,8 +176,8 @@ impl TextBuffer {
         view.projection = None;
         view.viewport_width = width;
         view.viewport_height = height;
-        view.viewport_version = self.version;
         view.horizontal_scroll = 0;
+        view.horizontal_layout = None;
         view.scroll = view.scroll.min(slice.len_lines() - 1);
         if width == 0 || height == 0 {
             return Vec::new();
@@ -281,8 +285,8 @@ impl TextBuffer {
         view.wrapped = None;
         view.viewport_width = width;
         view.viewport_height = rows.len();
-        view.viewport_version = self.version;
         view.horizontal_scroll = 0;
+        view.horizontal_layout = None;
         view.scroll = rows
             .first()
             .map_or(0, |row| self.rope.char_to_line(row.start));

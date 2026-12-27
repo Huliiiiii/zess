@@ -243,7 +243,10 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
     let effects = workbench.key("space", &state, 120).unwrap();
     assert!(matches!(
         effects.as_slice(),
-        [Effect::OpenComparisonSource { line: 1, .. }]
+        [Effect::DocumentJump {
+            action: CommandAction::OpenComparisonSource { line: 1, .. },
+            ..
+        }]
     ));
     command(&mut workbench, &state, "focus-right");
     command(&mut workbench, &state, "git.diff.stage-hunk");

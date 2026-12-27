@@ -1538,16 +1538,35 @@ fn gd_opens_the_definition_buffer_at_the_target_character_when_supported() {
 
     state.buffers[0].definition_supported = true;
     assert!(workbench.apply_key("g", &state, 80).unwrap().is_empty());
-    assert!(matches!(
-        workbench.apply_key("d", &state, 80).unwrap().as_slice(),
-        [Effect::Command(CommandAction::GotoDefinition {
-            buffer_id: 7,
-            row: 0,
-            column: 0
-        })]
-    ));
+    let [
+        Effect::DocumentJump {
+            source,
+            action:
+                CommandAction::GotoDefinition {
+                    buffer_id: 7,
+                    row: 0,
+                    column: 0,
+                },
+        },
+    ]: [Effect; 1] = workbench
+        .apply_key("d", &state, 80)
+        .unwrap()
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected one effect"))
+    else {
+        panic!("expected a definition request for the active cursor");
+    };
 
-    workbench.definition_found(7, 1, 8, 4, 1, &state).unwrap();
+    let result = CommandOutcome::DefinitionFound {
+        source_buffer_id: 7,
+        source_version: 1,
+        buffer_id: 8,
+        position: 4,
+        version: 1,
+    };
+    workbench
+        .complete_document_jump(source, &result, &state)
+        .unwrap();
     workbench
         .apply_document(snapshot(8, "¿\nabcde"), &state)
         .unwrap();

@@ -119,7 +119,15 @@ impl Workbench {
             return Ok(());
         }
         let effect = match edit {
-            FileEdit::Command(command) => self.documents.execute(buffer_id, view_id, command)?,
+            FileEdit::Command(command) => {
+                let origin = command
+                    .starts_jump()
+                    .then(|| self.jump_location())
+                    .flatten();
+                let effect = self.documents.execute(buffer_id, view_id, command)?;
+                self.finish_text_input(pane.into(), effect, origin, effects);
+                return Ok(());
+            }
             FileEdit::Count(digit) => {
                 self.documents.edit(buffer_id, view_id, |text| {
                     text.push_command_count(view_id, digit);

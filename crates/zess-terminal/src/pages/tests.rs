@@ -1932,6 +1932,49 @@ fn refreshing_a_text_preview_preserves_the_dragged_selection() {
 }
 
 #[test]
+fn a_jump_waits_for_the_selected_items_preview_even_when_the_slot_is_reused() {
+    let mut pages = Pages::default();
+    pages.resize(60, 8);
+    pages.open("review", Value::Null);
+    let page = pages.active_page_id().unwrap();
+    let subscription = pages.subscription().unwrap();
+    let publish = |pages: &mut Pages, generation, names: [&str; 2]| {
+        let mut update = rows(subscription, generation, &names);
+        update.output.requests.push(HostRequest::Preview {
+            path: names[0].into(),
+            content: PreviewContent::Text {
+                text: "first\nsecond\nthird\n".repeat(10),
+            },
+            focus: false,
+        });
+        pages.apply(update);
+    };
+    publish(&mut pages, 0, ["a", "b"]);
+    render_preview(&mut pages);
+    pages.command("preview.move-down", 2);
+    let origin = pages.item_jump_origin(None).unwrap();
+    pages.command("data.move-down", 1);
+    publish(&mut pages, 1, ["b", "a"]);
+
+    assert!(pages.restore_jump_item(page, &origin));
+    let frame = render_preview(&mut pages);
+    assert!(
+        frame.rows[0]
+            .spans
+            .iter()
+            .any(|span| span.text.contains("first"))
+    );
+    publish(&mut pages, 2, ["a", "b"]);
+    let frame = render_preview(&mut pages);
+    assert!(
+        frame.rows[0]
+            .spans
+            .iter()
+            .any(|span| span.text.contains("third"))
+    );
+}
+
+#[test]
 fn restoring_a_preview_waits_for_its_content_before_scrolling() {
     use zess_plugin::{PreviewLayout, PreviewPane};
 

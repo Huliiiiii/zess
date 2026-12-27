@@ -225,6 +225,7 @@ impl Page {
                 let moved = selection.primary != self.position.selection.primary;
                 self.position.selection = selection;
                 if moved {
+                    self.position.preview = None;
                     if self.is_git() {
                         self.preview_selection_pending();
                     }
@@ -528,10 +529,11 @@ impl Pages {
             self.apply_background_update(&update);
             return PagePublication::default();
         };
-        if matches!(reply, PageReply::SourceNavigation) {
+        if let PageReply::SourceNavigation(source_item) = reply {
             return PagePublication {
                 requests: update.output.requests,
                 document: update.document,
+                source_item,
                 git_comparison: match update.kind {
                     ResourceUpdateKind::GitComparison(outcome) => Some(outcome),
                     _ => None,
@@ -554,17 +556,6 @@ impl Pages {
         };
         let (requests, retry_preview) =
             self.apply_publication_requests(&mut update, show_preview, settled_empty_file_rows);
-        if current_projection
-            && let Some(page) = self
-                .stack
-                .last_mut()
-                .filter(|page| page.subscription_id() == Some(update.subscription_id))
-            && let Some(preview) = &page.position.preview
-            && !page.previews.retains_stale_content()
-            && page.previews.restore(preview)
-        {
-            page.position.preview = None;
-        }
         if self.subscription() == Some(update.subscription_id) {
             if self
                 .stack
@@ -588,6 +579,7 @@ impl Pages {
         PagePublication {
             requests,
             document,
+            source_item: None,
             git_comparison: None,
             git_worktree_changes,
         }

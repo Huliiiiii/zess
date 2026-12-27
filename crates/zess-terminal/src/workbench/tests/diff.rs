@@ -868,6 +868,7 @@ fn project_frame_with_deletion_at_height(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         workbench.poll_git_comparison();
+        workbench.poll_git_jump(state).unwrap();
         let frame = workbench.render(state, 100, height).unwrap();
         if frame.rows.iter().any(|row| {
             row.spans.iter().any(|span| span.style == "deleted")

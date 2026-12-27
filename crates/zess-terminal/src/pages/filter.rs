@@ -11,8 +11,7 @@ use super::*;
 pub(crate) struct ItemAnchors {
     pub(super) selection: ItemSelection,
     primary_row: Option<usize>,
-    top: Option<(String, usize)>,
-    scroll: usize,
+    viewport: ItemViewport,
 }
 
 impl ItemAnchors {
@@ -35,7 +34,8 @@ impl ItemAnchors {
             .iter()
             .filter_map(|id| ids.get(id).cloned())
             .collect();
-        self.top = self
+        self.viewport.top = self
+            .viewport
             .top
             .as_ref()
             .and_then(|(id, offset)| ids.get(id).map(|id| (id.clone(), *offset)));
@@ -102,15 +102,6 @@ impl Page {
     }
 
     pub(super) fn item_anchors(&self) -> ItemAnchors {
-        let scroll = self.position.scroll;
-        let top = self
-            .display
-            .rows
-            .iter()
-            .skip(scroll)
-            .enumerate()
-            .find(|(_, row)| !row.id.is_empty())
-            .map(|(offset, row)| (row.id.clone(), offset));
         ItemAnchors {
             primary_row: self
                 .display
@@ -118,25 +109,13 @@ impl Page {
                 .iter()
                 .position(|row| Some(&row.id) == self.position.selection.primary.as_ref()),
             selection: self.position.selection.clone(),
-            top,
-            scroll,
+            viewport: self.item_viewport(),
         }
     }
 
     pub(super) fn restore_item_anchors(&mut self, mut anchors: ItemAnchors, height: u16) -> bool {
+        self.restore_item_viewport(&anchors.viewport, height);
         let rows = &self.display.rows;
-        let top = anchors.top.and_then(|(id, offset)| {
-            rows.iter()
-                .position(|row| row.id == id)
-                .map(|index| index.saturating_sub(offset))
-        });
-        self.position.scroll =
-            top.unwrap_or(anchors.scroll)
-                .min(zess_ui::scroll_limit_with_margin(
-                    rows.len(),
-                    self.item_rows(height).len(),
-                    5,
-                ));
         if let Some(previous_row) = anchors.primary_row
             && !anchors
                 .selection
@@ -171,7 +150,7 @@ impl Page {
         };
         if let Some(anchors) = anchors {
             position.selection.clone_from(&anchors.selection);
-            position.scroll = anchors.scroll;
+            position.scroll = anchors.viewport.scroll;
         }
     }
 }

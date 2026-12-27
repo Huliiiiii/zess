@@ -197,7 +197,10 @@ fn split_diff_pairs_a_rewritten_signature_after_inserted_comments() {
     let effects = workbench.key("space", &state, frame.width).unwrap();
     assert!(matches!(
         effects.as_slice(),
-        [Effect::OpenComparisonSource { line: 3, .. }]
+        [Effect::DocumentJump {
+            action: CommandAction::OpenComparisonSource { line: 3, .. },
+            ..
+        }]
     ));
 }
 
@@ -240,7 +243,7 @@ fn split_diff_aligns_both_prefixes_against_the_first_matching_line() {
         let effects = command(&mut workbench, &state, "preview.open-source");
         assert!(matches!(
             effects.as_slice(),
-            [Effect::OpenComparisonSource { line, .. }] if *line == expected
+            [Effect::DocumentJump { action: CommandAction::OpenComparisonSource { line, .. }, .. }] if *line == expected
         ));
     }
 }
@@ -259,7 +262,10 @@ fn opening_source_follows_the_split_row_without_matching_lines() {
         let effects = command(&mut workbench, &state, "preview.open-source");
         assert!(matches!(
             effects.as_slice(),
-            [Effect::OpenComparisonSource { line: 1, .. }]
+            [Effect::DocumentJump {
+                action: CommandAction::OpenComparisonSource { line: 1, .. },
+                ..
+            }]
         ));
     }
 }
