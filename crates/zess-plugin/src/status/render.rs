@@ -56,7 +56,7 @@ impl Formatter<'_> {
             || Cow::Owned(mode.chars().take(3).collect::<String>().to_uppercase()),
             |label| Cow::Borrowed(label.as_str()),
         );
-        let text = format_mode_label(&label, self.context.width, self.context.active);
+        let text = format_mode_label(&label, self.context.width, self.context.mode.is_some());
         let style = if self.context.active {
             format!("status.{mode}")
         } else {

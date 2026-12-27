@@ -498,8 +498,8 @@ pub(super) fn register(engine: &mut Engine) {
     module.register_fn("%status-spans", status::spans);
     module.register_fn(
         "%format-mode-label",
-        |label: String, width: Option<usize>, active: bool| {
-            zess_plugin::format_mode_label(&label, width.unwrap_or(usize::MAX), active)
+        |label: String, width: Option<usize>, visible: bool| {
+            zess_plugin::format_mode_label(&label, width.unwrap_or(usize::MAX), visible)
         },
     );
     module.register_fn("%status-format-defaults", || {

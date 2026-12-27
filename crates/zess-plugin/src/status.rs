@@ -10,10 +10,10 @@ mod layout;
 mod render;
 pub use layout::{StatusConfig, StatusElement, StatusLayout};
 
-pub fn format_mode_label(label: &str, width: usize, active: bool) -> String {
+pub fn format_mode_label(label: &str, width: usize, visible: bool) -> String {
     let cells = label.width();
     if width.saturating_sub(cells) >= 2 {
-        return if active {
+        return if visible {
             format!(" {label} ")
         } else {
             " ".repeat(cells + 2)
@@ -28,7 +28,7 @@ pub fn format_mode_label(label: &str, width: usize, active: bool) -> String {
     } else {
         label
     };
-    if active {
+    if visible {
         label.into()
     } else {
         " ".repeat(label.width())

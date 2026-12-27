@@ -93,7 +93,9 @@ define : status-mode context
 define : status-mode-span context
   let*
     : active : status-get context 'active #t
-      text : %format-mode-label (status-mode context) (status-get context 'width #f) active
+      text
+        %format-mode-label (status-mode context) (status-get context 'width #f)
+          hash-contains? context 'mode
     status-span text
       if active
         string-append "status." : status-get context 'mode "normal"

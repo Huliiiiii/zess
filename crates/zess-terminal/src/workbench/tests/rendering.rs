@@ -453,7 +453,7 @@ fn a_counted_resize_moves_the_divider_once_and_swapping_keeps_it_in_place() {
 }
 
 #[test]
-fn split_panes_keep_the_active_mode_label_whole() {
+fn split_panes_show_their_own_mode_labels() {
     for (kind, select, escape) in [
         ("text", "select-mode", "escape"),
         ("files", "data.select-mode", "data.escape"),
@@ -469,6 +469,7 @@ fn split_panes_keep_the_active_mode_label_whole() {
         workbench
             .native("vsplit", Value::Null, &state, &mut Vec::new())
             .unwrap();
+        let sibling = workbench.active_pane().unwrap().view_id;
         workbench.focus_pane(source);
 
         for (width, normal, selected) in [
@@ -494,6 +495,15 @@ fn split_panes_keep_the_active_mode_label_whole() {
                 (selected, "status.select"),
                 "{kind}: width {width}"
             );
+            workbench.focus_pane(sibling);
+            let frame = workbench.render(&state, width, 24).unwrap();
+            let label = &frame.rows.last().unwrap().spans[0];
+            assert_eq!(
+                (label.text.as_str(), label.style.as_str()),
+                (selected, "status.inactive"),
+                "{kind}: width {width}"
+            );
+            workbench.focus_pane(source);
             workbench
                 .native(escape, Value::Null, &state, &mut Vec::new())
                 .unwrap();

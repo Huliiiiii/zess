@@ -2,7 +2,7 @@ use super::*;
 use zess_plugin::{StatusContent, StatusContext};
 
 #[test]
-fn mode_labels_fit_whole_graphemes_and_reserve_the_same_columns_when_inactive() {
+fn mode_labels_fit_whole_graphemes_and_stay_blank_for_views_without_a_mode() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     runtime
@@ -12,24 +12,28 @@ fn mode_labels_fit_whole_graphemes_and_reserve_the_same_columns_when_inactive() 
         ))
         .unwrap();
     let config = runtime.configuration().bindings.status;
-    for (width, active, expected) in [
-        (6, true, " 👩‍💻界 "),
-        (6, false, "      "),
-        (4, true, "👩‍💻界"),
-        (4, false, "    "),
-        (3, true, "👩‍💻"),
-        (3, false, "  "),
-        (1, true, ""),
+    for (width, active, mode, expected) in [
+        (6, true, Some("normal"), " 👩‍💻界 "),
+        (6, false, Some("normal"), " 👩‍💻界 "),
+        (4, false, Some("normal"), "👩‍💻界"),
+        (3, false, Some("normal"), "👩‍💻"),
+        (1, true, Some("normal"), ""),
+        (6, false, None, "      "),
     ] {
         let context = StatusContext {
+            mode: mode.map(String::from),
             width,
             active,
             ..Default::default()
         };
         let local = config.format_local("default", &context).unwrap();
         let script = runtime.format_statusline("default", &context).unwrap();
-        assert_eq!(local.left[0].text, expected);
-        assert_eq!(script.left[0].text, expected);
+        for line in [local, script] {
+            assert_eq!(line.left[0].text, expected);
+            if !active {
+                assert_eq!(line.left[0].style, "status.inactive");
+            }
+        }
     }
 }
 
