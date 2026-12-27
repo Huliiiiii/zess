@@ -77,7 +77,7 @@ fn worktree_source(
     if !workspace.is_index_document(path)? {
         return Ok(None);
     }
-    match repository.index_snapshot(path, cancellation) {
+    match repository.index_text(path, cancellation) {
         Ok(ComparisonContent::Text(_)) => {}
         Ok(ComparisonContent::Binary) => return Ok(None),
         Err(error) if error.is::<UnsupportedIndexEntry>() => return Ok(None),

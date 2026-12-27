@@ -227,11 +227,13 @@ fn apply_staged_diff_colors(
 
     // Keep a theme's own staged colors unless the user replaced the source color.
     let mut blends = TerminalBlends::default();
-    for role in [
-        "diff.added",
-        "diff.added.word",
-        "diff.deleted",
-        "diff.deleted.word",
+    for (role, marker) in [
+        ("diff.added", None),
+        ("diff.added.word", None),
+        ("diff.added.gutter", Some("added.marker")),
+        ("diff.deleted", None),
+        ("diff.deleted.word", None),
+        ("diff.deleted.gutter", Some("deleted.marker")),
     ] {
         let staged = format!("{role}.staged");
         let custom = configured(role)
@@ -242,7 +244,12 @@ fn apply_staged_diff_colors(
         }
         let color = custom
             .or_else(|| styles[role].background.and_then(channels))
-            .expect("built-in diff backgrounds should be RGB");
+            .or_else(|| {
+                marker
+                    .and_then(|role| styles[role].foreground)
+                    .and_then(channels)
+            })
+            .expect("each built-in diff background or its gutter marker should provide RGB");
         blends.backgrounds.insert(staged, color);
     }
 

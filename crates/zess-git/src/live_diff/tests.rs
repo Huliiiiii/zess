@@ -3,7 +3,7 @@ use std::{fs, path::Path, process::Output};
 use zess_platform::ProcessSpec;
 
 use crate::{
-    ComparisonContent, Execution, IndexSnapshot,
+    ComparisonContent, Execution, IndexSnapshot, LineChange, StagedLines,
     tests::{Execute, Repository},
 };
 
@@ -149,6 +149,17 @@ fn live_document_stages_selected_text_into_the_index_only() {
 
     assert_eq!(repo.git(&["show", ":file"]), "FIRST\nsecond\nthird\n");
     assert_eq!(staged.text, "FIRST\r\nsecond\r\nthird\r\n");
+    assert_eq!(
+        staged.staged,
+        Some(StagedLines {
+            changes: vec![LineChange {
+                original: 0..1,
+                modified: 0..1
+            }],
+            last_row: 3,
+        })
+    );
+    assert_eq!(text_snapshot(&repository, &path), staged);
     assert!(
         repo.git(&["ls-files", "--stage", "file"])
             .starts_with("100755 ")
@@ -176,7 +187,156 @@ fn staging_selected_lines_adds_only_those_lines_from_an_untracked_file() {
         .unwrap();
 
     assert_eq!(repo.git(&["show", ":untracked.txt"]), "second\n");
+    assert_eq!(
+        text_snapshot(&repository, &path).staged.unwrap().changes,
+        [LineChange {
+            original: 0..0,
+            modified: 0..1
+        }]
+    );
     assert_eq!(fs::read_to_string(path).unwrap(), "disk file\n");
+}
+
+#[test]
+fn a_staged_rename_in_a_nested_workspace_tracks_edits_against_the_original_file() {
+    let repo = Repository::new();
+    repo.git(&["config", "status.renames", "true"]);
+    repo.git(&["config", "core.autocrlf", "false"]);
+    let workspace = repo.0.join("sub");
+    fs::create_dir(&workspace).unwrap();
+    let head = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+    fs::write(workspace.join("old.txt"), head).unwrap();
+    repo.git(&["add", "sub/old.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "baseline"]);
+    repo.git(&["mv", "sub/old.txt", "sub/new.txt"]);
+    let repository = crate::Repository::open(workspace).unwrap();
+    let path = repo.0.join("sub/new.txt");
+    let renamed = text_snapshot(&repository, &path);
+    assert!(renamed.staged.unwrap().changes.is_empty());
+
+    let edited = head.replace("two", "TWO");
+    let written = repository
+        .stage_document_lines(
+            &path,
+            &edited,
+            renamed.index,
+            std::slice::from_ref(&(1..=1)),
+            &Execute,
+        )
+        .unwrap();
+    assert_eq!(
+        written.staged.as_ref().unwrap().changes,
+        [LineChange {
+            original: 1..2,
+            modified: 1..2
+        }]
+    );
+    assert_eq!(text_snapshot(&repository, &path), written);
+    assert_eq!(repo.git(&["show", ":sub/new.txt"]), edited);
+
+    repo.git(&["config", "status.renames", "false"]);
+    assert_eq!(
+        text_snapshot(&repository, &path).staged.unwrap().changes,
+        [LineChange {
+            original: 0..0,
+            modified: 0..8
+        }]
+    );
+}
+
+#[test]
+fn a_stage_receipt_uses_the_rename_classification_after_the_write() {
+    let repo = Repository::new();
+    repo.git(&["config", "status.renames", "true"]);
+    repo.git(&["config", "core.autocrlf", "false"]);
+    repo.commit("north\nsouth\neast\nwest\n");
+    repo.git(&["mv", "file", "renamed"]);
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let path = repo.0.join("renamed");
+    let renamed = text_snapshot(&repository, &path);
+    assert!(renamed.staged.unwrap().changes.is_empty());
+
+    let written = repository
+        .write_document_index(
+            &path,
+            "north\nred\ngreen\nblue\n",
+            renamed.index,
+            std::slice::from_ref(&(1..=3)),
+            &Execute,
+        )
+        .unwrap();
+    let inventory = repository.worktree_snapshot(&Execute).unwrap();
+    let receipt = written.snapshot(&repository, Some(&inventory), &Execute);
+    assert_eq!(
+        receipt.staged.as_ref().unwrap().changes,
+        [LineChange {
+            original: 0..0,
+            modified: 0..4
+        }]
+    );
+    assert_eq!(text_snapshot(&repository, &path), receipt);
+}
+
+#[test]
+fn crlf_expansion_preserves_staged_lines_at_the_head_and_index_blob_limits() {
+    let repo = Repository::new();
+    fs::write(repo.0.join(".gitattributes"), "* text eol=crlf\n").unwrap();
+    let line = format!("{}\n", "x".repeat(1024 * 1024 - 1));
+    repo.commit(&line);
+    let tracked = repo.0.join("file");
+    fs::write(&tracked, format!("{line}added\n")).unwrap();
+    let path = repo.0.join("new.txt");
+    fs::write(&path, line.repeat(2)).unwrap();
+    repo.git(&["add", "file", "new.txt"]);
+    let repository = crate::Repository::open(&repo.0).unwrap();
+
+    assert_eq!(
+        text_snapshot(&repository, &tracked).staged.unwrap().changes,
+        [LineChange {
+            original: 1..1,
+            modified: 1..2
+        }]
+    );
+    let added = text_snapshot(&repository, &path);
+    assert_eq!(added.text.len(), 2 * 1024 * 1024 + 2);
+    assert_eq!(
+        added.staged,
+        Some(StagedLines {
+            changes: vec![LineChange {
+                original: 0..0,
+                modified: 0..2
+            }],
+            last_row: 2,
+        })
+    );
+    fs::write(&path, format!("{line}{line}x")).unwrap();
+    repo.git(&["add", "new.txt"]);
+    assert_eq!(text_snapshot(&repository, &path).staged, None);
+}
+
+#[test]
+fn a_binary_head_does_not_prevent_comparing_or_staging_a_text_index() {
+    let repo = Repository::new();
+    repo.commit("binary\0original");
+    let path = repo.0.join("file");
+    fs::write(&path, "index\n").unwrap();
+    repo.git(&["add", "file"]);
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let baseline = text_snapshot(&repository, &path);
+    assert_eq!(baseline.text, "index\n");
+    assert_eq!(baseline.staged, None);
+
+    let written = repository
+        .stage_document_lines(
+            &path,
+            "edited\n",
+            baseline.index,
+            std::slice::from_ref(&(0..=0)),
+            &Execute,
+        )
+        .unwrap();
+    assert_eq!(written.staged, None);
+    assert_eq!(repo.git(&["show", ":file"]), "edited\n");
 }
 
 #[test]

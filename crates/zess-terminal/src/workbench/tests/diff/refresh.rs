@@ -181,8 +181,7 @@ fn predicting_a_deletion_preserves_the_focused_side_and_open_fold_after_the_rece
                         buffer_id,
                         sequence,
                         version,
-                        index: written.index,
-                        text: written.text,
+                        snapshot: written,
                         git_worktree: Ok(git_stage_update(
                             git_worktree_snapshot(&state, &files, &files, &[]),
                             Some(&before),
@@ -429,6 +428,111 @@ fn editing_a_project_diff_line_keeps_the_published_geometry_until_comparison_fin
 }
 
 #[test]
+fn file_gutter_tracks_staged_rows_through_unsaved_edits_and_clears_them_on_commit() {
+    let (mut workbench, state, pane) = workbench_with_a_modified_document();
+    workbench.render(&state, 100, 18).unwrap();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let head = "old\nother\ncontext\nremoved\nend\n";
+    let index = "staged\nupdated\ncontext\nend\n";
+    let mut baseline = index_snapshot(&read.3.path, "index", index);
+    baseline.staged = Some(zess_git::StagedLines::compare(head, index));
+    workbench
+        .documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            text.replace_line_range(
+                pane.view_id,
+                0..1,
+                "prefix\nstaged\nchanged again\ncontext\nend\n".into(),
+            )
+        })
+        .unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: read.3.clone(),
+            baseline: baseline.clone(),
+        },
+    );
+    wait_for_file_gutter(&mut workbench, &state, pane);
+    let marks = |workbench: &mut Workbench| {
+        let frame = workbench.render(&state, 100, 18).unwrap();
+        ["prefix", "staged", "changed again", "context", "end"]
+            .map(|text| span_at(&frame, 0, hit(&frame, text).1).style.clone())
+    };
+    assert_eq!(
+        marks(&mut workbench),
+        [
+            "diff.added.gutter",
+            "diff.added.gutter.staged",
+            "diff.added.gutter",
+            "linenr",
+            "diff.deleted.gutter.staged",
+        ]
+    );
+
+    workbench.refresh_git_gutter();
+    let [next] = comparison_reads(&workbench).try_into().unwrap();
+    baseline.staged = Some(zess_git::StagedLines::compare(index, index));
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &next,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: next.3.clone(),
+            baseline,
+        },
+    );
+    assert_eq!(
+        marks(&mut workbench),
+        [
+            "diff.added.gutter",
+            "linenr",
+            "diff.added.gutter",
+            "linenr",
+            "linenr",
+        ]
+    );
+}
+
+#[test]
+fn replacing_the_index_keeps_each_staged_mark_with_its_own_worktree_comparison() {
+    let (mut workbench, state, pane) = workbench_with_a_modified_document();
+    workbench.render(&state, 100, 18).unwrap();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let mut baseline = index_snapshot(&read.3.path, "initial", "worktree\n");
+    baseline.staged = Some(zess_git::StagedLines::compare("old\n", &baseline.text));
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: read.3.clone(),
+            baseline,
+        },
+    );
+    wait_for_file_gutter(&mut workbench, &state, pane);
+    let mut unstage = index_snapshot(&read.3.path, "unstaged", "old\n");
+    unstage.staged = Some(zess_git::StagedLines::compare("old\n", "old\n"));
+    workbench.publish_git_worktree(
+        &state.workspace_root,
+        pane.buffer_id,
+        &read.3.path,
+        &unstage,
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    let (_, row) = hit(&frame, "worktree");
+    assert_eq!(span_at(&frame, 0, row).style, "diff.added.gutter.staged");
+    wait_for_file_gutter(&mut workbench, &state, pane);
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(span_at(&frame, 0, row).style, "diff.added.gutter");
+}
+
+#[test]
 fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
     let (mut workbench, state, pane) = workbench_with_a_modified_document();
     let cold = workbench.render(&state, 100, 18).unwrap();
@@ -451,7 +555,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
         pane.buffer_id,
         baseline("old", "index\n"),
     );
-    wait_for_file_gutter_mark(&mut workbench, &state, pane);
+    wait_for_file_gutter(&mut workbench, &state, pane);
     let invalidate = |workbench: &mut Workbench, generation| {
         publish_git_update(
             workbench,
@@ -552,8 +656,7 @@ fn staging_the_remaining_replacement_externally_preserves_the_post_stage_cursor(
                 buffer_id,
                 sequence,
                 version,
-                index: written.index,
-                text: written.text,
+                snapshot: written,
                 git_worktree: Ok(git_stage_update(
                     git_worktree_snapshot(&state, &files, &files, &files),
                     Some(&before),

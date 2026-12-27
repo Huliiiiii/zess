@@ -101,8 +101,8 @@ pub mod mutation;
 pub mod patch;
 mod renderer;
 pub use live_diff::{
-    GitIndexVersion, INDEX_STAGING_PREFIX, IndexIdentity, IndexSnapshot, LineChange, ProjectEdit,
-    UnsupportedIndexEntry, compare_lines, select_lines,
+    FilteredIndexEntry, GitIndexVersion, INDEX_STAGING_PREFIX, IndexIdentity, IndexSnapshot,
+    LineChange, ProjectEdit, StagedLines, UnsupportedIndexEntry, compare_lines, select_lines,
 };
 pub use renderer::{DiffRenderOptions, DiffRenderer, PagerCommand};
 mod queries;
@@ -515,6 +515,11 @@ pub struct Repository {
 enum SubmoduleStatus {
     IgnoreAll,
     IgnoreDirty,
+}
+
+enum UntrackedFiles {
+    All,
+    None,
 }
 
 #[derive(Default)]
@@ -1033,14 +1038,18 @@ impl Repository {
         cancellation: &impl Execution,
     ) -> Result<(Vec<GitEntry>, Vec<SkippedGitEntry>)> {
         let top = self.worktree_root(cancellation)?;
-        self.status_entries(&top, submodules, cancellation)
+        self.status_entries(&top, submodules, UntrackedFiles::All, cancellation)
     }
 
     pub fn worktree_snapshot(&self, cancellation: &impl Execution) -> Result<GitWorktreeSnapshot> {
         let scan = GitStatusRevision::next();
         let worktree = self.worktree_root(cancellation)?;
-        let (entries, skipped) =
-            self.status_entries(&worktree, SubmoduleStatus::IgnoreAll, cancellation)?;
+        let (entries, skipped) = self.status_entries(
+            &worktree,
+            SubmoduleStatus::IgnoreAll,
+            UntrackedFiles::All,
+            cancellation,
+        )?;
         cancellation.check()?;
         Ok(GitWorktreeSnapshot {
             worktree,
@@ -1133,8 +1142,12 @@ impl Repository {
         let Some(location) = self.queries.discover(&self.root)? else {
             return Ok((Vec::new(), None));
         };
-        let (entries, skipped) =
-            self.status_entries(&location.worktree, SubmoduleStatus::IgnoreAll, cancellation)?;
+        let (entries, skipped) = self.status_entries(
+            &location.worktree,
+            SubmoduleStatus::IgnoreAll,
+            UntrackedFiles::All,
+            cancellation,
+        )?;
         let decorations = entries
             .into_iter()
             .map(|entry| GitDecoration {
@@ -1151,6 +1164,7 @@ impl Repository {
         &self,
         top: &Path,
         submodules: SubmoduleStatus,
+        untracked: UntrackedFiles,
         cancellation: &impl Execution,
     ) -> Result<(Vec<GitEntry>, Vec<SkippedGitEntry>)> {
         let top = self.file_system.canonicalize(top)?;
@@ -1170,7 +1184,10 @@ impl Repository {
                 "status",
                 "--porcelain=v1",
                 "-z",
-                "--untracked-files=all",
+                match untracked {
+                    UntrackedFiles::All => "--untracked-files=all",
+                    UntrackedFiles::None => "--untracked-files=no",
+                },
                 match submodules {
                     SubmoduleStatus::IgnoreAll => "--ignore-submodules=all",
                     SubmoduleStatus::IgnoreDirty => "--ignore-submodules=dirty",

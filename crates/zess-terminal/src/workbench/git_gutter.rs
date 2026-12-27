@@ -1,10 +1,10 @@
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
-use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
+use zess_git::{DiffSide, DiffTarget, IndexSnapshot, StagedLines};
 use zess_protocol::resource::{GitComparison, GitComparisonOutcome};
 
 use super::*;
-use crate::documents::workspace_relative_document_path;
+use crate::documents::{OptimisticIndex, workspace_relative_document_path};
 use crate::pages::live_diff::{ComparisonLines, stage_worktree_selection};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -109,7 +109,7 @@ impl Gutter {
             .and_then(|cached| cached.comparison);
         let lines = predicted.unwrap_or_else(|| match previous {
             Some(previous) if previous.baseline.text == baseline.text => previous.lines,
-            Some(previous) => ComparisonLines::replacing(&previous.lines),
+            Some(previous) => ComparisonLines::replacing(&previous.lines, previous.baseline),
             None => ComparisonLines::default(),
         });
         self.cache.insert(
@@ -383,16 +383,37 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Option<&ComparisonLines> {
         let comparison = self.git_gutter_comparison(pane, state)?;
-        if let Some(index) = self.documents.optimistic_index(pane.buffer_id)
-            && index.expected == comparison.baseline.index
-            && self
-                .documents
-                .text(pane.buffer_id)
-                .is_some_and(|doc| index.lines.ready(doc))
+        Some(
+            self.gutter_prediction(pane, comparison)
+                .map_or(&comparison.lines, |index| &index.lines),
+        )
+    }
+
+    fn gutter_prediction(
+        &self,
+        pane: DocumentPane,
+        comparison: &Comparison,
+    ) -> Option<&OptimisticIndex> {
+        let index = self.documents.optimistic_index(pane.buffer_id)?;
+        let document = self.documents.text(pane.buffer_id)?;
+        (index.expected == comparison.baseline.index && index.lines.ready(document))
+            .then_some(index)
+    }
+
+    pub(super) fn file_gutter_lines(
+        &self,
+        pane: DocumentPane,
+        state: &SessionSnapshot,
+    ) -> Option<(&ComparisonLines, Option<&StagedLines>)> {
+        let comparison = self.git_gutter_comparison(pane, state)?;
+        let staged = comparison.baseline.staged.as_ref();
+        // Without HEAD, the prediction only covers the latest edit to the Index.
+        if let Some(index) = self.gutter_prediction(pane, comparison)
+            && (index.head.is_some() || staged.is_some_and(|lines| lines.changes.is_empty()))
         {
-            return Some(&index.lines);
+            return Some((&index.lines, Some(&index.staged)));
         }
-        Some(&comparison.lines)
+        Some((&comparison.lines, staged))
     }
 
     pub(super) fn git_gutter_has_hunk(&self, pane: DocumentPane, state: &SessionSnapshot) -> bool {

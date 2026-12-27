@@ -28,6 +28,7 @@ fn unstaged_diff_with_matching_context() -> (Editor, Documents) {
                 original_path: None,
             },
             baseline: IndexSnapshot {
+                staged: None,
                 index: serde_json::from_value(serde_json::json!({
                     "index": "/repo/.git/index",
                     "path": "note.txt",
@@ -77,6 +78,7 @@ fn replacing_the_index_keeps_the_previous_layout_but_blocks_restore_until_the_di
         panic!("the unstaged diff should compare the worktree to the index");
     };
     editor.set_baseline(IndexSnapshot {
+        staged: None,
         index: index.clone(),
         text: current.clone(),
     });
@@ -173,6 +175,7 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
         panic!("the unstaged diff should compare the worktree to the index");
     };
     editor.set_baseline(IndexSnapshot {
+        staged: None,
         index: index.clone(),
         text: documents.text(pane.buffer_id).unwrap().text(),
     });
@@ -528,6 +531,7 @@ fn a_hunk_under_the_old_side_cursor_can_be_staged_and_restored_in_either_layout(
                     original_path: None,
                 },
                 baseline: IndexSnapshot {
+                    staged: None,
                     index: serde_json::from_value(serde_json::json!({
                         "index": "/repo/.git/index",
                         "path": "note.txt",
@@ -1145,6 +1149,7 @@ fn project_with_intervening_insertion(
                 original_path: None,
             },
             baseline: IndexSnapshot {
+                staged: None,
                 index: serde_json::from_value(serde_json::json!({
                     "index": "/repo/.git/index",
                     "path": "note.txt",

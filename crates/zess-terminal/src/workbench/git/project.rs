@@ -2765,7 +2765,7 @@ impl ProjectDiff {
             if file.staged.is_some() && prediction.is_some_and(|index| index.head.is_none()) {
                 continue;
             }
-            if prediction.is_some_and(|index| index.staged.is_empty()) {
+            if prediction.is_some_and(|index| index.staged.changes.is_empty()) {
                 changed |= self.combined.remove(&file.path).is_some();
                 continue;
             }

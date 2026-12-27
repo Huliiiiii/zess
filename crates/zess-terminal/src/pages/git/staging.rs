@@ -268,7 +268,7 @@ impl Pages {
                 if !can_predict_status(previous, prediction.head.is_some()) {
                     return None;
                 }
-                let index = if prediction.staged.is_empty() && prediction.head.is_some() {
+                let index = if prediction.staged.changes.is_empty() && prediction.head.is_some() {
                     Unmodified
                 } else {
                     staged_change(previous.status)

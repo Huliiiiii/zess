@@ -1904,8 +1904,7 @@ fn single_file_stage_advances_to_a_deletion_unless_the_user_navigated() {
                     buffer_id,
                     sequence,
                     version,
-                    index: written.index,
-                    text: written.text,
+                    snapshot: written,
                     git_worktree: Ok(git_stage_update(
                         git_worktree_snapshot(&state, &["note.txt"], &["note.txt"], &["note.txt"]),
                         None,

@@ -143,8 +143,7 @@ pub enum DocumentEvent {
         buffer_id: u64,
         sequence: u64,
         version: u64,
-        index: zess_git::IndexIdentity,
-        text: String,
+        snapshot: zess_git::IndexSnapshot,
         /// The inventory read after the write. Failure here does not undo staging.
         git_worktree: Result<zess_git::GitStageUpdate, zess_error::ErrorReport>,
     },

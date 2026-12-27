@@ -67,15 +67,7 @@ impl ChangedLine {
     }
 
     pub(crate) fn gutter(self) -> Span {
-        let style = match self {
-            Self::Added => "diff.added.gutter",
-            Self::Deleted => "diff.deleted.gutter",
-        };
-        Span {
-            text: " ".into(),
-            style: style.into(),
-            base_style: None,
-        }
+        self.with_marker(None).gutter()
     }
 }
 
@@ -91,6 +83,20 @@ pub(crate) struct ChangedLineStyle {
 }
 
 impl ChangedLineStyle {
+    pub(crate) fn gutter(self) -> Span {
+        let style = match (self.change, self.marker) {
+            (ChangedLine::Added, HunkMarker::Staged) => "diff.added.gutter.staged",
+            (ChangedLine::Deleted, HunkMarker::Staged) => "diff.deleted.gutter.staged",
+            (ChangedLine::Added, HunkMarker::Unstaged) => "diff.added.gutter",
+            (ChangedLine::Deleted, HunkMarker::Unstaged) => "diff.deleted.gutter",
+        };
+        Span {
+            text: " ".into(),
+            style: style.into(),
+            base_style: None,
+        }
+    }
+
     pub(crate) fn is_source(span: &Span) -> bool {
         let role = span.base_style.as_deref().unwrap_or(&span.style);
         let role = role.strip_suffix(".staged").unwrap_or(role);

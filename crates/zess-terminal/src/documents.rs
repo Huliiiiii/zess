@@ -8,7 +8,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use zess_git::{IndexIdentity, IndexSnapshot, LineChange, compare_lines, select_lines};
+use zess_git::{
+    IndexIdentity, IndexSnapshot, LineChange, StagedLines, compare_lines, select_lines,
+};
 use zess_plugin::CommandCount;
 use zess_protocol::{
     CommandAction,
@@ -35,7 +37,7 @@ pub(crate) struct OptimisticIndex {
     pub(crate) baseline: Arc<String>,
     pub(crate) head: Option<Arc<String>>,
     pub(crate) text: Arc<String>,
-    pub(crate) staged: Vec<LineChange>,
+    pub(crate) staged: StagedLines,
     pub(crate) has_unstaged: bool,
     pub(crate) lines: ComparisonLines,
 }
@@ -44,7 +46,7 @@ struct PredictedChanges {
     baseline: String,
     head: Option<String>,
     text: String,
-    staged: Vec<LineChange>,
+    staged: StagedLines,
     unstaged: Vec<LineChange>,
 }
 
@@ -812,17 +814,10 @@ impl Documents {
                 buffer_id,
                 sequence,
                 version,
-                index,
-                text,
+                snapshot,
                 git_worktree,
             } => {
-                return self.receive_stage(
-                    buffer_id,
-                    sequence,
-                    version,
-                    IndexSnapshot { index, text },
-                    git_worktree,
-                );
+                return self.receive_stage(buffer_id, sequence, version, snapshot, git_worktree);
             }
             DocumentEvent::Conflict {
                 buffer_id,
@@ -1313,7 +1308,8 @@ impl Documents {
                         let Ok(text) = select_lines(&baseline, &contents, &selection) else {
                             return;
                         };
-                        let staged = compare_lines(head.as_ref().unwrap_or(&baseline), &text);
+                        let staged =
+                            StagedLines::compare(head.as_ref().unwrap_or(&baseline), &text);
                         let unstaged = compare_lines(&text, &contents);
                         let _ = tx.send(PredictedChanges {
                             baseline,

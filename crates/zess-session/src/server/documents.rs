@@ -131,8 +131,7 @@ impl Receipt {
                 buffer_id,
                 sequence,
                 version: *version,
-                index: snapshot.index.clone(),
-                text: snapshot.text.clone(),
+                snapshot: snapshot.clone(),
                 git_worktree: git_worktree.clone(),
             },
             Self::Conflict => match session.document_snapshot(buffer_id) {

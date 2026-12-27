@@ -196,6 +196,14 @@ fn staged_diff_backgrounds_are_subtler_and_keep_word_highlights_in_every_theme()
         };
         for role in ["diff.added", "diff.deleted"] {
             let staged = distance(&format!("{role}.staged"));
+            if !matches!(theme, Theme::Default) {
+                let gutter = distance(&format!("{role}.gutter.staged"));
+                assert!(
+                    gutter > 0 && gutter < distance(&format!("{role}.gutter")),
+                    "{} {role} gutter",
+                    theme.name()
+                );
+            }
             let word = distance(&format!("{role}.word.staged"));
             assert!(
                 staged > 0 && staged < distance(role),
@@ -315,6 +323,16 @@ fn the_default_theme_uses_the_terminal_background_for_staged_colors() {
         context.terminal_blends.apply(&mut styles, background);
         assert_eq!(styles["diff.added.staged"].background, line);
         assert_eq!(styles["deleted.marker.staged"].foreground, marker);
+        for (change, index) in [("added", 10), ("deleted", 9)] {
+            assert_eq!(
+                styles[&format!("diff.{change}.gutter")].background,
+                Some(StyleColor::Indexed(index))
+            );
+            assert_eq!(
+                styles[&format!("diff.{change}.gutter.staged")].background,
+                styles[&format!("{change}.marker.staged")].foreground
+            );
+        }
     }
 }
 
@@ -330,6 +348,10 @@ fn configured_colors_determine_each_staged_channel_unless_explicitly_overridden(
     fg 231
   theme default diff.added.word
     bg "#405060"
+  theme default diff.added.gutter
+    bg "#304050"
+  theme default diff.deleted.gutter.staged
+    bg 72
   theme default diff.deleted
     bg "#506070"
   theme default diff.deleted.word.staged
@@ -365,6 +387,8 @@ fn configured_colors_determine_each_staged_channel_unless_explicitly_overridden(
     for (role, color) in [
         ("diff.added.staged", rgb(32, 48, 64)),
         ("diff.added.word.staged", rgb(40, 56, 72)),
+        ("diff.added.gutter.staged", rgb(32, 48, 64)),
+        ("diff.deleted.gutter.staged", StyleColor::Indexed(72)),
         ("diff.deleted.staged", rgb(48, 64, 80)),
         ("diff.deleted.word.staged", StyleColor::Indexed(81)),
         ("added.marker.staged", StyleColor::Indexed(9)),

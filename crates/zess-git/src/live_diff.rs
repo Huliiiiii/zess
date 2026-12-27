@@ -10,7 +10,10 @@ use anyhow::{Context, Result, bail, ensure};
 use imara_diff::{Algorithm, Diff, InternedInput};
 use serde::{Deserialize, Serialize};
 
-use crate::{ComparisonContent, Execution, Repository, commit_oid, git_query_output};
+use crate::{
+    BlobRead, ComparisonContent, Execution, GitWorktreeSnapshot, Repository, SubmoduleStatus,
+    TrackedChange, UntrackedFiles, WorktreeEntryStatus, commit_oid, git_query_output,
+};
 
 mod project;
 pub use project::ProjectEdit;
@@ -80,6 +83,27 @@ pub const INDEX_STAGING_PREFIX: &str = "zess-index-";
 pub struct IndexSnapshot {
     pub index: IndexIdentity,
     pub text: String,
+    /// None if HEAD could not be compared to this Index entry.
+    pub staged: Option<StagedLines>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StagedLines {
+    pub changes: Vec<LineChange>,
+    pub last_row: usize,
+}
+
+impl StagedLines {
+    pub fn compare(head: &str, index: &str) -> Self {
+        Self {
+            changes: if head == index {
+                Vec::new()
+            } else {
+                compare_lines(head, index)
+            },
+            last_row: index.matches('\n').count(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -187,6 +211,33 @@ struct DocumentStagePlan {
     expected: IndexIdentity,
     staged: String,
     mode: String,
+}
+
+/// The Index text in worktree form, before Git classifies renames.
+pub struct FilteredIndexEntry {
+    root: PathBuf,
+    index: IndexIdentity,
+    text: String,
+}
+
+impl FilteredIndexEntry {
+    /// Use the inventory read after this write, or let Git classify the path on demand.
+    pub fn snapshot(
+        self,
+        repository: &Repository,
+        inventory: Option<&GitWorktreeSnapshot>,
+        execution: &impl Execution,
+    ) -> IndexSnapshot {
+        let Self { root, index, text } = self;
+        let staged = repository
+            .staged_lines(&root, &index, &text, inventory, execution)
+            .ok();
+        IndexSnapshot {
+            index,
+            text,
+            staged,
+        }
+    }
 }
 
 struct IndexLock<'a> {
@@ -417,6 +468,16 @@ impl Repository {
         let Some(entry) = &index.entry else {
             return Ok(ComparisonContent::Text(String::new()));
         };
+        self.filtered_blob_text(root, index, &entry.oid, execution)
+    }
+
+    fn filtered_blob_text(
+        &self,
+        root: &Path,
+        index: &IndexIdentity,
+        oid: &str,
+        execution: &impl Execution,
+    ) -> Result<ComparisonContent<String>> {
         let command = self.live_diff_command(
             root,
             &index.index,
@@ -424,7 +485,7 @@ impl Repository {
                 "cat-file",
                 "--filters",
                 &format!("--path={}", index.path),
-                &entry.oid,
+                oid,
             ],
         );
         let output = execution.output(&command)?;
@@ -436,16 +497,139 @@ impl Repository {
         Ok(ComparisonContent::from_bytes(output.stdout))
     }
 
-    fn snapshot_of_index_entry(
+    fn staged_head_blob(
         &self,
         root: &Path,
+        index: &IndexIdentity,
+        inventory: Option<&GitWorktreeSnapshot>,
+        execution: &impl Execution,
+    ) -> Result<BlobRead> {
+        let Some(head) = self.head_oid(execution)? else {
+            return Ok(BlobRead::Missing);
+        };
+        let source = self.queries.blob(root, &head, &index.path, execution)?;
+        if !matches!(source, BlobRead::Missing) || index.entry.is_none() {
+            return Ok(source);
+        }
+
+        // Git needs both sides in the pathspec to recognize a rename.
+        let scanned;
+        let entries = if let Some(inventory) = inventory {
+            &inventory.entries
+        } else {
+            scanned = self
+                .status_entries(
+                    root,
+                    SubmoduleStatus::IgnoreAll,
+                    UntrackedFiles::None,
+                    execution,
+                )?
+                .0;
+            &scanned
+        };
+        let document = root.join(&index.path);
+        let relative = document
+            .strip_prefix(&self.root)?
+            .to_str()
+            .context("Git path is not UTF-8")?;
+        let path = zess_platform::slash_separated_path(relative);
+        let entry = entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .context("missing staged path in Git status")?;
+        match entry.status {
+            WorktreeEntryStatus::Tracked {
+                index: TrackedChange::Added,
+                ..
+            } => Ok(BlobRead::Missing),
+            WorktreeEntryStatus::Tracked {
+                index: TrackedChange::Renamed | TrackedChange::Copied,
+                ..
+            } => {
+                let original = entry
+                    .original_path
+                    .as_deref()
+                    .context("missing staged source path")?;
+                let source = self.blob(&head, original, execution)?;
+                ensure!(
+                    !matches!(source, BlobRead::Missing),
+                    "missing staged source in HEAD"
+                );
+                Ok(source)
+            }
+            _ => bail!("Git status does not identify an added or renamed file"),
+        }
+    }
+
+    fn staged_lines(
+        &self,
+        root: &Path,
+        index: &IndexIdentity,
+        text: &str,
+        inventory: Option<&GitWorktreeSnapshot>,
+        execution: &impl Execution,
+    ) -> Result<StagedLines> {
+        // Worktree filters such as CRLF expansion can exceed the limit for an in-budget blob.
+        if text.len() > crate::staged_diff::INDEX_BLOB_LIMIT
+            && let Some(entry) = &index.entry
+        {
+            self.check_index_blob_size(&entry.oid, execution)?;
+        }
+        let source = self.staged_head_blob(root, index, inventory, execution)?;
+        let blob = match source {
+            BlobRead::File(blob) => blob,
+            BlobRead::Missing => return Ok(StagedLines::compare("", text)),
+            BlobRead::UnsupportedObject => bail!(UnsupportedIndexEntry),
+            BlobRead::TooLarge => bail!("HEAD exceeds the comparison size limit"),
+        };
+        if index
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.oid == blob.oid)
+        {
+            return Ok(StagedLines::compare(text, text));
+        }
+        let ComparisonContent::Text(original) =
+            self.filtered_blob_text(root, index, &blob.oid, execution)?
+        else {
+            bail!("HEAD file is binary");
+        };
+        Ok(StagedLines::compare(&original, text))
+    }
+
+    fn snapshot_of_index_entry(
+        &self,
+        root: PathBuf,
         index: IndexIdentity,
         execution: &impl Execution,
     ) -> Result<ComparisonContent<IndexSnapshot>> {
-        Ok(match self.filtered_index_text(root, &index, execution)? {
-            ComparisonContent::Text(text) => ComparisonContent::Text(IndexSnapshot { index, text }),
+        Ok(match self.filtered_index_text(&root, &index, execution)? {
+            ComparisonContent::Text(text) => {
+                let entry = FilteredIndexEntry { root, index, text };
+                ComparisonContent::Text(entry.snapshot(self, None, execution))
+            }
             ComparisonContent::Binary => ComparisonContent::Binary,
         })
+    }
+
+    fn document_index(
+        &self,
+        document: &Path,
+        execution: &impl Execution,
+    ) -> Result<(PathBuf, IndexIdentity)> {
+        let document = self.file_system.canonicalize(document)?;
+        let (root, index, path) = self.index_location(&document, execution)?;
+        let entry = self.read_index_entry(&root, &index, &path, execution)?;
+        Ok((root, IndexIdentity { index, path, entry }))
+    }
+
+    pub fn index_text(
+        &self,
+        document: &Path,
+        execution: &impl Execution,
+    ) -> Result<ComparisonContent<String>> {
+        let (root, index) = self.document_index(document, execution)?;
+        self.filtered_index_text(&root, &index, execution)
     }
 
     pub fn index_snapshot(
@@ -453,10 +637,8 @@ impl Repository {
         document: &Path,
         execution: &impl Execution,
     ) -> Result<ComparisonContent<IndexSnapshot>> {
-        let document = self.file_system.canonicalize(document)?;
-        let (root, index, path) = self.index_location(&document, execution)?;
-        let entry = self.read_index_entry(&root, &index, &path, execution)?;
-        self.snapshot_of_index_entry(&root, IndexIdentity { index, path, entry }, execution)
+        let (root, index) = self.document_index(document, execution)?;
+        self.snapshot_of_index_entry(root, index, execution)
     }
 
     fn ensure_worktree_file_deleted(&self, document: &Path) -> Result<()> {
@@ -482,7 +664,7 @@ impl Repository {
             .read_index_entry(&root, &index, &path, execution)?
             .context("Git comparison file is missing from the worktree and Index")?;
         self.snapshot_of_index_entry(
-            &root,
+            root,
             IndexIdentity {
                 index,
                 path,
@@ -672,7 +854,7 @@ impl Repository {
             mode,
         }: DocumentStagePlan,
         execution: &impl Execution,
-    ) -> Result<IndexSnapshot> {
+    ) -> Result<FilteredIndexEntry> {
         let command = self.live_diff_command(
             &root,
             &expected.index,
@@ -704,7 +886,7 @@ impl Repository {
             bail!("Git index file is binary after filtering");
         };
         self.write_stage_zero(&root, &expected, Some(&entry), execution)?;
-        Ok(IndexSnapshot { index, text })
+        Ok(FilteredIndexEntry { root, index, text })
     }
 
     pub fn stage_document_lines(
@@ -715,6 +897,20 @@ impl Repository {
         selection: &[RangeInclusive<usize>],
         execution: &impl Execution,
     ) -> Result<IndexSnapshot> {
+        let written =
+            self.write_document_index(document, contents, expected, selection, execution)?;
+        Ok(written.snapshot(self, None, execution))
+    }
+
+    /// Stage the selected lines when the caller also reads a post-write status inventory.
+    pub fn write_document_index(
+        &self,
+        document: &Path,
+        contents: &str,
+        expected: IndexIdentity,
+        selection: &[RangeInclusive<usize>],
+        execution: &impl Execution,
+    ) -> Result<FilteredIndexEntry> {
         let plan =
             self.prepare_document_stage(document, contents, expected, selection, execution)?;
         self.write_document_stage(plan, execution)

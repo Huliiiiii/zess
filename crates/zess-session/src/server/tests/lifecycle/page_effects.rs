@@ -548,7 +548,7 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     let receipt = event(&mut client.reader);
     let DocumentEvent::Staged {
         version: staged_version,
-        text,
+        snapshot: baseline,
         git_worktree: Ok(snapshot),
         ..
     } = &receipt
@@ -556,7 +556,14 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
         panic!("staging should return the written Index and its worktree inventory");
     };
     assert_eq!(*staged_version, version);
-    assert_eq!(text, "ONE FROM EDITOR\ntwo\nthree\n");
+    assert_eq!(baseline.text, "ONE FROM EDITOR\ntwo\nthree\n");
+    assert_eq!(
+        baseline.staged.as_ref().unwrap().changes,
+        [zess_git::LineChange {
+            original: 0..1,
+            modified: 0..1
+        }]
+    );
     let delta = snapshot
         .delta
         .as_ref()

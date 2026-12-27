@@ -49,6 +49,73 @@ fn check_sidebar(frame: &Frame, status: &str) {
 }
 
 #[test]
+fn staging_the_last_worktree_hunk_keeps_a_dim_marker_without_a_worktree_action() {
+    for (index, pending_style) in [
+        ("original\n", "diff.added.gutter.staged"),
+        ("already staged\n", "diff.added.gutter"),
+    ] {
+        let (mut workbench, state, pane) = workbench_with_a_modified_document();
+        workbench.render(&state, 100, 18).unwrap();
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        let path = &read.3.path;
+        let head = "original\n";
+        let mut baseline = index_snapshot(path, "initial", index);
+        baseline.staged = Some(zess_git::StagedLines::compare(head, index));
+        publish_comparison(
+            &mut workbench,
+            &state,
+            &read,
+            pane.buffer_id,
+            GitComparison::Unstaged {
+                target: read.3.clone(),
+                baseline,
+            },
+        );
+        wait_for_file_gutter(&mut workbench, &state, pane);
+        assert!(workbench.git_cursor_hunk(&state).is_some());
+        command(&mut workbench, &state, "git.diff.stage-hunk");
+        let [
+            DocumentRequest::Stage {
+                buffer_id,
+                sequence,
+                version,
+                ..
+            },
+        ] = workbench.documents.requests()[..]
+        else {
+            panic!("expected a stage request");
+        };
+        wait_for_prediction(&mut workbench, buffer_id);
+        let check = |workbench: &mut Workbench, expected: &str| {
+            let frame = workbench.render(&state, 100, 18).unwrap();
+            let (_, row) = hit(&frame, "worktree");
+            assert_eq!(span_at(&frame, 0, row).style, expected);
+            assert!(workbench.git_cursor_hunk(&state).is_none());
+        };
+        check(&mut workbench, pending_style);
+
+        let mut snapshot = index_snapshot(path, "written", "worktree\n");
+        snapshot.staged = Some(zess_git::StagedLines::compare(head, &snapshot.text));
+        workbench
+            .apply_document(
+                DocumentEvent::Staged {
+                    buffer_id,
+                    sequence,
+                    version,
+                    snapshot,
+                    git_worktree: Ok(git_stage_update(
+                        git_worktree_snapshot(&state, &[path], &[path], &[]),
+                        None,
+                    )),
+                },
+                &state,
+            )
+            .unwrap();
+        check(&mut workbench, "diff.added.gutter.staged");
+    }
+}
+
+#[test]
 fn an_edit_conflict_releases_the_queued_document_stage() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
@@ -578,8 +645,7 @@ fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
                 buffer_id,
                 sequence,
                 version,
-                index: written.index,
-                text: written.text,
+                snapshot: written,
                 git_worktree: Ok(git_stage_update(
                     git_worktree_snapshot(&state, &["alpha.txt"], &["alpha.txt"], &["alpha.txt"]),
                     None,
@@ -681,8 +747,7 @@ fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
                 buffer_id: 7,
                 sequence,
                 version: 1,
-                index: written.index.clone(),
-                text: written.text.clone(),
+                snapshot: written.clone(),
                 git_worktree: Ok(git_stage_update(
                     git_worktree_snapshot(&state, &files, &files, &files),
                     Some(&before),
@@ -775,8 +840,7 @@ fn staging_an_insertion_in_the_unstaged_view_advances_to_the_shifted_deletion() 
                 buffer_id: 7,
                 sequence,
                 version: 1,
-                index: written.index.clone(),
-                text: written.text.clone(),
+                snapshot: written.clone(),
                 git_worktree: Ok(git_stage_update(
                     git_worktree_snapshot(&state, &files, &files, &files),
                     Some(&before),
@@ -827,8 +891,7 @@ fn staging_can_continue_in_the_next_file_while_the_previous_file_refreshes() {
                 buffer_id: 7,
                 sequence,
                 version: 1,
-                index: written.index,
-                text: written.text,
+                snapshot: written,
                 git_worktree: Ok(git_stage_update(
                     git_worktree_snapshot(&state, &files, &["a.txt"], &["b.txt"]),
                     Some(&before),

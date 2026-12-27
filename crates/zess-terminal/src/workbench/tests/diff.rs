@@ -623,6 +623,7 @@ fn publish_git_update(
 
 fn index_snapshot(path: &str, oid: &str, text: &str) -> IndexSnapshot {
     IndexSnapshot {
+        staged: None,
         index: serde_json::from_value(json!({
             "index": "/repo/.git/index",
             "path": path,
@@ -1275,21 +1276,16 @@ fn workbench_with_a_modified_document() -> (Workbench, SessionSnapshot, Document
     (workbench, state, pane)
 }
 
-fn wait_for_file_gutter_mark(
-    workbench: &mut Workbench,
-    state: &SessionSnapshot,
-    pane: DocumentPane,
-) {
+fn wait_for_file_gutter(workbench: &mut Workbench, state: &SessionSnapshot, pane: DocumentPane) {
     workbench.poll_syntax();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while workbench
         .git_gutter_lines(pane, state)
-        .and_then(|changes| changes.line_mark(2, 0))
-        .is_none()
+        .is_none_or(|changes| !changes.ready(workbench.documents.text(pane.buffer_id).unwrap()))
     {
         assert!(
             std::time::Instant::now() < deadline,
-            "expected the gutter mark"
+            "expected the current worktree comparison"
         );
         std::thread::yield_now();
         workbench.poll_syntax();

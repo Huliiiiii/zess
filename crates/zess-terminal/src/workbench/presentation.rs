@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::time::Instant;
 
-use crate::presentation::{ChangedLine, gutter_width, header_style, line_number_text};
+use crate::presentation::{ChangedLineStyle, gutter_width, header_style, line_number_text};
 use crate::statusline::{Target, loading_text};
 use anyhow::Result;
 use serde_json::Value;
@@ -413,7 +413,7 @@ impl Workbench {
                 .documents
                 .position(buffer_id, view_id)
                 .unwrap_or_default();
-            let git_lines = self.git_gutter_lines(document, state);
+            let git_lines = self.file_gutter_lines(document, state);
             for (mut row, line) in render
                 .rows
                 .into_iter()
@@ -438,8 +438,11 @@ impl Workbench {
                 }
                 if mark_width > 0 {
                     let marker = line
-                        .and_then(|line| git_lines?.line_mark(lines, line))
-                        .map_or_else(|| span(" ", "linenr"), ChangedLine::gutter);
+                        .and_then(|line| {
+                            let (changes, staged) = git_lines?;
+                            changes.file_gutter_mark(lines, line, staged)
+                        })
+                        .map_or_else(|| span(" ", "linenr"), ChangedLineStyle::gutter);
                     row.spans.insert(0, marker);
                 }
                 rows.push(row);

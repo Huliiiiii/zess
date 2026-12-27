@@ -8,7 +8,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use zess_git::{DiffSide, DiffTarget, IndexIdentity, IndexSnapshot, LineChange, compare_lines};
+use zess_git::{
+    DiffSide, DiffTarget, IndexIdentity, IndexSnapshot, LineChange, StagedLines, compare_lines,
+};
 use zess_plugin::{HunkMotion, PreviewArea};
 pub(crate) use zess_protocol::workspace_view::SectionSource;
 use zess_protocol::{
@@ -19,7 +21,9 @@ use zess_text::{RenderResult, TextBuffer, TextEffect};
 use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, ScrollMode, Span, fit};
 
 use crate::documents::{Documents, OptimisticIndex};
-use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, HunkMarker, diff_line_number};
+use crate::presentation::{
+    CHANGE_GUTTER_WIDTH, ChangedLine, ChangedLineStyle, HunkMarker, diff_line_number,
+};
 
 use super::presentation::{put_row, put_rows};
 
@@ -344,18 +348,56 @@ impl ComparedDocument {
 #[derive(Default)]
 struct ComparisonWork {
     completed: Option<(ComparedDocument, Rc<[AlignedChange]>)>,
-    previous: Option<(ComparedDocument, Rc<[AlignedChange]>)>,
+    previous: Option<(ComparedDocument, Rc<[AlignedChange]>, Arc<IndexSnapshot>)>,
     running: Option<mpsc::Receiver<(ComparedDocument, Vec<AlignedChange>)>>,
+}
+
+impl ComparisonWork {
+    fn visible<'a>(
+        &'a self,
+        lines: usize,
+        staged: Option<&'a StagedLines>,
+    ) -> Option<(&'a [AlignedChange], Option<&'a StagedLines>)> {
+        let (compared, changes, staged) = if let Some((compared, changes)) = &self.completed {
+            (compared, changes, staged)
+        } else {
+            let (compared, changes, baseline) = self.previous.as_ref()?;
+            (compared, changes, baseline.staged.as_ref())
+        };
+        (compared.lines == lines).then_some((changes, staged))
+    }
+}
+
+fn changed_line<T>(
+    changes: &[T],
+    last: usize,
+    line: usize,
+    ranges: impl Fn(&T) -> &LineChange,
+) -> Option<ChangedLine> {
+    let i = changes.partition_point(|change| ranges(change).modified_rows(last).end <= line);
+    let change = ranges(changes.get(i)?);
+    if !change.modified_rows(last).contains(&line) {
+        return None;
+    }
+    if change.modified.is_empty() {
+        Some(ChangedLine::Deleted)
+    } else {
+        Some(ChangedLine::Added)
+    }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct ComparisonLines(Rc<RefCell<ComparisonWork>>);
 
 impl ComparisonLines {
-    pub(crate) fn replacing(previous: &Self) -> Self {
+    pub(crate) fn replacing(previous: &Self, baseline: Arc<IndexSnapshot>) -> Self {
         let work = previous.0.borrow();
+        let previous = match &work.completed {
+            Some((document, changes)) => Some((*document, changes.clone(), baseline)),
+            None => work.previous.clone(),
+        };
         Self(Rc::new(RefCell::new(ComparisonWork {
-            previous: work.completed.as_ref().or(work.previous.as_ref()).cloned(),
+            previous,
             ..ComparisonWork::default()
         })))
     }
@@ -417,21 +459,30 @@ impl ComparisonLines {
 
     pub(crate) fn line_mark(&self, lines: usize, line: usize) -> Option<ChangedLine> {
         let work = self.0.borrow();
-        let (compared, changes) = work.completed.as_ref().or(work.previous.as_ref())?;
-        if compared.lines != lines {
-            return None;
+        let (changes, _) = work.visible(lines, None)?;
+        changed_line(changes, lines.saturating_sub(1), line, |change| {
+            &change.lines
+        })
+    }
+
+    pub(crate) fn file_gutter_mark(
+        &self,
+        lines: usize,
+        line: usize,
+        staged: Option<&StagedLines>,
+    ) -> Option<ChangedLineStyle> {
+        let work = self.0.borrow();
+        let (changes, staged) = work.visible(lines, staged)?;
+        if let Some(change) = changed_line(changes, lines.saturating_sub(1), line, |change| {
+            &change.lines
+        }) {
+            return Some(change.with_marker(Some(HunkMarker::Unstaged)));
         }
-        let last = lines.saturating_sub(1);
-        let i = changes.partition_point(|change| change.lines.modified_rows(last).end <= line);
-        let change = &changes.get(i)?.lines;
-        if !change.modified_rows(last).contains(&line) {
-            return None;
-        }
-        if change.modified.is_empty() {
-            Some(ChangedLine::Deleted)
-        } else {
-            Some(ChangedLine::Added)
-        }
+
+        let staged = staged.filter(|staged| !staged.changes.is_empty())?;
+        let row = corresponding_line(changes, SectionSource::Current, line);
+        let change = changed_line(&staged.changes, staged.last_row, row, |change| change)?;
+        Some(change.with_marker(Some(HunkMarker::Staged)))
     }
 
     fn worktree_hunk(

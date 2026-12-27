@@ -431,8 +431,7 @@ fn staging_the_only_hunk_keeps_the_cursor_on_its_line_in_the_staged_document() {
                 buffer_id,
                 sequence,
                 version,
-                index: written.index,
-                text: written.text,
+                snapshot: written,
                 git_worktree: Ok(git_stage_update(
                     git_worktree_snapshot(&state, &files, &files, &[]),
                     Some(&before),
@@ -515,8 +514,7 @@ fn staging_the_last_hunk_of_a_file_advances_to_the_next_staged_file() {
                 buffer_id,
                 sequence,
                 version,
-                index: written.index,
-                text: written.text,
+                snapshot: written,
                 git_worktree: Ok(git_stage_update(after, Some(&before))),
             },
             &state,
@@ -815,7 +813,7 @@ fn staging_a_deletion_from_the_gutter_moves_to_the_next_deletion() {
             baseline: index_snapshot(path, "initial", "first\nworktree\nlast\n"),
         },
     );
-    wait_for_file_gutter_mark(&mut workbench, &state, pane);
+    wait_for_file_gutter(&mut workbench, &state, pane);
     command(&mut workbench, &state, "git.diff.stage-hunk");
     let [
         DocumentRequest::Stage {
@@ -835,8 +833,7 @@ fn staging_a_deletion_from_the_gutter_moves_to_the_next_deletion() {
                 buffer_id,
                 sequence,
                 version,
-                index: written.index,
-                text: written.text,
+                snapshot: written,
                 git_worktree: Ok(git_stage_update(
                     git_worktree_snapshot(&state, &[path], &[path], &[path]),
                     None,
@@ -876,7 +873,7 @@ fn delayed_comparisons_and_replayed_stage_receipts_keep_the_current_index_baseli
             baseline: baseline.clone(),
         },
     );
-    wait_for_file_gutter_mark(&mut workbench, &state, pane);
+    wait_for_file_gutter(&mut workbench, &state, pane);
     command(&mut workbench, &state, "diff.apply-selection");
     let requests = workbench.documents.requests();
     let [
@@ -924,8 +921,7 @@ fn delayed_comparisons_and_replayed_stage_receipts_keep_the_current_index_baseli
                 buffer_id: pane.buffer_id,
                 sequence: *sequence,
                 version: *version,
-                index: written.index.clone(),
-                text: written.text.clone(),
+                snapshot: written.clone(),
                 git_worktree: Ok(git_stage_update(stage_after, Some(&stage_base))),
             },
             &state,
@@ -974,8 +970,7 @@ fn delayed_comparisons_and_replayed_stage_receipts_keep_the_current_index_baseli
                 buffer_id: *buffer_id,
                 sequence: *sequence,
                 version: *version,
-                index: obsolete.index,
-                text: obsolete.text,
+                snapshot: obsolete,
                 git_worktree: Ok(git_stage_update(replayed, None)),
             },
             &state,
@@ -1172,8 +1167,11 @@ fn project_diff_stages_the_selected_document_version_before_later_edits() {
         buffer_id: 7,
         sequence: 3,
         version: 3,
-        index: request.index.clone(),
-        text: "Xworking\n".into(),
+        snapshot: IndexSnapshot {
+            index: request.index.clone(),
+            text: "Xworking\n".into(),
+            staged: None,
+        },
         git_worktree: Ok(git_stage_update(
             git_worktree_snapshot(&state, &["note.txt"], &["note.txt"], &[]),
             Some(&stage_base),

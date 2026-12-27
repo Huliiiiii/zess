@@ -49,6 +49,16 @@ impl Workspace {
         affected_index_paths: Option<&[String]>,
         run: impl FnOnce(&zess_git::Repository) -> Result<T>,
     ) -> Result<crate::GitWrite<T>> {
+        self.write_git_with_status(execution, affected_index_paths, run, |_, value, _| value)
+    }
+
+    pub(crate) fn write_git_with_status<T, U>(
+        &self,
+        execution: &Cancellation,
+        affected_index_paths: Option<&[String]>,
+        run: impl FnOnce(&zess_git::Repository) -> Result<T>,
+        finish: impl FnOnce(&zess_git::Repository, T, Option<&GitWorktreeSnapshot>) -> U,
+    ) -> Result<crate::GitWrite<U>> {
         let repository = self.repository()?;
         // Document staging and project patches can run on separate workers for one selection.
         let _writer = affected_index_paths.map(|_| self.index_writer.lock().unwrap());
@@ -71,7 +81,7 @@ impl Workspace {
             pending.observed(covered);
         }
         Ok(crate::GitWrite {
-            value,
+            value: finish(&repository, value, git_worktree.as_ref().ok()),
             git_worktree,
             index_paths: affected_index_paths.unwrap_or_default().to_vec(),
         })

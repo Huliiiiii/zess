@@ -5,6 +5,8 @@ use crate::{
     live_diff::{UnsupportedIndexEntry, parse_index_entry},
 };
 
+pub(super) const INDEX_BLOB_LIMIT: usize = 2 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct StagedDiff {
     pub original: String,
@@ -40,6 +42,20 @@ impl std::fmt::Display for UnavailableStagedSource {
 impl std::error::Error for UnavailableStagedSource {}
 
 impl Repository {
+    pub(super) fn check_index_blob_size(
+        &self,
+        oid: &str,
+        execution: &impl Execution,
+    ) -> Result<()> {
+        let size = self.git_checked(&["cat-file", "-s", oid], execution)?;
+        let size: usize = std::str::from_utf8(&size)?.trim_end().parse()?;
+        ensure!(
+            size <= INDEX_BLOB_LIMIT,
+            UnavailableStagedSource::StagedTooLarge
+        );
+        Ok(())
+    }
+
     fn staged_sources(
         &self,
         target: &DiffTarget,
@@ -82,12 +98,7 @@ impl Repository {
             execution,
         )?;
         let (staged, staged_oid) = if let Some(entry) = parse_index_entry(&target.path, &entry)? {
-            let size = self.git_checked(&["cat-file", "-s", &entry.oid], execution)?;
-            let size: usize = std::str::from_utf8(&size)?.trim_end().parse()?;
-            ensure!(
-                size <= 2 * 1024 * 1024,
-                UnavailableStagedSource::StagedTooLarge
-            );
+            self.check_index_blob_size(&entry.oid, execution)?;
             let staged = self.git_checked(&["cat-file", "blob", &entry.oid], execution)?;
             let ComparisonContent::Text(staged) = ComparisonContent::from_bytes(staged) else {
                 return Ok(ComparisonContent::Binary);
