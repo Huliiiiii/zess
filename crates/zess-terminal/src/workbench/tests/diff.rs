@@ -515,8 +515,7 @@ fn text_bindings(workbench: &mut Workbench) {
             );
             registry.binding(scope, mode, keys, command);
         }
-        registry.binding("text", mode, &["space", "s"], "outline");
-        registry.binding("git-sidebar", mode, &["space", "s"], "outline");
+        registry.binding("git-sidebar", mode, &["space", "o"], "outline");
         registry.binding("outline", mode, &["Enter"], "outline.open");
         registry.binding("outline", mode, &["Tab"], "outline.toggle");
     }

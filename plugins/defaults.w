@@ -36,11 +36,10 @@ configure
     ("space" "e") "files"
     ("space" "/") "workspace.search.open"
   keys text (normal select)
-    ("space" "s") "outline"
     ("space" "o") "outline"
   keys global (normal select)
     ("space" "g" "g") "git.sidebar"
-    ("space" "m") "session.manager.open"
+    ("space" "s") "session.manager.open"
     ("C-w" "v") "vs"
     ("C-w" "C-v") "vs"
     ("C-w" "s") "sp"

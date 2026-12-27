@@ -437,7 +437,7 @@ impl BuiltinPlugins {
             registry.binding("git-project-diff", "normal", &fold.keys(), &command);
         }
         for mode in ["normal", "select"] {
-            registry.binding("git-sidebar", mode, &["space", "s"], "outline");
+            registry.binding("git-sidebar", mode, &["space", "o"], "outline");
             registry.binding(
                 "git-project-symbols",
                 mode,

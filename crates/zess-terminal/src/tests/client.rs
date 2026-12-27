@@ -471,7 +471,7 @@ fn session_menu_registry() -> Registry<()> {
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
-    registry.binding("global", "normal", &["space", "m"], "session.manager.open");
+    registry.binding("global", "normal", &["space", "s"], "session.manager.open");
     for (command, scope, mode, key) in [
         ("command-prompt", "global", "normal", ":"),
         ("prompt.submit", "global", "prompt", "Enter"),
@@ -604,7 +604,7 @@ fn session_manager_accepts_quit_and_keeps_ordinary_keys_local() {
         phase,
         events: VecDeque::from([
             key(KeyCode::Char(' ')),
-            key(KeyCode::Char('m')),
+            key(KeyCode::Char('s')),
             key(KeyCode::Esc),
             key(KeyCode::Char('x')),
             key(KeyCode::Char('q')),

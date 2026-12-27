@@ -374,12 +374,13 @@ fn jump_keys_preserve_local_tab_bindings() {
 }
 
 #[test]
-fn symbol_keys_open_the_outline_for_the_focused_buffer() {
+fn space_o_opens_outlines_and_space_s_opens_the_session_manager() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
     let keymap = session.binding_catalog().bind_keymap(&session.identities);
-    let outline = ["space".into(), "s".into()];
-    let outline_alias = ["space".into(), "o".into()];
+    let outline = ["space".into(), "o".into()];
+    let session_manager = ["space".into(), "s".into()];
+    let removed_binding = ["space".into(), "m".into()];
     for mode in ["normal", "select"] {
         let text = ["global", "text"];
         for scopes in [
@@ -394,20 +395,34 @@ fn symbol_keys_open_the_outline_for_the_focused_buffer() {
                 "git-project-diff",
             ],
         ] {
-            for keys in [&outline, &outline_alias] {
-                assert!(matches!(
-                    keymap.resolve(scopes, mode, keys),
-                    KeyResolution::Command("outline")
-                ));
-            }
+            assert!(matches!(
+                keymap.resolve(scopes, mode, &outline),
+                KeyResolution::Command("outline")
+            ));
+            assert!(matches!(
+                keymap.resolve(scopes, mode, &session_manager),
+                KeyResolution::Command("session.manager.open")
+            ));
         }
         assert!(matches!(
             keymap.resolve(
                 &["global", "data", "multi-buffer", "git-sidebar"],
                 mode,
-                &outline
+                &outline,
             ),
             KeyResolution::Command("outline")
+        ));
+        assert!(matches!(
+            keymap.resolve(
+                &["global", "data", "multi-buffer", "git-sidebar"],
+                mode,
+                &session_manager,
+            ),
+            KeyResolution::Command("session.manager.open")
+        ));
+        assert!(matches!(
+            keymap.resolve(&["global"], mode, &removed_binding),
+            KeyResolution::Unbound
         ));
     }
 }

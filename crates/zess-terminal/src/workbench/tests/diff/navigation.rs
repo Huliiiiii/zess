@@ -1428,7 +1428,7 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
     assert!(comparison_reads(&workbench).is_empty());
     assert!(workbench.git_sidebar_focused());
 
-    for key in ["space", "s"] {
+    for key in ["space", "o"] {
         assert!(workbench.key(key, &state, 100).unwrap().is_empty());
     }
     let (symbols_id, targets) = workbench
