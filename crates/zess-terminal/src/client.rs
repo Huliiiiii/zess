@@ -242,7 +242,7 @@ impl<C: Clipboard> ClientSession<C> {
                                 .editor
                                 .hold_theme_preview(self.commands.interaction(), name);
                         }
-                        self.commands.enqueue(action, completion);
+                        self.commands.enqueue(action, completion, &self.workbench);
                     } else {
                         let reason = "Workspace unavailable; command was not submitted";
                         completion.not_submitted(
@@ -270,11 +270,15 @@ impl<C: Clipboard> ClientSession<C> {
                     self.commands.enqueue(
                         CommandAction::OpenDocument { path },
                         OperationCompletion::OpenDocument { view_id },
+                        &self.workbench,
                     );
                 }
                 workbench::Effect::DocumentJump { source, action } => {
-                    self.commands
-                        .enqueue(action, OperationCompletion::DocumentJump(source));
+                    self.commands.enqueue(
+                        action,
+                        OperationCompletion::DocumentJump(source),
+                        &self.workbench,
+                    );
                 }
                 workbench::Effect::ClipboardRead { id, primary } => {
                     self.clipboard.read_for_editor(id, primary);

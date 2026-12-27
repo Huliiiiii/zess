@@ -129,10 +129,18 @@ pub(super) struct SectionFolds {
     folds: Vec<SectionFold>,
     wrapping: Option<Rc<wrap::Wrapping>>,
     default_open: bool,
+    cursor: FoldCursor,
     // Only a cursor shown on a source line can anchor context across an edit.
     visible_cursor_version: Option<u64>,
-    // Navigation and closing a fold may put the caret on its marker.
-    cursor_on_closed_fold: Option<(bool, usize)>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum FoldCursor {
+    #[default]
+    Visible,
+    Marker(bool, usize),
+    // The fold at this index closes again when the cursor leaves it.
+    Revealed(usize),
 }
 
 struct EditCursors {
@@ -143,27 +151,30 @@ struct EditCursors {
 impl SectionFolds {
     fn rebuild(
         &mut self,
-        changes: &[AlignedChange],
-        projected: &[AlignedChange],
-        old_lines: usize,
-        current_lines: usize,
+        comparison: &PublishedDiff,
+        document: &TextBuffer,
+        anchor: SectionSource,
         edit: Option<&EditCursors>,
     ) {
         const CONTEXT: usize = 3;
         const MINIMUM_FOLD: usize = 3;
 
-        self.wrapping = None;
-        let previous = std::mem::take(&mut self.folds);
+        let overrides = self.overrides(anchor);
+        self.folds.clear();
+        let changes = comparison.changes.as_ref();
+        let projected = comparison
+            .section_diff
+            .as_ref()
+            .map_or(changes, |diff| &diff.split);
+        let old_lines = comparison.index.line_count();
+        let current_lines = document.line_count();
         let old_end = if let Some(last) = changes.last() {
             old_lines.min(
                 last.lines.original.end + current_lines.saturating_sub(last.lines.modified.end),
             )
-        } else if edit.is_none() {
-            return;
         } else {
             old_lines.min(current_lines)
         };
-        let mut hidden_before = 0;
         let mut previous_original_end = 0;
         let mut previous_modified_end = 0;
         let mut preceding_context = 0;
@@ -179,13 +190,8 @@ impl SectionFolds {
                 if original.len() < MINIMUM_FOLD {
                     return;
                 }
-                let first = previous.partition_point(|fold| fold.original.end <= original.start);
-                let overridden = previous[first..]
-                    .iter()
-                    .take_while(|fold| fold.original.start < original.end)
-                    .any(|fold| fold.open != self.default_open);
                 let offset = original.start - previous_original_end;
-                let fold = SectionFold {
+                self.folds.push(SectionFold {
                     modified_start: previous_modified_end + offset,
                     split_start: section_source_row(projected, Layout::Split, original.start, true),
                     unified_start: section_source_row(
@@ -195,11 +201,9 @@ impl SectionFolds {
                         true,
                     ),
                     original,
-                    hidden_before,
-                    open: self.default_open != overridden,
-                };
-                hidden_before += fold.hidden_rows();
-                self.folds.push(fold);
+                    hidden_before: 0,
+                    open: self.default_open,
+                });
             };
 
             // A vanished hunk can join two closed folds around the edit. Preserve
@@ -233,6 +237,39 @@ impl SectionFolds {
                 preceding_context = CONTEXT;
             }
         }
+        self.restore_overrides(anchor, &overrides);
+    }
+
+    fn overrides(&self, source: SectionSource) -> Vec<Range<usize>> {
+        self.folds
+            .iter()
+            .enumerate()
+            .filter(|(index, fold)| {
+                let manually_open = fold.open && self.cursor != FoldCursor::Revealed(*index);
+                manually_open != self.default_open
+            })
+            .map(|(_, fold)| fold.source_lines(source == SectionSource::Baseline))
+            .collect()
+    }
+
+    fn restore_overrides(&mut self, source: SectionSource, mut overrides: &[Range<usize>]) {
+        self.cursor = FoldCursor::Visible;
+        for fold in &mut self.folds {
+            let lines = fold.source_lines(source == SectionSource::Baseline);
+            while overrides
+                .first()
+                .is_some_and(|range| range.end <= lines.start)
+            {
+                overrides = &overrides[1..];
+            }
+            // A removed hunk can merge several folds. An override for one of
+            // them must not extend across the newly unchanged lines.
+            let overridden = overrides
+                .first()
+                .is_some_and(|range| range.start <= lines.start && lines.end <= range.end);
+            fold.open = self.default_open != overridden;
+        }
+        self.reproject(0);
     }
 
     fn hidden_rows(&self) -> usize {
@@ -335,13 +372,50 @@ impl SectionFolds {
     }
 
     fn set_open(&mut self, index: usize, open: bool) {
+        if self.cursor == FoldCursor::Revealed(index) {
+            self.cursor = FoldCursor::Visible;
+        }
         self.folds[index].open = open;
         self.reproject(index);
     }
 
+    fn cursor_fold(&self, baseline: bool, line: usize) -> Option<usize> {
+        let index = self
+            .folds
+            .partition_point(|fold| fold.source_lines(baseline).end <= line);
+        self.folds
+            .get(index)?
+            .source_lines(baseline)
+            .contains(&line)
+            .then_some(index)
+    }
+
+    fn clear_reveal(&mut self) {
+        if let FoldCursor::Revealed(index) = self.cursor {
+            self.set_open(index, false);
+        }
+    }
+
+    fn reveal(&mut self, index: Option<usize>) {
+        if let Some(index) = index
+            && self.cursor == FoldCursor::Revealed(index)
+        {
+            return;
+        }
+        self.clear_reveal();
+        if let Some(index) = index
+            && !self.folds[index].open
+        {
+            self.set_open(index, true);
+            self.cursor = FoldCursor::Revealed(index);
+        } else {
+            self.cursor = FoldCursor::Visible;
+        }
+    }
+
     fn set_all_open(&mut self, open: bool) {
         self.default_open = open;
-        self.cursor_on_closed_fold = None;
+        self.cursor = FoldCursor::Visible;
         for fold in &mut self.folds {
             fold.open = open;
         }
@@ -743,19 +817,31 @@ impl CombinedSection {
         } else {
             Editor::new_comparison(unstaged.pane, unstaged.target.clone(), source, baseline)
         };
+        let anchor = editor.fold_anchor(documents);
         editor.pane = unstaged.pane;
         editor
             .published
             .publish(document, editor.pane.view_id, changes);
         editor.published.unstaged_changes = Some(unstaged.published.changes.clone());
         editor.sync_section_fold_default(folds_open);
-        editor.rebuild_section(document, true);
+        editor.rebuild_section(documents, true, anchor);
         Some(Self { editor, staged })
     }
 }
 
 impl Editor {
-    fn rebuild_section(&mut self, document: &TextBuffer, combined: bool) {
+    fn fold_anchor(&self, documents: &Documents) -> SectionSource {
+        if self.comparison_matches_document(documents) {
+            SectionSource::Current
+        } else {
+            SectionSource::Baseline
+        }
+    }
+
+    fn rebuild_section(&mut self, documents: &Documents, combined: bool, anchor: SectionSource) {
+        let document = documents
+            .text(self.pane.buffer_id)
+            .expect("a published comparison has a document");
         self.published.section_diff = self
             .published
             .changes
@@ -770,21 +856,19 @@ impl Editor {
                 ))
             });
         self.section_folds.rebuild(
-            &self.published.changes,
-            self.published
-                .section_diff
-                .as_ref()
-                .map_or(&self.published.changes, |diff| &diff.split),
-            self.published.index.line_count(),
-            document.line_count(),
-            self.visible_edit_cursors(document).as_ref(),
+            &self.published,
+            document,
+            anchor,
+            self.visible_edit_cursors(documents, document).as_ref(),
         );
+        self.keep_section_cursor_on_fold(documents);
     }
 
-    fn visible_edit_cursors(&self, document: &TextBuffer) -> Option<EditCursors> {
-        if self.section_folds.visible_cursor_version? == document.version() {
-            return None;
-        }
+    fn visible_edit_cursors(
+        &self,
+        documents: &Documents,
+        document: &TextBuffer,
+    ) -> Option<EditCursors> {
         let (source, text, view) = if self.focus.is_baseline() {
             (
                 SectionSource::Baseline,
@@ -792,8 +876,19 @@ impl Editor {
                 BASELINE_VIEW,
             )
         } else {
+            documents.mode(self.pane.buffer_id, self.pane.view_id)?;
             (SectionSource::Current, document, self.pane.view_id)
         };
+        let edited = self
+            .section_folds
+            .visible_cursor_version
+            .is_some_and(|version| version != document.version());
+        if !edited
+            && text.view(view).text_mode() == zess_text::TextMode::Normal
+            && !has_explicit_selection(text, view)
+        {
+            return None;
+        }
         let view = text.view(view);
         let slice = text.rope().slice(..);
         let inserting = view.text_mode() == zess_text::TextMode::Insert;
@@ -814,9 +909,10 @@ impl Editor {
 
     pub(crate) fn poll_section(&mut self, documents: &Documents) -> bool {
         let previous = self.published.changes.clone();
+        let anchor = self.fold_anchor(documents);
         let changed = self.poll_comparison(documents);
         if !Rc::ptr_eq(&previous, &self.published.changes) {
-            self.rebuild_section(documents.text(self.pane.buffer_id).unwrap(), false);
+            self.rebuild_section(documents, false, anchor);
         }
         changed
     }
@@ -916,6 +1012,14 @@ impl Editor {
     }
 
     pub(crate) fn section_position(&self, documents: &Documents) -> SectionPosition {
+        self.position_with_fold_anchor(documents, SectionSource::Baseline)
+    }
+
+    fn position_with_fold_anchor(
+        &self,
+        documents: &Documents,
+        anchor: SectionSource,
+    ) -> SectionPosition {
         let folds = &self.section_folds;
         SectionPosition {
             baseline: self.published.index.view(BASELINE_VIEW).workspace_state(),
@@ -925,18 +1029,27 @@ impl Editor {
             } else {
                 None
             },
-            fold_overrides: folds
-                .folds
-                .iter()
-                .filter(|fold| fold.open != folds.default_open)
-                .map(|fold| fold.original.clone())
-                .collect(),
-            cursor_on_closed_fold: folds.cursor_on_closed_fold,
+            fold_overrides: folds.overrides(anchor),
+            cursor_on_closed_fold: match folds.cursor {
+                FoldCursor::Marker(baseline, line) => Some((baseline, line)),
+                FoldCursor::Visible | FoldCursor::Revealed(_) => None,
+            },
         }
     }
 
     pub(crate) fn restore_section_from(&mut self, previous: &Self, documents: &mut Documents) {
-        self.restore_section_position(previous.section_position(documents), documents);
+        let anchor = if previous.pane == self.pane {
+            previous.fold_anchor(documents)
+        } else {
+            SectionSource::Baseline
+        };
+        let position = previous.position_with_fold_anchor(documents, anchor);
+        self.restore_section_view(position, documents, anchor);
+        self.restore_section_cursor(previous, documents);
+        self.keep_section_cursor_on_fold(documents);
+    }
+
+    fn restore_section_cursor(&mut self, previous: &Self, documents: &mut Documents) {
         if let Ok((source, line)) = previous.cursor_source_line(documents)
             && let Some(text) = previous.section_source(documents, source)
         {
@@ -972,8 +1085,18 @@ impl Editor {
 
     pub(crate) fn restore_section_position(
         &mut self,
+        position: SectionPosition,
+        documents: &mut Documents,
+    ) {
+        self.restore_section_view(position, documents, SectionSource::Baseline);
+        self.keep_section_cursor_on_fold(documents);
+    }
+
+    fn restore_section_view(
+        &mut self,
         mut position: SectionPosition,
         documents: &mut Documents,
+        anchor: SectionSource,
     ) {
         let state = &mut position.baseline;
         let length = self.published.index.rope().len_chars();
@@ -1004,16 +1127,8 @@ impl Editor {
                 .restore_deferred_view(self.pane.buffer_id, self.pane.view_id, current)
                 .expect("the staged document has loaded");
         }
-        let folds = &mut self.section_folds;
-        folds.cursor_on_closed_fold = position.cursor_on_closed_fold;
-        for fold in &mut folds.folds {
-            let overridden = position
-                .fold_overrides
-                .iter()
-                .any(|range| range.start < fold.original.end && fold.original.start < range.end);
-            fold.open = folds.default_open != overridden;
-        }
-        folds.reproject(0);
+        self.section_folds
+            .restore_overrides(anchor, &position.fold_overrides);
     }
 
     fn section_source_cursor(&self, documents: &Documents) -> usize {
@@ -1201,31 +1316,55 @@ impl Editor {
         }
     }
 
-    pub(crate) fn keep_section_cursor_on_fold(&mut self, documents: &Documents, layout: Layout) {
-        let row = self.section_cursor(documents, layout);
-        self.section_folds.cursor_on_closed_fold =
-            self.section_raw_row(layout, row).err().map(|_| {
-                (
-                    self.focus.is_baseline(),
-                    self.section_source_cursor(documents),
-                )
-            });
+    pub(crate) fn cursor_on_fold_marker(&self, documents: &Documents) -> bool {
+        matches!(self.section_folds.cursor, FoldCursor::Marker(baseline, line)
+            if self.focus.is_baseline() == baseline && self.section_source_cursor(documents) == line)
     }
 
-    pub(crate) fn reveal_section_cursor(&mut self, documents: &Documents, layout: Layout) {
-        let cursor = (
+    pub(crate) fn keep_section_cursor_on_fold(&mut self, documents: &Documents) {
+        self.section_folds.clear_reveal();
+        let baseline = self.focus.is_baseline();
+        let line = self.section_source_cursor(documents);
+        self.section_folds.cursor = if let Some(index) =
+            self.section_folds.cursor_fold(baseline, line)
+            && !self.section_folds.folds[index].open
+        {
+            FoldCursor::Marker(baseline, line)
+        } else {
+            FoldCursor::Visible
+        };
+    }
+
+    pub(crate) fn reveal_section_cursor(&mut self, documents: &Documents) {
+        let index = self.section_folds.cursor_fold(
             self.focus.is_baseline(),
             self.section_source_cursor(documents),
         );
-        if self.section_folds.cursor_on_closed_fold == Some(cursor)
-            && self.section_mode(documents) == "normal"
-        {
+        self.section_folds.reveal(index);
+    }
+
+    pub(crate) fn sync_section_cursor(&mut self, documents: &Documents, active: bool) {
+        if !active {
+            if matches!(self.section_folds.cursor, FoldCursor::Revealed(_)) {
+                self.keep_section_cursor_on_fold(documents);
+            }
             return;
         }
-        self.section_folds.cursor_on_closed_fold = None;
-
-        let row = self.section_cursor(documents, layout);
-        self.expand_section_row(layout, row);
+        if self.cursor_on_fold_marker(documents) {
+            if self.section_layout_ready(documents)
+                && let Some(document) = documents.text(self.pane.buffer_id)
+                && let Some(edit) = self.visible_edit_cursors(documents, document)
+            {
+                self.section_folds.rebuild(
+                    &self.published,
+                    document,
+                    SectionSource::Current,
+                    Some(&edit),
+                );
+            }
+            return;
+        }
+        self.reveal_section_cursor(documents);
     }
 
     fn split_motion_changes(&self) -> &[AlignedChange] {
@@ -1565,7 +1704,7 @@ impl Editor {
                     };
                     let baseline = matches!(layout, Layout::Split) && !self.follows_current();
                     self.goto_section_raw_row(documents, layout, row, baseline);
-                    self.keep_section_cursor_on_fold(documents, layout);
+                    self.keep_section_cursor_on_fold(documents);
                 }
             }
             Toggle | Open | Close => {
@@ -1576,7 +1715,7 @@ impl Editor {
                         let open =
                             matches!(command, Open) || (matches!(command, Toggle) && !fold.open);
                         self.section_folds.set_open(index, open);
-                        self.keep_section_cursor_on_fold(documents, layout);
+                        self.keep_section_cursor_on_fold(documents);
                     }
                 }
             }
@@ -1593,14 +1732,8 @@ impl Editor {
     ) {
         let baseline = source == SectionSource::Baseline;
         let row = section_source_row(self.section_changes(layout), layout, line, baseline);
-        let display = if self.section_geometry_available(documents) {
-            let display = self.section_display_row(layout, row);
-            self.expand_section_row(layout, display);
-            self.section_display_row(layout, row)
-        } else {
-            row
-        };
-        self.goto_section_row(documents, layout, display, baseline);
+        self.goto_section_raw_row(documents, layout, row, baseline);
+        self.reveal_section_cursor(documents);
     }
 
     pub(crate) fn section_source<'a>(
@@ -2169,7 +2302,9 @@ impl Editor {
             });
             frame.cursor_shape = CursorShape::for_mode(text.view(view_id).mode());
             frame.prompt = text.pending_input(view_id);
-            if frame.cursor.is_some() && self.section_folds.cursor_on_closed_fold.is_none() {
+            if frame.cursor.is_some()
+                && !matches!(self.section_folds.cursor, FoldCursor::Marker(..))
+            {
                 self.section_folds.visible_cursor_version = self
                     .published
                     .current

@@ -25,12 +25,14 @@ enum Comparison {
 #[derive(PartialEq)]
 pub(super) struct GitPoint {
     focus: DiffFocus,
+    on_fold_marker: bool,
     jump: TrackedJump,
 }
 
 impl GitPoint {
     fn capture(editor: &mut DiffEditor, documents: &mut Documents) -> Option<Self> {
         let focus = editor.focus();
+        let on_fold_marker = editor.cursor_on_fold_marker(documents);
         let (text, view) = if let Some(text) = editor.active_baseline_mut() {
             (text, BASELINE_VIEW)
         } else {
@@ -40,6 +42,7 @@ impl GitPoint {
         };
         Some(Self {
             focus,
+            on_fold_marker,
             jump: text.track_jump(view),
         })
     }
@@ -52,7 +55,16 @@ impl GitPoint {
         }
     }
 
-    pub(super) fn restore(&self, editor: &mut DiffEditor, documents: &mut Documents) {
+    pub(super) fn restore_section(&self, editor: &mut DiffEditor, documents: &mut Documents) {
+        self.restore(editor, documents);
+        if self.on_fold_marker {
+            editor.keep_section_cursor_on_fold(documents);
+        } else {
+            editor.reveal_section_cursor(documents);
+        }
+    }
+
+    fn restore(&self, editor: &mut DiffEditor, documents: &mut Documents) {
         editor.restore_jump(documents, self.focus, &self.jump);
     }
 }

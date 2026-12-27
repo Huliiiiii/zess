@@ -430,7 +430,7 @@ fn staging_a_recreated_path_keeps_its_deletion_and_untracked_status() {
 }
 
 #[test]
-fn a_pending_commit_rejects_later_document_stages_until_it_finishes() {
+fn cancelling_a_queued_commit_allows_document_staging_again() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     show_project_file(&mut workbench, &state, &read, 7, "old\n", "new\n");
@@ -444,16 +444,18 @@ fn a_pending_commit_rejects_later_document_stages_until_it_finishes() {
             &mut effects,
         )
         .unwrap();
-    let [Effect::Command(action)] = effects.as_slice() else {
+    let Some(Effect::Command(action)) = effects.pop() else {
         panic!("git commit should submit a command");
     };
-    let pending = crate::client_commands::OperationCompletion::for_action(action, &workbench);
+    let mut commands = crate::client_commands::ClientCommands::new();
+    let completion = crate::client_commands::OperationCompletion::for_action(&action, &workbench);
+    commands.enqueue(action, completion, &workbench);
     let rejected = workbench
         .native("diff.apply-selection", Value::Null, &state, &mut Vec::new())
         .unwrap_err();
     assert!(rejected.to_string().contains("pending commit"));
     assert!(!workbench.documents.is_staging(7));
-    drop(pending);
+    assert!(commands.cancel_queued_commits());
     command(&mut workbench, &state, "diff.apply-selection");
     assert!(workbench.documents.is_staging(7));
 }

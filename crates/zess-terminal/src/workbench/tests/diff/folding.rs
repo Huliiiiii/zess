@@ -1,6 +1,81 @@
 use super::*;
 
 #[test]
+fn an_open_fold_does_not_expand_across_a_hunk_removed_from_the_comparison() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let baseline = numbered_lines("line", 1..=65);
+    let index = baseline.replace("line 32", "middle");
+    let current = index.replace("line 01", "start").replace("line 65", "end");
+    publish_project_file(&mut workbench, &state, &read, 7, &baseline, &current);
+    let before = project_frame_with_deletion_at_height(&mut workbench, &state, "line 32", 70);
+    mouse(&mut workbench, &state, &before, MouseKind::Press, "+");
+    let opened = workbench.render(&state, 100, 70).unwrap();
+    hit(&opened, "line 12");
+    mouse(&mut workbench, &state, &opened, MouseKind::Press, "end");
+
+    let lines = workbench.publish_git_worktree(
+        &state.workspace_root,
+        7,
+        "note.txt",
+        &index_snapshot("note.txt", "updated", &index),
+    );
+    lines.set_changes(
+        workbench.documents.text(7).unwrap(),
+        zess_git::compare_lines(&index, &current),
+    );
+    workbench.poll_git_comparison();
+    let frame = workbench.render(&state, 100, 70).unwrap();
+    hit(&frame, "start");
+    hit(&frame, "end");
+    assert!(!frame.rows.iter().any(|row| {
+        let text = fixtures::row_text(row);
+        text.contains("middle") || text.contains("line 48")
+    }));
+}
+
+#[test]
+fn a_clean_live_document_stays_folded_until_its_cursor_is_edited() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let baseline = numbered_lines("line", 1..=65);
+    let current = baseline.replace("line 32", "middle");
+    publish_project_file(&mut workbench, &state, &read, 7, &baseline, &current);
+    let before = project_frame_with_deletion(&mut workbench, &state, "line 32");
+    mouse(&mut workbench, &state, &before, MouseKind::Press, "middle");
+    let lines = workbench.publish_git_worktree(
+        &state.workspace_root,
+        7,
+        "note.txt",
+        &index_snapshot("note.txt", "updated", &current),
+    );
+    lines.set_changes(workbench.documents.text(7).unwrap(), Vec::new());
+    workbench.poll_git_comparison();
+    let clean = workbench.render(&state, 100, 70).unwrap();
+    assert_eq!(
+        clean.cursor.unwrap().1,
+        assert_fold_marker(&workbench, &clean)
+    );
+    assert!(workbench.git_cursor_hunk(&state).is_none());
+
+    modal_diff_bindings(&mut workbench);
+    workbench.key("i", &state, 100).unwrap();
+    let editing = workbench.render(&state, 100, 70).unwrap();
+    assert_eq!(editing.cursor.unwrap().1, hit(&editing, "middle").1);
+    assert!(
+        !editing
+            .rows
+            .iter()
+            .any(|row| fixtures::row_text(row).contains("line 48"))
+    );
+    workbench.key("#", &state, 100).unwrap();
+    assert_eq!(
+        workbench.documents.text(7).unwrap().text(),
+        current.replace("middle", "#middle")
+    );
+}
+
+#[test]
 fn counted_vertical_motions_cross_project_diff_folds_without_expanding_them() {
     let (mut workbench, state) = show_folded_project_diff();
     let previous = workbench.render(&state, 100, 12).unwrap();

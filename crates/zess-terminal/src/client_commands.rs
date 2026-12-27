@@ -15,7 +15,7 @@ use super::{
     workbench,
 };
 
-pub(super) enum FileRequest {
+enum FileRequest {
     AwaitingAcceptance(VecDeque<Event>),
     Accepted(VecDeque<Event>),
     Inactive,
@@ -23,10 +23,6 @@ pub(super) enum FileRequest {
 
 pub(super) enum OperationCompletion {
     None,
-    GitCommit {
-        _reservation: crate::documents::CommitReservation,
-        file_request: FileRequest,
-    },
     FinishFileLayer,
     Theme,
     GitSidebarStage {
@@ -63,36 +59,8 @@ pub(super) enum OperationCompletion {
 }
 
 impl OperationCompletion {
-    const fn input_before_open(&mut self) -> Option<&mut VecDeque<Event>> {
-        match self {
-            Self::GitCommit {
-                file_request:
-                    FileRequest::AwaitingAcceptance(events) | FileRequest::Accepted(events),
-                ..
-            } => Some(events),
-            _ => None,
-        }
-    }
-
     pub(super) fn for_action(action: &CommandAction, workbench: &workbench::Workbench) -> Self {
         match action {
-            CommandAction::Request {
-                request: HostRequest::Action { name, argument },
-                ..
-            } if name == "git"
-                && let Some(args) = argument["argument"].as_str()
-                && let Ok(GitCommand::Commit(commit)) = args.parse::<GitCommand>() =>
-            {
-                Self::GitCommit {
-                    _reservation: workbench.documents.reserve_index_for_commit(),
-                    file_request: match commit {
-                        CommitCommand::Edit { .. } => {
-                            FileRequest::AwaitingAcceptance(VecDeque::new())
-                        }
-                        CommitCommand::AmendNoEdit => FileRequest::Inactive,
-                    },
-                }
-            }
             CommandAction::SetTheme { .. } => Self::Theme,
             CommandAction::ClosePageDocument { buffer_id, .. }
                 if workbench
@@ -183,7 +151,6 @@ impl OperationCompletion {
             Self::DiscardScratch { buffer_id } => workbench.scratch_discard_result(*buffer_id),
             Self::Reload { buffer_id } => workbench.documents.cancel_queued_reload(*buffer_id),
             Self::None
-            | Self::GitCommit { .. }
             | Self::FinishFileLayer
             | Self::GitPatch
             | Self::GitSidebarStage { .. }
@@ -212,17 +179,34 @@ enum QueuedAction {
 
 enum CommandScope {
     Workspace,
-    Commit,
+    Commit {
+        _reservation: crate::documents::CommitReservation,
+        file_request: FileRequest,
+    },
     Document(u64),
     Independent,
 }
 
 impl CommandScope {
-    fn for_action(action: &CommandAction, completion: &OperationCompletion) -> Self {
-        if matches!(completion, OperationCompletion::GitCommit { .. }) {
-            return Self::Commit;
-        }
+    fn for_action(action: &CommandAction, workbench: &workbench::Workbench) -> Self {
         match action {
+            CommandAction::Request {
+                request: HostRequest::Action { name, argument },
+                ..
+            } if name == "git"
+                && let Some(args) = argument["argument"].as_str()
+                && let Ok(GitCommand::Commit(commit)) = args.parse::<GitCommand>() =>
+            {
+                Self::Commit {
+                    _reservation: workbench.documents.reserve_index_for_commit(),
+                    file_request: match commit {
+                        CommitCommand::Edit { .. } => {
+                            FileRequest::AwaitingAcceptance(VecDeque::new())
+                        }
+                        CommitCommand::AmendNoEdit => FileRequest::Inactive,
+                    },
+                }
+            }
             CommandAction::ClientExit { .. }
             | CommandAction::ForceClientExit { .. }
             | CommandAction::StopSession { .. } => CommandScope::Workspace,
@@ -286,6 +270,7 @@ enum ExitNotice {
 }
 
 struct PendingOperation {
+    scope: CommandScope,
     completion: OperationCompletion,
     writes_index: bool,
     interaction: u64,
@@ -344,7 +329,7 @@ impl ClientCommands {
 
     pub(super) fn cancel_file_requests(&mut self) {
         for operation in self.operations.values_mut() {
-            if let OperationCompletion::GitCommit { file_request, .. } = &mut operation.completion {
+            if let CommandScope::Commit { file_request, .. } = &mut operation.scope {
                 *file_request = FileRequest::Inactive;
             }
         }
@@ -355,7 +340,7 @@ impl ClientCommands {
     // be rejected because an external command already owns the editor.
     fn take_accepted_file_input(&mut self) -> VecDeque<Event> {
         for operation in self.operations.values_mut() {
-            if let OperationCompletion::GitCommit { file_request, .. } = &mut operation.completion
+            if let CommandScope::Commit { file_request, .. } = &mut operation.scope
                 && let FileRequest::Accepted(events) = file_request
             {
                 let events = std::mem::take(events);
@@ -367,23 +352,29 @@ impl ClientCommands {
     }
 
     pub(super) fn input_before_open(&mut self) -> Option<&mut VecDeque<Event>> {
-        let submitted = self.operations.values_mut().map(|op| &mut op.completion);
-        let queued = self
-            .queued
-            .iter_mut()
-            .filter_map(|command| match &mut command.action {
-                QueuedAction::Command(_, completion) => Some(completion),
-                QueuedAction::Reload(_) => None,
-            });
-        submitted
-            .chain(queued)
-            .find_map(OperationCompletion::input_before_open)
+        self.operations
+            .values_mut()
+            .map(|op| &mut op.scope)
+            .chain(self.queued.iter_mut().map(|command| &mut command.scope))
+            .find_map(|scope| match scope {
+                CommandScope::Commit {
+                    file_request:
+                        FileRequest::AwaitingAcceptance(events) | FileRequest::Accepted(events),
+                    ..
+                } => Some(events),
+                _ => None,
+            })
     }
 
-    pub(super) fn enqueue(&mut self, action: CommandAction, completion: OperationCompletion) {
+    pub(super) fn enqueue(
+        &mut self,
+        action: CommandAction,
+        completion: OperationCompletion,
+        workbench: &workbench::Workbench,
+    ) {
         self.queued.push_back(QueuedCommand {
             interaction: self.interaction,
-            scope: CommandScope::for_action(&action, &completion),
+            scope: CommandScope::for_action(&action, workbench),
             action: QueuedAction::Command(action, completion),
         });
     }
@@ -474,6 +465,7 @@ impl ClientCommands {
                     id: pending.id,
                     acknowledged_change,
                 },
+                workbench,
             );
             if superseded {
                 return false;
@@ -521,6 +513,7 @@ impl ClientCommands {
                             force: true,
                         },
                         OperationCompletion::FinishFileLayer,
+                        workbench,
                     );
                 }
                 true
@@ -544,7 +537,7 @@ impl ClientCommands {
     pub(super) fn cancel_queued_commits(&mut self) -> bool {
         let before = self.queued.len();
         self.queued
-            .retain(|command| !matches!(command.scope, CommandScope::Commit));
+            .retain(|command| !matches!(command.scope, CommandScope::Commit { .. }));
         self.queued.len() != before
     }
 
@@ -554,7 +547,7 @@ impl ClientCommands {
             match command.scope {
                 // Only pending index changes must finish. An active Git editor
                 // still needs to be able to save and close its message buffer.
-                CommandScope::Commit
+                CommandScope::Commit { .. }
                     if self
                         .operations
                         .values()
@@ -703,6 +696,7 @@ impl ClientCommands {
             self.operations.insert(
                 request_id,
                 PendingOperation {
+                    scope: command.scope,
                     completion,
                     writes_index,
                     interaction: command.interaction,
@@ -728,10 +722,10 @@ impl ClientCommands {
                 operation.exit_notice = ExitNotice::None;
             }
             if reattached
+                || matches!(operation.scope, CommandScope::Commit { .. })
                 || matches!(
                     operation.completion,
                     OperationCompletion::OpenDocument { .. }
-                        | OperationCompletion::GitCommit { .. }
                         | OperationCompletion::DocumentJump(_)
                         | OperationCompletion::DiscardScratch { .. }
                         | OperationCompletion::SavePage { .. }
@@ -855,7 +849,6 @@ impl ClientCommands {
                 }
             }
             OperationCompletion::None
-            | OperationCompletion::GitCommit { .. }
             | OperationCompletion::FinishFileLayer
             | OperationCompletion::PageCommand { .. }
             | OperationCompletion::WorkspaceAction { .. } => {}
@@ -980,7 +973,6 @@ impl ClientCommands {
                 );
             }
             OperationCompletion::None
-            | OperationCompletion::GitCommit { .. }
             | OperationCompletion::FinishFileLayer
             | OperationCompletion::GitPatch
             | OperationCompletion::GitSidebarStage { .. }
@@ -1079,8 +1071,7 @@ impl ClientCommands {
             }
             OperationResult::Pending => {
                 if let Some(operation) = self.operations.get_mut(&request_id)
-                    && let OperationCompletion::GitCommit { file_request, .. } =
-                        &mut operation.completion
+                    && let CommandScope::Commit { file_request, .. } = &mut operation.scope
                     && let FileRequest::AwaitingAcceptance(events) = file_request
                 {
                     *file_request = FileRequest::Accepted(std::mem::take(events));

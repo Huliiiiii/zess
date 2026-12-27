@@ -296,7 +296,7 @@ fn reopening_a_document_cancels_a_queued_discard_before_the_next_edit() {
         panic!("removing the last diff entry should request a discard");
     };
     let completion = OperationCompletion::for_action(&action, &workbench);
-    commands.enqueue(action, completion);
+    commands.enqueue(action, completion, &workbench);
     commands.update_stack_documents(&mut workbench);
     assert!(!commands.is_idle());
 

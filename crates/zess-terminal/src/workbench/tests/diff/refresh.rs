@@ -1,6 +1,122 @@
 use super::*;
 
 #[test]
+fn committing_the_focused_hunk_folds_its_context_and_keeps_the_unstaged_hunk_actionable() {
+    let files = ["note.txt"];
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        git_worktree_snapshot(&state, &files, &files, &files),
+        &[],
+    );
+    let baseline = numbered_lines("line", 1..=90);
+    let index = baseline.replace("line 20", "committed");
+    let current = index.replace("line 80", "pending");
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &read, 7, &index, &current);
+    workbench.render(&state, 100, 30).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &staged, 9, &baseline, &index);
+    command(&mut workbench, &state, "git.diff.layout.split");
+    let before = project_frame_with_deletion_at_height(&mut workbench, &state, "line 20", 30);
+    mouse(
+        &mut workbench,
+        &state,
+        &before,
+        MouseKind::Press,
+        "committed",
+    );
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 19);
+
+    command(&mut workbench, &state, "git.diff.show-unstaged");
+    let unstaged = workbench.render(&state, 100, 30).unwrap();
+    assert_eq!(unstaged.cursor.unwrap().1, hit(&unstaged, "committed").1);
+    command(&mut workbench, &state, "git.diff.show-unstaged");
+    let combined = workbench.render(&state, 100, 30).unwrap();
+    hit(&combined, "line 20");
+
+    for refreshed in [&[][..], &files[..]] {
+        let generation = sidebar_generation(&workbench);
+        publish_project_sidebar(
+            &mut workbench,
+            &state,
+            subscription,
+            generation,
+            git_worktree_snapshot(&state, &files, &[], &files),
+            refreshed,
+        );
+        if !refreshed.is_empty() {
+            let [read] = comparison_reads(&workbench).try_into().unwrap();
+            publish_comparison(
+                &mut workbench,
+                &state,
+                &read,
+                7,
+                GitComparison::Unstaged {
+                    target: read.3.clone(),
+                    baseline: index_snapshot("note.txt", &"a".repeat(40), &index),
+                },
+            );
+        }
+        let frame = wait_for_diff_text(&mut workbench, &state, "line 20", false);
+        assert_committed_fold(&workbench, &state, &frame);
+    }
+
+    command(&mut workbench, &state, HunkMotion::Next.id());
+    assert!(matches!(
+        workbench.git_cursor_hunk(&state),
+        Some(crate::workbench::git::CursorHunk::Exact(DiffSide::Unstaged))
+    ));
+    let frame = workbench.render(&state, 100, 30).unwrap();
+    assert_eq!(frame.cursor.unwrap().1, hit(&frame, "pending").1);
+    assert!(
+        !frame
+            .rows
+            .iter()
+            .any(|row| fixtures::row_text(row).contains("committed"))
+    );
+
+    command(&mut workbench, &state, "jump-backward");
+    let restored = workbench.render(&state, 100, 30).unwrap();
+    assert_committed_fold(&workbench, &state, &restored);
+
+    modal_diff_bindings(&mut workbench);
+    command(&mut workbench, &state, "search-forward");
+    workbench.paste("line 40", &state).unwrap();
+    let preview = workbench.render(&state, 100, 30).unwrap();
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 39);
+    hit(&preview, "line 40");
+    workbench.key("Esc", &state, 100).unwrap();
+    let cancelled = workbench.render(&state, 100, 30).unwrap();
+    assert_committed_fold(&workbench, &state, &cancelled);
+}
+
+fn assert_committed_fold(workbench: &Workbench, state: &SessionSnapshot, frame: &Frame) {
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 19);
+    assert!(workbench.git_cursor_hunk(state).is_none());
+    assert_eq!(
+        frame.cursor.unwrap().1,
+        assert_fold_marker(workbench, frame)
+    );
+    hit(frame, "pending");
+    assert!(
+        !frame
+            .rows
+            .iter()
+            .any(|row| fixtures::row_text(row).contains("line 40"))
+    );
+}
+
+#[test]
 fn predicting_a_deletion_preserves_the_focused_side_and_open_fold_after_the_receipt() {
     for (right, succeeds) in [(true, false), (true, true), (false, true)] {
         let files = ["note.txt"];

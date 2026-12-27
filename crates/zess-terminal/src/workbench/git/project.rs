@@ -1690,12 +1690,10 @@ impl ProjectDiff {
             Some((entry.path.clone(), side))
         };
         self.enter_row = None;
-        let layout = self.effective_layout();
         let editor = self
             .active_editor_mut()
             .expect("the selected comparison was loaded before the jump");
-        point.restore(editor, documents);
-        editor.reveal_section_cursor(documents, layout);
+        point.restore_section(editor, documents);
 
         if let Some(file) = self.file(&viewport.path) {
             self.set_top(SectionPosition {
@@ -2044,7 +2042,7 @@ impl ProjectDiff {
             if let Some(editor) = self.active_editor_mut() {
                 editor.take_hunk_count(documents);
                 if !open {
-                    editor.keep_section_cursor_on_fold(documents, layout);
+                    editor.keep_section_cursor_on_fold(documents);
                 }
             }
         } else if let Some(editor) = self.active_editor_mut() {
@@ -2860,21 +2858,23 @@ impl ProjectDiff {
             .and_then(|_| self.cursor_offset(documents));
         self.area = Some(area);
         let layout = self.effective_layout();
-        if self.enter_row.is_none()
-            && let Some(editor) = self.active_editor_mut()
-        {
-            editor.reveal_section_cursor(documents, layout);
-        }
-        for editor in self
+        let active = self.active_editor().map(|editor| editor.pane);
+        let combined = self.active_combined() && !self.retained(self.active);
+        for (editor, is_combined) in self
             .editors
             .values_mut()
             .chain(self.retained.values_mut())
+            .map(|editor| (editor, false))
             .chain(
                 self.combined
                     .values_mut()
-                    .map(|section| &mut section.editor),
+                    .map(|section| (&mut section.editor, true)),
             )
         {
+            editor.sync_section_cursor(
+                documents,
+                active == Some(editor.pane) && is_combined == combined && self.enter_row.is_none(),
+            );
             let options = state
                 .views
                 .iter()
@@ -3766,18 +3766,15 @@ impl Workbench {
             );
             return;
         }
-        let layout = project.effective_layout();
         if project.key(file).is_some_and(|key| key.0 != jump.side) {
             project.explicit_comparison = Some((jump.target.path.clone(), jump.side));
         }
-        project.editor_mut(file).unwrap().goto_section_source_line(
-            &mut self.documents,
-            layout,
+        project.jump(file);
+        project.enter_row = Some(SectionEntry::SourceLine(
             SectionSource::Current,
             jump.selected.position.line,
-        );
-        project.jump(file);
-        project.enter_row = None;
+        ));
+        project.enter(&mut self.documents);
         self.pages.close(false);
         if let Err(error) = self.sync_stack_pages() {
             effects.push(Effect::Notice(error.to_string()));

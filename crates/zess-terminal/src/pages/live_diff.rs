@@ -1521,8 +1521,8 @@ impl Editor {
             self.published.index.replace_readonly(&baseline).unwrap();
             self.comparison_lines = lines;
         }
-        self.published.publish(document, self.pane.view_id, changes);
         self.split_scroll.aligned_on_hunk = false;
+        self.published.publish(document, self.pane.view_id, changes);
         true
     }
 
