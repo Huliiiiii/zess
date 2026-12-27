@@ -124,6 +124,7 @@ enum PromptTarget {
     Text(TextTarget, TextPromptKind),
     Filter {
         page: (PageId, Option<u64>),
+        git_origin: Option<git::GitFilterSelection>,
     },
     WorkspaceSearch,
     Page {
@@ -681,17 +682,23 @@ impl Workbench {
 
     fn close_filter_prompt(&mut self) {
         let Some(PromptTarget::Filter {
-            page: (page_id, _), ..
+            page: (page_id, _),
+            ref mut git_origin,
         }) = self.prompt
         else {
             return;
         };
+        let git_origin = git_origin.take();
+        self.prompt = None;
         if self.pages.active_page_id() == Some(page_id) {
             self.pages.abort_filter();
         } else if let Some(git) = &mut self.git
             && git.pages.active_page_id() == Some(page_id)
         {
             git.pages.abort_filter();
+            if let Some(origin) = git_origin {
+                self.restore_git_filter(&origin);
+            }
         } else if let Some(pages) = self
             .other_pages
             .values_mut()
@@ -699,7 +706,6 @@ impl Workbench {
         {
             pages.abort_filter();
         }
-        self.prompt = None;
         self.editor.close_external_prompt();
     }
 
@@ -1331,6 +1337,7 @@ impl Workbench {
         }
         if let Some(staged) = staged {
             self.advance_document_stage(staged.buffer_id, staged.advance_view, state);
+            let previous = self.git_filter_selection();
             let path = git_gutter::file_path(state, staged.buffer_id);
             let scan = staged.git_worktree.as_ref().ok().map(|update| update.scan);
             let publication = match staged.git_worktree {
@@ -1367,6 +1374,7 @@ impl Workbench {
                 }
             }
             self.refresh_open_git_project(state);
+            self.follow_git_filter(previous);
         }
         if let Some(buffer) = stage_failed {
             effects.push(Effect::IndexWriteFailed);
@@ -1589,11 +1597,13 @@ impl Workbench {
                     }
                 }
             }
-            PromptTarget::Filter { page } => {
-                if self.focused_filter_list() != Some(page) {
+            PromptTarget::Filter { page, .. } => {
+                if matches!(event, PromptEvent::Cancel) || self.focused_filter_list() != Some(page)
+                {
                     self.close_filter_prompt();
                     return;
                 }
+                let previous = self.git_filter_selection();
                 let pages = if self.git_sidebar_focused() {
                     &mut self.git.as_mut().unwrap().pages
                 } else {
@@ -1602,6 +1612,7 @@ impl Workbench {
                 if self.editor.filter_prompt_event(pages, event) {
                     self.prompt = None;
                 }
+                self.follow_git_filter(previous);
                 return;
             }
             PromptTarget::WorkspaceSearch => {
@@ -2184,6 +2195,17 @@ impl Workbench {
         update: ResourceUpdate,
         state: &SessionSnapshot,
     ) -> Result<Vec<Effect>> {
+        let previous = self.git_filter_selection();
+        let effects = self.apply_resource_update(update, state)?;
+        self.follow_git_filter(previous);
+        Ok(effects)
+    }
+
+    fn apply_resource_update(
+        &mut self,
+        update: ResourceUpdate,
+        state: &SessionSnapshot,
+    ) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
         if let Some(buffer_id) = update.kind.temporary_comparison_document() {
             self.comparison_documents.insert(buffer_id);
@@ -2307,11 +2329,11 @@ impl Workbench {
             && let Some(page) = self.focused_filter_list()
         {
             self.close_filter_prompt();
-            self.cancel_git_project_hunk_jump();
+            let git_origin = self.begin_git_filter();
             self.page_count.clear();
             let query = self.focused_pages_mut().begin_filter();
             self.editor.open_filter_prompt(query);
-            self.prompt = Some(PromptTarget::Filter { page });
+            self.prompt = Some(PromptTarget::Filter { page, git_origin });
             return Ok(());
         }
         if name == "data.filter" && (self.pages.scope().is_some() || self.git_sidebar_focused()) {

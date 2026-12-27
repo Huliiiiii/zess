@@ -111,6 +111,22 @@ impl Workbench {
         }
     }
 
+    pub(super) fn git_sidebar_target(&self, sidebar: u64) -> Option<u64> {
+        self.stack
+            .layers
+            .values()
+            .flatten()
+            .find_map(|layer| match layer.content {
+                LayerContent::GitSidebar { target, .. } if layer.id == sidebar => target,
+                _ => None,
+            })
+            .filter(|&id| {
+                self.stack.layers.values().flatten().any(|layer| {
+                    layer.id == id && matches!(layer.content, LayerContent::ProjectDiff { .. })
+                })
+            })
+    }
+
     pub(in crate::workbench) fn reveal_git_target(
         &mut self,
         focus: bool,
@@ -122,17 +138,7 @@ impl Workbench {
         let view = self
             .stack_layer_view(sidebar)
             .context("the Git sidebar was closed")?;
-        let target = self.stack.layers[&view]
-            .iter()
-            .find_map(|layer| match layer.content {
-                LayerContent::GitSidebar { target, .. } if layer.id == sidebar => target,
-                _ => None,
-            })
-            .filter(|&id| {
-                self.stack.layers.values().flatten().any(|layer| {
-                    layer.id == id && matches!(layer.content, LayerContent::ProjectDiff { .. })
-                })
-            });
+        let target = self.git_sidebar_target(sidebar);
         let options = self.editor.git_options();
         if let Some(target) = target {
             if self.stack_layer_view(target) == Some(view) {

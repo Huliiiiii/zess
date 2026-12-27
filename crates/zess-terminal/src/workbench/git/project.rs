@@ -431,6 +431,11 @@ fn project_change_command(subscription_id: u64, mut changes: Vec<ProjectChange>)
     }
 }
 
+pub(in crate::workbench) struct GitFilterSelection {
+    layer: Option<u64>,
+    item: Option<String>,
+}
+
 pub(super) struct ProjectDiff {
     pub(super) view_id: u64,
     pub(super) visible: bool,
@@ -4001,12 +4006,72 @@ impl Workbench {
 
     pub(super) fn select_git_project_file(&mut self, state: &SessionSnapshot) {
         let git = self.git.as_mut().unwrap();
-        let Some(project) = git.projects.get_mut(&git.diff_layer) else {
+        let layer = git.diff_layer;
+        if git.project().is_some() {
+            self.select_project_item(layer, None);
+        } else {
             git.project_requested = true;
             self.update_git_project(state);
+        }
+    }
+
+    fn git_filter_workspace(&self) -> Option<&GitWorkspace> {
+        let git = self.git.as_ref()?;
+        if !self.git_sidebar_focused() || !git.project()?.visible {
+            return None;
+        }
+        if let Some(sidebar) = git.sidebar_layer
+            && Some(self.git_sidebar_target(sidebar)?) != git.diff_layer
+        {
+            return None;
+        }
+        Some(git)
+    }
+
+    pub(in crate::workbench) fn begin_git_filter(&mut self) -> Option<GitFilterSelection> {
+        let layer = self.git_filter_workspace()?.diff_layer;
+        let project = self.git.as_mut()?.project_mut()?;
+        project.cancel_hunk_jump();
+        Some(GitFilterSelection {
+            layer,
+            item: project.selection(),
+        })
+    }
+
+    pub(in crate::workbench) fn git_filter_selection(&self) -> Option<GitFilterSelection> {
+        if !matches!(self.prompt, Some(PromptTarget::Filter { .. })) {
+            self.git.as_ref()?.pages.current_filter()?;
+        }
+        let git = self.git_filter_workspace()?;
+        Some(GitFilterSelection {
+            layer: git.diff_layer,
+            item: git.pages.primary_item().map(str::to_owned),
+        })
+    }
+
+    pub(in crate::workbench) fn follow_git_filter(&mut self, previous: Option<GitFilterSelection>) {
+        if let Some(previous) = previous
+            && let Some(git) = self.git_filter_workspace()
+            && git.diff_layer == previous.layer
+            && git.pages.primary_item() != previous.item.as_deref()
+        {
+            self.select_project_item(previous.layer, None);
+        }
+    }
+
+    pub(in crate::workbench) fn restore_git_filter(&mut self, origin: &GitFilterSelection) {
+        self.select_project_item(origin.layer, origin.item.as_deref());
+    }
+
+    fn select_project_item(&mut self, layer: Option<u64>, original: Option<&str>) {
+        let git = self.git.as_mut().unwrap();
+        let Some(project) = git.projects.get_mut(&layer) else {
             return;
         };
-        let Some(file) = git.pages.primary_item().and_then(|id| project.find(id)) else {
+        let Some(file) = original
+            .and_then(|id| project.find(id))
+            .or_else(|| git.pages.primary_item().and_then(|id| project.find(id)))
+        else {
             return;
         };
         if file != project.active {

@@ -16,6 +16,7 @@ mod stack;
 
 use crate::pages::SymbolSelection;
 pub(super) use jumps::GitJump;
+pub(super) use project::GitFilterSelection;
 use project::{GitChanges, ProjectDiff, ProjectRead};
 
 const fn sidebar_ratio(side: Direction) -> SplitRatio {

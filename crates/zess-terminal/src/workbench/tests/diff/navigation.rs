@@ -849,8 +849,7 @@ fn git_sidebar_uses_each_numeric_prefix_for_one_navigation_command() {
     assert_eq!(selection.selected, ["file:c", "file:d", "file:e"]);
 }
 
-#[test]
-fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests() {
+fn git_filter_bindings(workbench: &mut Workbench) {
     let mut registry = Registry::<()>::default();
     registry.mode("git-sidebar", "filter");
     registry.register_action(
@@ -860,37 +859,32 @@ fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests
         CommandImplementation::Native,
     );
     registry.binding("filter-list", "normal", &["/"], "data.filter");
-    registry.register_action(
-        "prompt.cancel",
-        "Cancel prompt",
-        zess_plugin::CommandScope::focused(&["global"]),
-        CommandImplementation::Native,
-    );
-    registry.binding("global", "prompt", &["Esc"], "prompt.cancel");
-    registry.register_action(
-        "prompt.submit",
-        "Submit prompt",
-        zess_plugin::CommandScope::focused(&["global"]),
-        CommandImplementation::Native,
-    );
-    registry.binding("global", "prompt", &["Enter"], "prompt.submit");
-    let (mut workbench, state) = browser();
-    let wire = serde_json::to_value(registry.binding_catalog()).unwrap();
-    workbench.set_catalog(serde_json::from_value(wire).unwrap());
-    let (sidebar, generation) = open_git_sidebar(&mut workbench, &state);
-    let files = [
+    for (key, action) in [
+        ("Esc", "prompt.cancel"),
+        ("Enter", "prompt.submit"),
+        ("Backspace", "prompt.delete-backward"),
+    ] {
+        registry.register_action(
+            action,
+            action,
+            zess_plugin::CommandScope::focused(&["global"]),
+            CommandImplementation::Native,
+        );
+        registry.binding("global", "prompt", &[key], action);
+    }
+    workbench.set_catalog(registry.binding_catalog());
+}
+
+#[test]
+fn project_diff_follows_the_git_sidebar_filter_and_restores_the_file_on_cancel() {
+    let (mut workbench, state) = open_project_diff_for(&[
         "aaa/alpha.txt",
+        "aaa/b.txt",
+        "aaa/c.txt",
         "client/src/beta.txt",
         "other/client/src/beta.txt",
-    ];
-    publish_sidebar(
-        &mut workbench,
-        &state,
-        sidebar,
-        generation,
-        DiffSide::Unstaged,
-        &files,
-    );
+    ]);
+    git_filter_bindings(&mut workbench);
     let [initial] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(initial.3.path, "aaa/alpha.txt");
 
@@ -902,7 +896,30 @@ fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:client/src/beta.txt")
     );
-    assert!(workbench.pages.take_requests().is_empty());
+    let [filtered] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(filtered.3.path, "client/src/beta.txt");
+    show_project_file(
+        &mut workbench,
+        &state,
+        &filtered,
+        8,
+        "old beta\n",
+        "new beta\n",
+    );
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &initial,
+        7,
+        "old alpha\n",
+        "new alpha\n",
+    );
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&frame, "client/src/beta.txt").1, 0);
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
+    assert!(workbench.git_sidebar_focused());
+    workbench.pages.take_requests();
+
     workbench.key("Esc", &state, 100).unwrap();
     assert!(!workbench.editor.prompt_active());
     let saved = workbench.git.as_ref().unwrap().pages.snapshot();
@@ -911,6 +928,7 @@ fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:aaa/alpha.txt")
     );
+    assert_eq!(project_pane(&workbench).buffer_id, 7);
     assert!(workbench.pages.take_requests().is_empty());
 
     workbench.key("/", &state, 100).unwrap();
@@ -920,7 +938,151 @@ fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:client/src/beta.txt")
     );
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
     assert!(workbench.pages.take_requests().is_empty());
+}
+
+#[test]
+fn project_diff_follows_the_first_filter_match_after_a_git_refresh() {
+    let (mut workbench, state) = open_project_diff_for(&["a.txt"]);
+    git_filter_bindings(&mut workbench);
+    let [initial] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &initial, 7, "old a\n", "new a\n");
+
+    workbench.key("/", &state, 100).unwrap();
+    workbench.paste(".rs", &state).unwrap();
+    workbench.key("Enter", &state, 100).unwrap();
+    let pages = &workbench.git.as_ref().unwrap().pages;
+    assert_eq!(pages.primary_item(), None);
+    let sidebar = pages.subscription().unwrap();
+    let generation = sidebar_generation(&workbench);
+    assert_eq!(project_pane(&workbench).buffer_id, 7);
+
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        sidebar,
+        generation,
+        DiffSide::Unstaged,
+        &["a.txt", "b.rs"],
+    );
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:b.rs")
+    );
+    let [filtered] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(filtered.3.path, "b.rs");
+    show_project_file(&mut workbench, &state, &filtered, 8, "old b\n", "new b\n");
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
+}
+
+#[test]
+fn filtering_a_split_sidebar_leaves_the_original_diff_on_its_file() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    git_filter_bindings(&mut workbench);
+    let original = project_pane(&workbench);
+    command(&mut workbench, &state, "hsplit");
+    workbench.key("/", &state, 100).unwrap();
+    workbench.paste("beta", &state).unwrap();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:beta.txt")
+    );
+    assert_eq!(project_pane(&workbench), original);
+    let sidebar = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        sidebar,
+        generation,
+        DiffSide::Unstaged,
+        &["alpha.txt", "beta2.txt"],
+    );
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:beta2.txt")
+    );
+    assert_eq!(project_pane(&workbench), original);
+    assert!(comparison_reads(&workbench).is_empty());
+}
+
+#[test]
+fn refreshing_the_same_filter_match_preserves_a_scrolled_project_diff() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    git_filter_bindings(&mut workbench);
+    workbench.key("/", &state, 100).unwrap();
+    workbench.paste("alpha", &state).unwrap();
+    workbench.key("Enter", &state, 100).unwrap();
+    let frame = workbench.render(&state, 100, 10).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "alpha live",
+    );
+    assert!(workbench.git_sidebar_focused());
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
+    let pages = &workbench.git.as_ref().unwrap().pages;
+    assert_eq!(pages.primary_item(), Some("file:alpha.txt"));
+    let sidebar = pages.subscription().unwrap();
+    let generation = sidebar_generation(&workbench);
+
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        sidebar,
+        generation,
+        DiffSide::Unstaged,
+        &["alpha.txt", "beta.txt"],
+    );
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
+}
+
+#[test]
+fn cancelling_a_git_filter_restores_the_diff_when_the_previous_filter_had_no_matches() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    git_filter_bindings(&mut workbench);
+    workbench.key("/", &state, 100).unwrap();
+    workbench.paste("betaz", &state).unwrap();
+    workbench.key("Enter", &state, 100).unwrap();
+    assert_eq!(workbench.git.as_ref().unwrap().pages.primary_item(), None);
+    assert_eq!(project_pane(&workbench).buffer_id, 7);
+
+    workbench.key("/", &state, 100).unwrap();
+    workbench.key("Backspace", &state, 100).unwrap();
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
+    workbench.key("Esc", &state, 100).unwrap();
+    assert_eq!(workbench.git.as_ref().unwrap().pages.primary_item(), None);
+    assert_eq!(project_pane(&workbench).buffer_id, 7);
+}
+
+#[test]
+fn cancelling_a_git_filter_restores_the_diff_behind_a_selected_directory() {
+    let (mut workbench, state) = project_diff_with_collapsed_sidebar_directory();
+    git_filter_bindings(&mut workbench);
+    command(&mut workbench, &state, "data.move-up");
+    command(&mut workbench, &state, "data.move-up");
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("directory:a")
+    );
+    workbench.key("/", &state, 100).unwrap();
+    workbench.paste("beta", &state).unwrap();
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
+    workbench.key("Esc", &state, 100).unwrap();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("directory:a")
+    );
+    assert_eq!(project_pane(&workbench).buffer_id, 7);
 }
 
 #[test]
