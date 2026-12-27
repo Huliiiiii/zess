@@ -15,24 +15,17 @@ use super::{
     workbench,
 };
 
-pub(super) enum CommitInput {
-    Event(Event),
-    Edit(workbench::FileEdit),
-}
-
-pub(super) enum CommitEditor {
+pub(super) enum FileRequest {
+    AwaitingAcceptance(VecDeque<Event>),
+    Accepted(VecDeque<Event>),
     Inactive,
-    Waiting {
-        buffer: Option<u64>,
-        input: VecDeque<CommitInput>,
-    },
 }
 
 pub(super) enum OperationCompletion {
     None,
     GitCommit {
         _reservation: crate::documents::CommitReservation,
-        editor: CommitEditor,
+        file_request: FileRequest,
     },
     FinishFileLayer,
     Theme,
@@ -76,12 +69,13 @@ pub(super) enum OperationCompletion {
 }
 
 impl OperationCompletion {
-    const fn commit_editor(&mut self) -> Option<&mut CommitEditor> {
+    const fn input_before_open(&mut self) -> Option<&mut VecDeque<Event>> {
         match self {
             Self::GitCommit {
-                editor: editor @ CommitEditor::Waiting { .. },
+                file_request:
+                    FileRequest::AwaitingAcceptance(events) | FileRequest::Accepted(events),
                 ..
-            } => Some(editor),
+            } => Some(events),
             _ => None,
         }
     }
@@ -97,18 +91,19 @@ impl OperationCompletion {
             {
                 Self::GitCommit {
                     _reservation: workbench.documents.reserve_index_for_commit(),
-                    editor: match commit {
-                        CommitCommand::Edit { .. } => CommitEditor::Waiting {
-                            buffer: None,
-                            input: VecDeque::new(),
-                        },
-                        CommitCommand::AmendNoEdit => CommitEditor::Inactive,
+                    file_request: match commit {
+                        CommitCommand::Edit { .. } => {
+                            FileRequest::AwaitingAcceptance(VecDeque::new())
+                        }
+                        CommitCommand::AmendNoEdit => FileRequest::Inactive,
                     },
                 }
             }
             CommandAction::SetTheme { .. } => Self::Theme,
             CommandAction::ClosePageDocument { buffer_id, .. }
-                if workbench.file_layer() == Some(*buffer_id) =>
+                if workbench
+                    .file_layer()
+                    .is_some_and(|pane| pane.buffer_id == *buffer_id) =>
             {
                 Self::FinishFileLayer
             }
@@ -356,21 +351,31 @@ impl ClientCommands {
             })
     }
 
-    // The session allows one Git command per client. Only a submitted commit
-    // can own the file layer, even if another commit is queued.
-    fn submitted_commit_editor(&mut self) -> Option<&mut CommitEditor> {
-        self.operations
-            .values_mut()
-            .find_map(|operation| operation.completion.commit_editor())
-    }
-
-    pub(super) fn cancel_commit_editor(&mut self) {
-        if let Some(editor) = self.submitted_commit_editor() {
-            *editor = CommitEditor::Inactive;
+    pub(super) fn cancel_file_requests(&mut self) {
+        for operation in self.operations.values_mut() {
+            if let OperationCompletion::GitCommit { file_request, .. } = &mut operation.completion {
+                *file_request = FileRequest::Inactive;
+            }
         }
     }
 
-    pub(super) fn defer_commit_input(&mut self, event: Event) -> Option<Event> {
+    // The session accepts one Git command per client and sends its Pending
+    // result before polling Git for a file. An unconfirmed request may still
+    // be rejected because an external command already owns the editor.
+    fn take_accepted_file_input(&mut self) -> VecDeque<Event> {
+        for operation in self.operations.values_mut() {
+            if let OperationCompletion::GitCommit { file_request, .. } = &mut operation.completion
+                && let FileRequest::Accepted(events) = file_request
+            {
+                let events = std::mem::take(events);
+                *file_request = FileRequest::Inactive;
+                return events;
+            }
+        }
+        VecDeque::new()
+    }
+
+    pub(super) fn input_before_open(&mut self) -> Option<&mut VecDeque<Event>> {
         let submitted = self.operations.values_mut().map(|op| &mut op.completion);
         let queued = self
             .queued
@@ -379,58 +384,12 @@ impl ClientCommands {
                 QueuedAction::Command(_, completion) => Some(completion),
                 QueuedAction::Reload(_) => None,
             });
-        let editor = submitted
+        submitted
             .chain(queued)
-            .find_map(OperationCompletion::commit_editor);
-        if let Some(CommitEditor::Waiting { buffer, input }) = editor
-            && (buffer.is_none() || matches!(input.front(), Some(CommitInput::Edit(_))))
-        {
-            if matches!(event, Event::Key(_) | Event::Paste(_)) {
-                input.push_back(CommitInput::Event(event));
-            }
-            return None;
-        }
-        Some(event)
-    }
-
-    pub(super) fn wait_for_file(&mut self, buffer: u64, edit: workbench::FileEdit) {
-        if let Some(CommitEditor::Waiting {
-            buffer: Some(target),
-            input,
-        }) = self.submitted_commit_editor()
-            && *target == buffer
-        {
-            input.push_front(CommitInput::Edit(edit));
-        }
-    }
-
-    pub(super) fn next_commit_input(
-        &mut self,
-        workbench: &workbench::Workbench,
-    ) -> Option<CommitInput> {
-        let editor = self.submitted_commit_editor()?;
-        let CommitEditor::Waiting {
-            buffer: Some(buffer),
-            input,
-        } = editor
-        else {
-            return None;
-        };
-        let ready = workbench.documents.contains(*buffer);
-        if workbench.file_layer() != Some(*buffer) || (ready && input.is_empty()) {
-            *editor = CommitEditor::Inactive;
-            return None;
-        }
-        if !ready && matches!(input.front(), Some(CommitInput::Edit(_))) {
-            return None;
-        }
-        input.pop_front()
+            .find_map(OperationCompletion::input_before_open)
     }
 
     pub(super) fn enqueue(&mut self, action: CommandAction, completion: OperationCompletion) {
-        if matches!(completion, OperationCompletion::FinishFileLayer) {
-            self.cancel_commit_editor();
-        }
         self.queued.push_back(QueuedCommand {
             interaction: self.interaction,
             scope: CommandScope::for_action(&action, &completion),
@@ -563,13 +522,8 @@ impl ClientCommands {
                 true
             }
             ClientActionKind::OpenFileLayer { buffer_id } => {
-                if workbench.open_file_layer(*buffer_id, state) {
-                    if let Some(CommitEditor::Waiting { buffer, .. }) =
-                        self.submitted_commit_editor()
-                    {
-                        *buffer = Some(*buffer_id);
-                    }
-                } else {
+                let input = self.take_accepted_file_input();
+                if !workbench.open_file_layer(*buffer_id, state, input) {
                     self.enqueue(
                         CommandAction::ClosePageDocument {
                             buffer_id: *buffer_id,
@@ -1168,7 +1122,15 @@ impl ClientCommands {
                     Self::apply_unknown(operation, workbench, ui);
                 }
             }
-            OperationResult::Pending => {}
+            OperationResult::Pending => {
+                if let Some(operation) = self.operations.get_mut(&request_id)
+                    && let OperationCompletion::GitCommit { file_request, .. } =
+                        &mut operation.completion
+                    && let FileRequest::AwaitingAcceptance(events) = file_request
+                {
+                    *file_request = FileRequest::Accepted(std::mem::take(events));
+                }
+            }
         }
         Ok(effects)
     }

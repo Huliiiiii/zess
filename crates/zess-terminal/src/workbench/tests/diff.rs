@@ -1320,7 +1320,7 @@ fn open_commit_message(workbench: &mut Workbench, state: &mut SessionSnapshot) {
         definition_supported: false,
         diagnostics: None,
     });
-    assert!(workbench.open_file_layer(9, state));
+    assert!(workbench.open_file_layer(9, state, VecDeque::new()));
     workbench.documents.requests();
     workbench
         .apply_document(

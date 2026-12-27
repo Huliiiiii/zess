@@ -360,7 +360,7 @@ impl Workbench {
     }
 
     fn git_gutter_enabled(&self, pane: DocumentPane) -> bool {
-        self.file_layer() != Some(pane.buffer_id)
+        self.file_layer() != Some(pane)
             && self
                 .editor
                 .catalog()

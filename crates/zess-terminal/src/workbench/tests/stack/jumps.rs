@@ -303,7 +303,7 @@ fn fullscreen_file_blocks_new_and_in_flight_workspace_jumps() {
 
     w.document_location_opened(source, 8, Some(2), 1, &state)
         .unwrap();
-    assert!(w.open_file_layer(source.buffer_id, &state));
+    assert!(w.open_file_layer(source.buffer_id, &state, VecDeque::new()));
     for command in commands {
         assert!(
             w.native(command, Value::Null, &state, &mut effects)

@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use super::*;
 
 mod diff;
@@ -265,7 +267,7 @@ fn reconnecting_returns_to_the_previous_document_when_an_unsaved_file_layer_join
         ..Default::default()
     };
     let previous = workbench.active_pane();
-    assert!(workbench.open_file_layer(8, &state));
+    assert!(workbench.open_file_layer(8, &state, VecDeque::new()));
     workbench.synchronize(&state);
     let saved = workbench.workspace_view(&state);
     assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);

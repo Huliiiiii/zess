@@ -1,20 +1,35 @@
+use std::collections::VecDeque;
+
 use super::*;
+use crossterm::event::Event;
 use zess_protocol::workspace_view::LayerContent;
 
 /// The layout keeps its own document bindings while a temporary editor has focus.
 /// A file requested by a command also has to release the waiting command on close.
-#[derive(Clone, Copy)]
 pub(super) enum Fullscreen {
     Page(DocumentPane),
-    File(DocumentPane),
+    File(FileLayer),
 }
 
 impl Fullscreen {
-    pub(super) const fn pane(self) -> DocumentPane {
+    pub(super) const fn pane(&self) -> DocumentPane {
         match self {
-            Self::Page(pane) | Self::File(pane) => pane,
+            Self::Page(pane) => *pane,
+            Self::File(layer) => layer.pane,
         }
     }
+}
+
+pub(super) struct FileLayer {
+    pub(super) pane: DocumentPane,
+    // Once an edit needs the document, later keys must wait for its mode change.
+    pub(super) waiting_edit: Option<FileEdit>,
+    events: VecDeque<Event>,
+}
+
+pub(crate) enum FileInput {
+    Edit(DocumentPane, FileEdit),
+    Event(Event),
 }
 
 /// The visible owner of a pane. A pending file comparison still displays its document.
@@ -60,7 +75,7 @@ impl Workbench {
     }
 
     pub(super) fn pane_surface(&self, view: u64) -> PaneSurface {
-        if let Some(fullscreen) = self.fullscreen {
+        if let Some(fullscreen) = &self.fullscreen {
             return if fullscreen.pane().view_id == view {
                 PaneSurface::Fullscreen(fullscreen.pane())
             } else {
@@ -100,13 +115,14 @@ impl Workbench {
 
     pub(super) fn active_pane(&self) -> Option<DocumentPane> {
         self.fullscreen
+            .as_ref()
             .map(Fullscreen::pane)
             .or_else(|| self.panes.as_ref().map(DocumentPanes::active))
     }
 
-    pub(crate) const fn file_layer(&self) -> Option<u64> {
-        match self.fullscreen {
-            Some(Fullscreen::File(pane)) => Some(pane.buffer_id),
+    pub(crate) const fn file_layer(&self) -> Option<DocumentPane> {
+        match &self.fullscreen {
+            Some(Fullscreen::File(layer)) => Some(layer.pane),
             Some(Fullscreen::Page(_)) | None => None,
         }
     }
@@ -123,9 +139,16 @@ impl Workbench {
         Ok(())
     }
 
-    pub(crate) fn open_file_layer(&mut self, buffer_id: u64, state: &SessionSnapshot) -> bool {
+    pub(crate) fn open_file_layer(
+        &mut self,
+        buffer_id: u64,
+        state: &SessionSnapshot,
+        events: VecDeque<Event>,
+    ) -> bool {
         if self.fullscreen.is_some() {
-            return self.file_layer() == Some(buffer_id);
+            return self
+                .file_layer()
+                .is_some_and(|pane| pane.buffer_id == buffer_id);
         }
         let Some(previous) = self.active_pane() else {
             return false;
@@ -133,11 +156,45 @@ impl Workbench {
         if self.modal_input_active() || state.prompt.is_some() || !is_document(state, buffer_id) {
             return false;
         }
-        self.show_fullscreen(Fullscreen::File(DocumentPane {
-            buffer_id,
-            ..previous
+        self.show_fullscreen(Fullscreen::File(FileLayer {
+            pane: DocumentPane {
+                buffer_id,
+                ..previous
+            },
+            waiting_edit: None,
+            events,
         }));
         true
+    }
+
+    pub(crate) fn queued_file_input(&mut self) -> Option<&mut VecDeque<Event>> {
+        let Fullscreen::File(layer) = self.fullscreen.as_mut()? else {
+            return None;
+        };
+        if layer.waiting_edit.is_none() && layer.events.is_empty() {
+            return None;
+        }
+        Some(&mut layer.events)
+    }
+
+    pub(crate) fn next_file_input(&mut self) -> Option<FileInput> {
+        let Fullscreen::File(layer) = self.fullscreen.as_mut()? else {
+            return None;
+        };
+        if layer.waiting_edit.is_some() && !self.documents.contains(layer.pane.buffer_id) {
+            return None;
+        }
+        if let Some(edit) = layer.waiting_edit.take() {
+            return Some(FileInput::Edit(layer.pane, edit));
+        }
+        layer.events.pop_front().map(FileInput::Event)
+    }
+
+    pub(crate) fn clear_file_input(&mut self) {
+        if let Some(Fullscreen::File(layer)) = &mut self.fullscreen {
+            layer.waiting_edit = None;
+            layer.events.clear();
+        }
     }
 
     pub(super) fn show_fullscreen(&mut self, fullscreen: Fullscreen) {
@@ -150,14 +207,18 @@ impl Workbench {
     }
 
     pub(crate) fn page_document_closed(&mut self, id: u64) {
-        let Some(fullscreen) = self.fullscreen.filter(|layer| layer.pane().buffer_id == id) else {
+        let Some(fullscreen) = self
+            .fullscreen
+            .as_ref()
+            .filter(|layer| layer.pane().buffer_id == id)
+        else {
             return;
         };
         if matches!(fullscreen, Fullscreen::File(_)) {
             self.editor.reset_input();
         }
-        self.fullscreen = None;
         let view = fullscreen.pane().view_id;
+        self.fullscreen = None;
         self.focus_pane(view);
         if self
             .stack
@@ -242,20 +303,18 @@ impl Workbench {
         match target {
             CloseTarget::Layer(id) => self.close_saved_layer(buffer_id, id, state, effects)?,
             CloseTarget::Fullscreen(view_id) => {
-                if self.fullscreen.map(Fullscreen::pane)
-                    != Some(DocumentPane { buffer_id, view_id })
-                {
+                let pane = DocumentPane { buffer_id, view_id };
+                if self.fullscreen.as_ref().map(Fullscreen::pane) != Some(pane) {
                     return Ok(());
                 }
-                if !force
-                    && self.file_layer() == Some(buffer_id)
-                    && !self.documents.contains(buffer_id)
+                if !force && self.file_layer() == Some(pane) && !self.documents.contains(buffer_id)
                 {
                     effects.push(Effect::Notice(
                         "Wait for the file to load or cancel with :q!".into(),
                     ));
                     return Ok(());
                 }
+                self.clear_file_input();
                 effects.push(Effect::Command(CommandAction::ClosePageDocument {
                     buffer_id,
                     force,

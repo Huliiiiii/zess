@@ -16,7 +16,7 @@ use crate::{
     workbench,
 };
 
-use super::{ClientSession, InputOutcome};
+use super::{ClientSession, InputEvent, InputOutcome};
 
 enum WorkspaceFrame {
     Hidden,
@@ -237,13 +237,17 @@ impl ClientScreen {
 
     pub(super) fn dispatch(
         &mut self,
-        event: Event,
+        input: InputEvent,
         terminal: &impl TerminalIo,
         editing: bool,
         connection: &mut ClientConnection,
         session: &mut ClientSession<impl Clipboard>,
         ui: &mut ClientUiState,
     ) -> Result<InputOutcome> {
+        let (event, replay) = match input {
+            InputEvent::Terminal(event) => (event, false),
+            InputEvent::Replay(event) => (event, true),
+        };
         let new_input = match &event {
             Event::Paste(_) => true,
             Event::Key(key) => key.kind != KeyEventKind::Release,
@@ -300,9 +304,19 @@ impl ClientScreen {
         {
             return Ok(InputOutcome::Continue);
         }
-        let Some(event) = session.commands.defer_commit_input(event) else {
-            return Ok(InputOutcome::Continue);
-        };
+        if !replay {
+            let queued = if session.workbench.file_layer().is_some() {
+                session.workbench.queued_file_input()
+            } else {
+                session.commands.input_before_open()
+            };
+            if let Some(events) = queued {
+                if new_input {
+                    events.push_back(event);
+                }
+                return Ok(InputOutcome::Continue);
+            }
+        }
         if matches!(self.workspace_frame, WorkspaceFrame::Retained(_)) {
             let pointer =
                 matches!(event, Event::Mouse(mouse) if crate::mouse_kind(mouse.kind).is_some());

@@ -8,11 +8,11 @@ use zess_protocol::{ClientMessage, CommandAction};
 use crate::{
     ClientConnection, ClientUiState, Clipboard, ConnectionFactory, EVENT_POLL_INTERVAL,
     RemoteStateCache, SessionMenuLauncher, TerminalIo,
-    client_commands::{ClientCommands, CommitInput, OperationCompletion},
+    client_commands::{ClientCommands, OperationCompletion},
     client_connection::AttachRequest,
     client_detach::{ClientDetach, OfflineExit},
     clipboard_actions::ClipboardActions,
-    workbench::{self, Workbench},
+    workbench::{self, FileInput, Workbench},
     workspace_view::WorkspaceViewSync,
 };
 
@@ -84,27 +84,27 @@ pub(super) fn run_client<C: Clipboard>(
             .statuslines
             .loading_poll_timeout(Instant::now(), EVENT_POLL_INTERVAL);
         let pending = if session.synchronized(&connection) {
-            session.commands.next_commit_input(&session.workbench)
+            session.workbench.next_file_input()
         } else {
             None
         };
         let event = match pending {
-            Some(CommitInput::Edit(edit)) => {
+            Some(FileInput::Edit(pane, edit)) => {
                 let state = &session
                     .remote
                     .as_ref()
                     .expect("a synchronized session has a snapshot")
                     .state;
-                let result = session.workbench.resume_file_edit(edit, state);
+                let result = session.workbench.resume_file_edit(pane, edit, state);
                 session.accept_input(result, true, &mut ui)?;
                 continue;
             }
-            Some(CommitInput::Event(event)) => event,
+            Some(FileInput::Event(event)) => InputEvent::Replay(event),
             None => {
                 let Some(event) = terminal.poll_event(poll_timeout)? else {
                     continue;
                 };
-                event
+                InputEvent::Terminal(event)
             }
         };
         if connection.waiting_for_exit() {
@@ -130,6 +130,11 @@ pub(super) fn run_client<C: Clipboard>(
             InputOutcome::Exit => return Ok(None),
         }
     }
+}
+
+enum InputEvent {
+    Terminal(crossterm::event::Event),
+    Replay(crossterm::event::Event),
 }
 
 enum InputOutcome {
@@ -166,7 +171,8 @@ impl<C: Clipboard> ClientSession<C> {
 
     fn update_page_availability(&mut self, connection: &ClientConnection) {
         if !connection.attached() {
-            self.commands.cancel_commit_editor();
+            self.commands.cancel_file_requests();
+            self.workbench.clear_file_input();
         }
         let synchronized = self.synchronized(connection);
         if self.pages_available != synchronized {
@@ -208,9 +214,6 @@ impl<C: Clipboard> ClientSession<C> {
         }
         while let Some(effect) = self.effects.pop_front() {
             match effect {
-                workbench::Effect::WaitForFile { buffer, edit } => {
-                    self.commands.wait_for_file(buffer, edit);
-                }
                 workbench::Effect::IndexWriteFailed => {
                     if self.commands.cancel_queued_commits() {
                         let status = ui.notice.get_or_insert_default();

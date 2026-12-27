@@ -392,6 +392,7 @@ impl Workbench {
             let layers = self.stack.layers.get(&view);
             let temporary = self
                 .fullscreen
+                .as_ref()
                 .is_some_and(|layer| layer.pane().view_id == view);
             if layers.is_some_and(Vec::is_empty) && !temporary {
                 self.stack.layers.remove(&view);

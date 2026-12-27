@@ -54,6 +54,7 @@ mod stack;
 use stack::{JumpLocation, JumpRestore};
 mod surface;
 use presentation::DocumentHits;
+pub(super) use surface::FileInput;
 use surface::{Fullscreen, PaneSurface, WriteOrQuit};
 
 #[cfg(test)]
@@ -66,10 +67,6 @@ mod tests;
 pub(super) enum Effect {
     Command(CommandAction),
     IndexWriteFailed,
-    WaitForFile {
-        buffer: u64,
-        edit: FileEdit,
-    },
     ReloadDocument {
         buffer_id: u64,
     },
@@ -757,7 +754,7 @@ impl Workbench {
                 .then_some(summary.id)
             })
             .collect::<Vec<_>>();
-        if let Some(layer) = self.fullscreen
+        if let Some(layer) = &self.fullscreen
             && (!documents.contains(&layer.pane().buffer_id)
                 || (matches!(layer, Fullscreen::File(_))
                     && is_workspace_document(state, layer.pane().buffer_id)))
@@ -853,7 +850,7 @@ impl Workbench {
                 })
             });
         self.restore_stacks(saved, state);
-        if let Some(layer) = self.fullscreen {
+        if let Some(layer) = &self.fullscreen {
             let pane = layer.pane();
             self.documents.open(pane.buffer_id);
             if let Some(position) = &saved.page_document_position {
@@ -906,6 +903,7 @@ impl Workbench {
                 Some(LayerContent::Page(_))
             ) || self
                 .fullscreen
+                .as_ref()
                 .is_some_and(|layer| layer.pane().view_id == view_id);
             workspace.suspended = covered;
             workspace.modified_models = workspace
@@ -938,7 +936,7 @@ impl Workbench {
             ..Default::default()
         };
         self.snapshot_stacks(&mut saved);
-        if let Some(layer) = self.fullscreen
+        if let Some(layer) = &self.fullscreen
             && let Some(panes) = &mut saved.text_panes
         {
             let pane = layer.pane();
@@ -993,6 +991,7 @@ impl Workbench {
             .is_some_and(|panes| panes.panes().iter().any(|pane| pane.buffer_id == buffer_id))
             || self
                 .fullscreen
+                .as_ref()
                 .is_some_and(|layer| layer.pane().buffer_id == buffer_id);
         let discard = !in_use
             && state.buffers.iter().any(|buffer| {
@@ -1034,6 +1033,7 @@ impl Workbench {
         };
         if self
             .fullscreen
+            .as_ref()
             .is_some_and(|layer| layer.pane().view_id == view_id)
         {
             return self.discard_unused_scratch(buffer_id, previous.buffer_id, state);
@@ -1176,7 +1176,7 @@ impl Workbench {
         {
             return Some(notice);
         }
-        let layer = self.fullscreen?.pane();
+        let layer = self.fullscreen.as_ref()?.pane();
         let modified = self.documents.modified(layer.buffer_id).unwrap_or_else(|| {
             state
                 .buffers
@@ -1312,7 +1312,7 @@ impl Workbench {
     ) -> Result<Vec<Effect>> {
         let loading_file = self
             .file_layer()
-            .filter(|&id| self.documents.is_waiting_for_document(id));
+            .filter(|pane| self.documents.is_waiting_for_document(pane.buffer_id));
         let DocumentUpdate {
             notice,
             error,
@@ -1326,14 +1326,17 @@ impl Workbench {
         }
         let mut effects = notice.map(Effect::Notice).into_iter().collect::<Vec<_>>();
         effects.extend(error.map(Effect::Error));
-        if let Some(buffer_id) = loading_file
-            && !self.documents.contains(buffer_id)
-            && !self.documents.is_waiting_for_document(buffer_id)
+        if let Some(pane) = loading_file
+            && !self.documents.contains(pane.buffer_id)
+            && !self.documents.is_waiting_for_document(pane.buffer_id)
         {
-            effects.push(Effect::Command(CommandAction::ClosePageDocument {
-                buffer_id,
-                force: true,
-            }));
+            self.close_document(
+                pane.buffer_id,
+                CloseTarget::Fullscreen(pane.view_id),
+                true,
+                state,
+                &mut effects,
+            )?;
         }
         if let Some(staged) = staged {
             self.advance_document_stage(staged.buffer_id, staged.advance_view, state);

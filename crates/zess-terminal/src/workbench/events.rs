@@ -111,12 +111,11 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
         let DocumentPane { buffer_id, view_id } = pane;
-        if self.file_layer() == Some(buffer_id) && self.documents.is_waiting_for_document(buffer_id)
+        if let Some(Fullscreen::File(layer)) = &mut self.fullscreen
+            && layer.pane == pane
+            && self.documents.is_waiting_for_document(buffer_id)
         {
-            effects.push(Effect::WaitForFile {
-                buffer: buffer_id,
-                edit,
-            });
+            layer.waiting_edit = Some(edit);
             return Ok(());
         }
         let effect = match edit {
@@ -136,14 +135,13 @@ impl Workbench {
 
     pub(crate) fn resume_file_edit(
         &mut self,
+        pane: DocumentPane,
         edit: FileEdit,
         state: &SessionSnapshot,
     ) -> Result<Vec<Effect>> {
         self.with_editor_events(state, None, |this| {
             let mut effects = Vec::new();
-            if let Some(pane) = this.active_document(state) {
-                this.apply_file_edit(pane, edit, &mut effects)?;
-            }
+            this.apply_file_edit(pane, edit, &mut effects)?;
             Ok(effects)
         })
     }

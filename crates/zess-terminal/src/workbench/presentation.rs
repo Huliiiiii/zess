@@ -225,7 +225,7 @@ impl Workbench {
         &self,
         state: &SessionSnapshot,
     ) -> Option<DocumentPane> {
-        let pane = self.fullscreen?.pane();
+        let pane = self.fullscreen.as_ref()?.pane();
         (self.statuslines.document_loading_deferred(pane)
             && !self.modal_input_active()
             && state.prompt.is_none())
