@@ -752,6 +752,13 @@ impl Workbench {
         let keys = self.key_context(state);
         self.editor
             .render(frame, &keys.context(self.command_buffer_kind(state)));
+        if let Some(deadline) = self.editor.preview_loading_deadline()
+            && self.statuslines.show_loading_at(deadline)
+        {
+            frame.cursor = None;
+            frame.prompt.clear();
+            frame.status = "Preparing preview…".into();
+        }
     }
 
     pub(super) fn mouse_text(

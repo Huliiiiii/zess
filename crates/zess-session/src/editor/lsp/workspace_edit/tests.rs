@@ -6,7 +6,7 @@ use std::{
 use serde_json::{Value, json};
 use zess_protocol::document::{DocumentChange, DocumentHistoryAction};
 use zess_protocol::{
-    CommandOutcome,
+    CodeActionSelection, CommandOutcome,
     ProjectHistoryDirection::{Redo, Undo},
     ProjectTransaction,
 };
@@ -158,6 +158,87 @@ fn stale_unversioned_changes_do_not_publish_any_document() {
             .workspace_document_at(&session.document_path(&second))
             .is_none()
     );
+}
+
+fn check_preview_after_unpublished_write(
+    disk: &str,
+    expected_first: &str,
+    expected_second: Option<&str>,
+) {
+    let fixture = Fixture::new();
+    let first = fixture.write("first.txt", "abc");
+    let second = fixture.write("second.txt", "xyz");
+    let mut session = fixture.session(std::slice::from_ref(&first));
+    let shared = session.load_file(&first).unwrap();
+    let second = session.document_path(&second);
+    let mut observer = session.services.borrow_mut().observe_file(&second).unwrap();
+    // OpenFile publishes an initial refresh when registration completes.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !observer.changed() {
+        assert!(Instant::now() < deadline);
+        session.services.borrow_mut().poll_changes().unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    observer.acknowledge();
+
+    let mut preview = PendingPreview::new(start(
+        &session,
+        json!({
+            "changes": {
+                (Url::from_file_path(&first).unwrap().to_string()): [replace(0, 1, "A")],
+                (Url::from_file_path(&second).unwrap().to_string()): [replace(0, 1, "X")]
+            }
+        }),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (prepared, _) = loop {
+        if let Some(result) = preview.try_prepare(&session) {
+            break result.unwrap();
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    };
+    // Keep both notifications within one unpublished refresh, regardless of wall time.
+    let mut write_and_wait = |text: &str| {
+        let before = observer.notification_count();
+        fs::write(&second, text).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while observer.notification_count() == before {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!observer.changed());
+    };
+    write_and_wait("xyz");
+    let pending = prepared.select(&session, CodeActionSelection::All).unwrap();
+    let Stage::Revalidating(result_rx) = pending.0 else {
+        panic!("confirmation should revalidate unopened targets");
+    };
+
+    // Hold the completed disk reads until the session observes a later write.
+    let edits = result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    write_and_wait(disk);
+    let (edits_tx, edits_rx) = mpsc::channel();
+    edits_tx.send(Ok(edits)).unwrap();
+    let pending = PendingEdit(Stage::Revalidating(edits_rx));
+    let result = finish(pending, &mut session);
+    assert_eq!(result.is_ok(), expected_second.is_some(), "{result:?}");
+    assert_eq!(session.document(shared).unwrap().text(), expected_first);
+    let opened = session
+        .workspace_document_at(&second)
+        .map(|id| session.document(id).unwrap().text());
+    assert_eq!(opened.as_deref(), expected_second);
+    assert_eq!(fs::read_to_string(first).unwrap(), "abc");
+    assert_eq!(fs::read_to_string(second).unwrap(), disk);
+}
+
+#[test]
+fn a_disk_change_observed_after_revalidation_blocks_the_entire_preview() {
+    check_preview_after_unpublished_write("own", "abc", None);
+    check_preview_after_unpublished_write("xyz", "Abc", Some("Xyz"));
 }
 
 #[test]

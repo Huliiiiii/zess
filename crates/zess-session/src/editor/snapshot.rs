@@ -543,6 +543,11 @@ impl Session {
                 direction,
             } => self.apply_project_history(*transaction, *direction),
             CommandAction::ApplyCodeAction { menu, index } => self.apply_code_action(*menu, *index),
+            CommandAction::ApplyCodeActionPreview {
+                menu,
+                preview,
+                selection,
+            } => self.apply_code_action_preview(*menu, *preview, selection),
             CommandAction::GotoDefinition {
                 buffer_id,
                 row,

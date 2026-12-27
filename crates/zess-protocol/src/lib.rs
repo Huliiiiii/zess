@@ -21,7 +21,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -333,6 +333,45 @@ pub struct CodeActionMenu {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeActionMenuId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CodeActionPreviewId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CodeActionChangeId(pub usize);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeActionSelection {
+    All,
+    Selected(Vec<CodeActionChangeId>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeActionPreview {
+    pub files: Vec<CodeActionPreviewFile>,
+    /// The command runs after applying all changes. Partial application is unavailable.
+    pub command: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeActionPreviewFile {
+    pub path: String,
+    pub modified_before_edit: bool,
+    pub changes: Vec<CodeActionChange>,
+}
+
+/// Line numbers are zero-based and point at the change. Text retains its line endings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeActionChange {
+    pub id: CodeActionChangeId,
+    pub original_line: usize,
+    pub modified_line: usize,
+    pub context_before: String,
+    pub removed: String,
+    pub added: String,
+    pub context_after: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CodeActionItem {
@@ -817,6 +856,11 @@ pub enum CommandAction {
         menu: CodeActionMenuId,
         index: usize,
     },
+    ApplyCodeActionPreview {
+        menu: CodeActionMenuId,
+        preview: CodeActionPreviewId,
+        selection: CodeActionSelection,
+    },
     DiscardScratch {
         buffer_id: u64,
         replacement: u64,
@@ -942,6 +986,15 @@ pub enum ClientMessage {
     DismissCodeActions {
         menu: CodeActionMenuId,
     },
+    PreviewCodeAction {
+        menu: CodeActionMenuId,
+        index: usize,
+        preview: CodeActionPreviewId,
+    },
+    CancelCodeActionPreview {
+        menu: CodeActionMenuId,
+        preview: CodeActionPreviewId,
+    },
     InlayHints {
         view_id: u64,
         /// None cancels the outstanding request for this view.
@@ -1050,6 +1103,11 @@ pub enum ServerMessage {
     CodeActions {
         id: CodeActionRequestId,
         result: Result<CodeActionMenu, zess_error::ErrorReport>,
+    },
+    CodeActionPreview {
+        menu: CodeActionMenuId,
+        preview: CodeActionPreviewId,
+        result: Result<CodeActionPreview, zess_error::ErrorReport>,
     },
     RefreshCodeActions {
         buffer_id: u64,

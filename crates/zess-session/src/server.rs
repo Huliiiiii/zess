@@ -1156,6 +1156,16 @@ impl SessionServer {
             ClientMessage::DismissCodeActions { menu } => {
                 self.session.dismiss_code_actions(menu);
             }
+            ClientMessage::PreviewCodeAction {
+                menu,
+                index,
+                preview,
+            } => {
+                self.session.preview_code_action(menu, index, preview);
+            }
+            ClientMessage::CancelCodeActionPreview { menu, preview } => {
+                self.session.cancel_code_action_preview(menu, preview);
+            }
             ClientMessage::InlayHints { view_id, request } => {
                 self.session.request_inlay_hints(view_id, request);
             }

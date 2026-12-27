@@ -114,6 +114,19 @@ native_commands!(PreviewCommand, PREVIEW_COMMANDS, {
     Return => ("preview.return", "Return from preview to its browser"),
 });
 
+native_commands!(CodeActionCommand, CODE_ACTION_COMMANDS, {
+    Preview => ("code-action.preview", "Preview the selected code action"),
+    Back => ("code-action.back", "Return to the code action list"),
+    Apply => ("code-action.apply", "Apply the selected changes"),
+    PreviousChange => ("code-action.previous-change", "Go to the previous change"),
+    NextChange => ("code-action.next-change", "Go to the next change"),
+    PageUp => ("code-action.page-up", "Scroll up one page"),
+    PageDown => ("code-action.page-down", "Scroll down one page"),
+    ToggleChange => ("code-action.toggle-change", "Toggle the current change"),
+    ToggleFile => ("code-action.toggle-file", "Toggle all changes in this file"),
+    ToggleAll => ("code-action.toggle-all", "Toggle all changes"),
+});
+
 native_commands!(PromptCommand, PROMPT_COMMANDS, {
     InsertText => ("prompt.insert-text", "Insert text at the prompt cursor"),
     Submit => ("prompt.submit", "Submit prompt"),
@@ -195,6 +208,7 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
                 .iter()
                 .chain(HELP_COMMANDS)
                 .chain(PREVIEW_COMMANDS)
+                .chain(CODE_ACTION_COMMANDS)
                 .chain(PROMPT_COMMANDS)
                 .chain(TEXT_COMMANDS)
                 .copied(),
@@ -223,6 +237,7 @@ pub(super) enum NativeAction {
     Data(DataCommand),
     Help(HelpCommand),
     Preview(PreviewCommand),
+    CodeAction(CodeActionCommand),
     DiffSelection(DiffSelectionCommand),
     Diagnostic(DiagnosticDirection),
     SourceCopy(SourceCopyCommand),
@@ -262,6 +277,9 @@ impl NativeAction {
         }
         if let Some(command) = PreviewCommand::parse(name) {
             return Ok(Self::Preview(command));
+        }
+        if let Some(command) = CodeActionCommand::parse(name) {
+            return Ok(Self::CodeAction(command));
         }
         if let Some(direction) = DiagnosticDirection::from_command(name) {
             return Ok(Self::Diagnostic(direction));
@@ -342,11 +360,17 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
         NativeAction::Prompt(PromptCommand::Submit | PromptCommand::Cancel) => {
             &["global", zess_plugin::CONFIRMATION_KEY_SCOPE]
         }
+        NativeAction::CodeAction(CodeActionCommand::Preview) => &["lsp-code-action-picker"],
+        NativeAction::CodeAction(CodeActionCommand::Back) => &["lsp-code-action-preview"],
+        NativeAction::CodeAction(
+            CodeActionCommand::ToggleChange
+            | CodeActionCommand::ToggleFile
+            | CodeActionCommand::ToggleAll,
+        ) => &["lsp-code-action-preview-select"],
+        NativeAction::CodeAction(_) => &["lsp-code-action-preview-ready"],
+        NativeAction::Editor(EditorCommand::Help) => &["global", "lsp-code-action-preview"],
         NativeAction::Editor(
-            EditorCommand::Quit
-            | EditorCommand::Help
-            | EditorCommand::CommandPrompt
-            | EditorCommand::KeySequenceCancel,
+            EditorCommand::Quit | EditorCommand::CommandPrompt | EditorCommand::KeySequenceCancel,
         )
         | NativeAction::Prompt(_) => &["global"],
         NativeAction::Stack
@@ -421,6 +445,7 @@ impl Session {
         argument: &Value,
     ) -> Result<()> {
         match action {
+            NativeAction::CodeAction(_) => bail!("code action previews require a terminal client"),
             NativeAction::ProjectEdits => {
                 bail!("project edit navigation requires a terminal client")
             }

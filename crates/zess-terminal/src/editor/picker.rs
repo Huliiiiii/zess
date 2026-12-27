@@ -6,7 +6,7 @@ use zess_filter::{Case, CompileError, Filter, Query, QueryKind};
 use zess_plugin::command_menu::CompletionDirection;
 use zess_ui::{Frame, MouseEvent, MouseKind, SELECTION_STYLE, fit_matches};
 
-use super::PromptEvent;
+use super::{Bindings, PromptEvent, code_actions::Preview};
 use crate::terminal_frame::sanitize;
 
 pub(crate) struct PickerItem {
@@ -51,6 +51,7 @@ pub(super) struct Picker {
     title: String,
     items: Vec<PickerItem>,
     pub(super) kind: QueryKind,
+    pub(super) preview: Preview,
     matches: Vec<usize>,
     selected: usize,
     scroll: Option<usize>,
@@ -63,6 +64,7 @@ impl Picker {
             matches: Self::matching_indices(&items, &Filter::default()),
             items,
             kind: QueryKind::Plain,
+            preview: Preview::Closed,
             selected: 0,
             scroll: None,
         }
@@ -78,6 +80,10 @@ impl Picker {
 
     pub(super) fn selection(&self) -> Option<usize> {
         self.matches.get(self.selected).copied()
+    }
+
+    pub(super) fn selected_item(&self) -> Option<&PickerItem> {
+        self.items.get(self.selection()?)
     }
 
     pub(super) fn filter(&mut self, text: &str) -> Result<(), CompileError> {
@@ -147,7 +153,7 @@ impl Picker {
         height: u16,
         scroll_lines: usize,
     ) -> Option<PromptEvent> {
-        if event.column >= width || event.row >= height.saturating_sub(1) {
+        if self.preview.active() || event.column >= width || event.row >= height.saturating_sub(1) {
             return None;
         }
         let layout = self.layout(width, height);
@@ -183,7 +189,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn render(&self, frame: &mut Frame) {
+    pub(super) fn render(&self, frame: &mut Frame, bindings: &Bindings) {
         let layout = self.layout(frame.width, frame.height);
         let width = usize::from(frame.width);
         let rows = &layout.rows[layout.visible];
@@ -195,11 +201,16 @@ impl Picker {
                 self.selected + 1
             };
             let count = format!("{current}/{}", self.matches.len());
-            let heading = if width >= self.title.width() + count.width() + 2 {
-                format!("{}  {count}", self.title)
-            } else {
-                count
-            };
+            let mut hints = self.hints(bindings);
+            let first = hints.iter().find(|hint| hint.width() <= width);
+            let summary_width = count.width() + first.map_or(0, |hint| hint.width() + 1);
+            if summary_width <= width {
+                hints.insert(0, count);
+                if self.title.width() + 1 + summary_width <= width {
+                    hints.insert(0, self.title.clone());
+                }
+            }
+            let heading = fit_hints(&hints, width);
             body[0].spans = fit_matches(&heading, "ui.heading", width, &[]);
             body = &mut body[1..];
         }
@@ -218,6 +229,23 @@ impl Picker {
             };
         }
     }
+}
+
+pub(super) fn fit_hints(hints: &[String], mut remaining: usize) -> String {
+    let mut visible = Vec::new();
+    for hint in hints {
+        let cells = hint.width() + usize::from(!visible.is_empty());
+        if cells <= remaining {
+            remaining -= cells;
+            visible.push(hint.as_str());
+        }
+    }
+    let gap = if remaining >= visible.len().saturating_sub(1) {
+        "  "
+    } else {
+        " "
+    };
+    visible.join(gap)
 }
 
 struct Layout {

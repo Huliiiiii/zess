@@ -67,6 +67,18 @@ impl<C: Clipboard> ClientSession<C> {
                         self.code_actions.receive(id, result, active)?;
                     }
                 }
+                ServerMessage::CodeActionPreview {
+                    menu,
+                    preview,
+                    result,
+                } => {
+                    ui.dirty |= self.code_actions.receive_preview(
+                        &mut self.workbench,
+                        menu,
+                        preview,
+                        result,
+                    );
+                }
                 ServerMessage::RefreshCodeActions { buffer_id } => {
                     if let Some(active) = connection.attached_mut() {
                         self.code_actions.refresh(buffer_id, active)?;

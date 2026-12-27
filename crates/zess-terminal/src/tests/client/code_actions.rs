@@ -1,3 +1,5 @@
+mod preview;
+
 use super::*;
 use zess_protocol::{
     CODE_ACTION_COMMAND, CODE_ACTION_KEY_SCOPE, CodeActionItem, CodeActionMenu, CodeActionMenuId,
@@ -27,7 +29,6 @@ fn session() -> ServerMessage {
             &["space", "a"],
             CODE_ACTION_COMMAND,
         ),
-        ("global", "prompt", &["?"], "help"),
         ("help", "normal", &["q"], "help.close"),
         ("global", "normal", &["space", "/"], "workspace.search.open"),
         ("global", "prompt", &["Down"], "prompt.complete-down"),
@@ -41,6 +42,17 @@ fn session() -> ServerMessage {
             CommandImplementation::Native,
         );
         registry.binding(scope, mode, keys, command);
+    }
+    preview::bind_keys(&mut registry);
+    let help_scopes = ["global", "lsp-code-action-preview"];
+    registry.register_action(
+        "help",
+        "",
+        zess_plugin::CommandScope::focused(&help_scopes),
+        CommandImplementation::Native,
+    );
+    for scope in help_scopes {
+        registry.binding(scope, "prompt", &["?"], "help");
     }
     registry.register_action(
         "commit",

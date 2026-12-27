@@ -24,6 +24,8 @@ use zess_ui::{CursorShape, Frame, MouseEvent, MouseKind};
 
 use crate::terminal_frame::{clip_to_width, sanitize};
 
+mod action_preview;
+mod code_actions;
 pub(crate) mod filter;
 mod help;
 mod picker;
@@ -345,18 +347,23 @@ impl Prompt {
         ))
     }
 
-    fn render(&self, catalog: &BindingCatalog, frame: &mut Frame) {
+    fn render(&self, bindings: &Bindings, frame: &mut Frame) {
         frame
             .rows
             .resize_with(frame.height.saturating_sub(1).into(), Default::default);
         let (label, query) = match &self.kind {
             PromptKind::Command => {
-                self.grid(catalog, frame.width, frame.height)
+                self.grid(&bindings.catalog, frame.width, frame.height)
                     .render(&mut frame.rows, frame.width.into());
                 (":", None)
             }
             PromptKind::Picker(picker) => {
-                picker.render(frame);
+                if let code_actions::Preview::Ready(_, preview) = &picker.preview {
+                    let hints = picker::fit_hints(&picker.hints(bindings), frame.width.into());
+                    preview.render(frame, self.error.as_deref().unwrap_or(&hints));
+                    return;
+                }
+                picker.render(frame, bindings);
                 ("filter", Some(&picker.kind))
             }
             PromptKind::HelpFilter { kind: query, .. } => ("filter", Some(query)),
@@ -399,6 +406,25 @@ struct Bindings {
     git_options: GitLayoutOptions,
     catalog: BindingCatalog,
     keymap: Keymap,
+}
+
+impl Bindings {
+    fn command_key(
+        &self,
+        keys: &[zess_plugin::ResolvedBinding<'_>],
+        context: CommandContext<'_>,
+        command: &str,
+    ) -> Option<String> {
+        keys.iter()
+            .filter(|binding| {
+                self.catalog
+                    .commands
+                    .resolve(binding.command)
+                    .is_some_and(|info| info.id == command && info.available_in(context))
+            })
+            .min_by_key(|binding| binding.keys.len())
+            .map(|binding| binding.keys.join(" "))
+    }
 }
 
 struct OpenHelp {
@@ -451,7 +477,8 @@ fn key_context<'a>(
     mode: ModeId,
 ) -> (Cow<'a, [KeyScopeId]>, ModeId) {
     match prompt.map(|prompt| &prompt.kind) {
-        Some(PromptKind::Command | PromptKind::Picker(_) | PromptKind::HelpFilter { .. }) => (
+        Some(PromptKind::Picker(picker)) => (Cow::Owned(picker.scopes(identities)), ModeId::PROMPT),
+        Some(PromptKind::Command | PromptKind::HelpFilter { .. }) => (
             Cow::Owned(vec![identities.intern_scope("global")]),
             ModeId::PROMPT,
         ),
@@ -547,6 +574,7 @@ pub(super) struct ClientEditor {
     surface: CommandSurface,
     bindings: Option<Bindings>,
     prompt: Option<Prompt>,
+    next_preview_id: u64,
     pending_theme: Option<(u64, String)>,
     help: Option<OpenHelp>,
     prefix: KeyPrefix,
@@ -629,27 +657,16 @@ impl ClientEditor {
         if self.prompt_active() || self.help_focused() || !self.prefix.keys.is_empty() {
             return None;
         }
-        let Bindings {
-            catalog, keymap, ..
-        } = self.bindings.as_ref()?;
+        let bindings = self.bindings.as_ref()?;
+        let keys = bindings
+            .keymap
+            .effective_bindings_ids(context.scopes, context.mode);
         let context_for_command = CommandContext {
             surface: self.surface,
             scopes: context.scopes,
             buffer_kind: context.command_buffer_kind,
         };
-        keymap
-            .effective_bindings_ids(context.scopes, context.mode)
-            .into_iter()
-            .filter(|binding| {
-                catalog
-                    .commands
-                    .resolve(binding.command)
-                    .is_some_and(|info| {
-                        info.id == command && info.available_in(context_for_command)
-                    })
-            })
-            .min_by_key(|binding| binding.keys.len())
-            .map(|binding| binding.keys.join(" "))
+        bindings.command_key(&keys, context_for_command, command)
     }
 
     pub(super) const fn prompt_active(&self) -> bool {
@@ -880,6 +897,9 @@ impl ClientEditor {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> bool {
+        if self.preview_active() {
+            return true;
+        }
         let Some(prompt) = &mut self.prompt else {
             return self.help_focused();
         };
@@ -994,6 +1014,9 @@ impl ClientEditor {
     }
 
     fn unbound_key(&mut self, key: &str) -> ClientInput {
+        if self.preview_active() {
+            return ClientInput::Consumed;
+        }
         if let Some(prompt) = &mut self.prompt {
             let text = if key == "space" { " " } else { key };
             if text.chars().count() == 1 && !text.contains(['\n', '\r']) {
@@ -1071,6 +1094,22 @@ impl ClientEditor {
         if native == Some("help") {
             self.open_help(&context);
             return Ok(ClientInput::Consumed);
+        }
+        if let Some(Prompt {
+            kind: PromptKind::Picker(picker),
+            error,
+            ..
+        }) = &mut self.prompt
+            && (picker.preview.active() || native == Some("code-action.preview"))
+        {
+            return code_actions::preview_command(
+                picker,
+                error,
+                &mut self.next_preview_id,
+                native,
+                width,
+                height,
+            );
         }
         if let Some(command) = native
             && OpenHelp::dispatch(&mut self.help, &mut self.prompt, command, height)
@@ -1169,9 +1208,11 @@ impl ClientEditor {
     }
 
     pub(super) fn render(&self, frame: &mut Frame, context: &KeyContext<'_>) {
-        let Some(Bindings {
-            catalog, keymap, ..
-        }) = &self.bindings
+        let Some(
+            bindings @ Bindings {
+                catalog, keymap, ..
+            },
+        ) = &self.bindings
         else {
             return;
         };
@@ -1183,7 +1224,7 @@ impl ClientEditor {
             help.page.render(frame, editing);
         }
         if let Some(prompt) = &self.prompt {
-            prompt.render(catalog, frame);
+            prompt.render(bindings, frame);
         } else if !self.prefix.keys.is_empty() {
             let (scopes, mode) = key_context(
                 &self.identities,

@@ -26,10 +26,21 @@ impl FileWatch {
         })
     }
 
-    fn poll(&mut self, text: &mut TextBuffer, services: &mut NativeServices) -> Result<bool> {
+    pub(super) fn notification_count(&self) -> u64 {
+        self.observation.notification_count()
+    }
+
+    pub(super) fn take_change(&mut self) -> bool {
         let observed = self.observation.changed();
         if observed {
             self.observation.acknowledge();
+        }
+        observed
+    }
+
+    fn poll(&mut self, text: &mut TextBuffer, services: &mut NativeServices) -> Result<bool> {
+        let observed = self.take_change();
+        if observed {
             self.reload = Reload::Pending;
         }
 

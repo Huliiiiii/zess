@@ -1,3 +1,5 @@
+mod preview;
+
 use super::*;
 use zess_protocol::{
     CodeActionItem, CodeActionMenuId, CodeActionRequest, CodeActionRequestId,

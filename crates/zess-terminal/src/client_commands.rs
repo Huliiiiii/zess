@@ -236,7 +236,10 @@ impl CommandScope {
                     },
                 }
             }
-            CommandAction::ApplyCodeAction { menu, .. } => CommandScope::WorkspaceEdit(Some(*menu)),
+            CommandAction::ApplyCodeAction { menu, .. }
+            | CommandAction::ApplyCodeActionPreview { menu, .. } => {
+                CommandScope::WorkspaceEdit(Some(*menu))
+            }
             CommandAction::ProjectHistory { .. } => CommandScope::WorkspaceEdit(None),
             CommandAction::ClientExit { .. }
             | CommandAction::ForceClientExit { .. }

@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use zess_error::ErrorReport;
 use zess_protocol::{
-    ClientMessage, CodeActionMenu, CodeActionRequest, CodeActionRequestId, SessionStatus,
+    ClientMessage, CodeActionMenu, CodeActionMenuId, CodeActionPreview, CodeActionPreviewId,
+    CodeActionRequest, CodeActionRequestId, SessionStatus,
 };
 
 use crate::{
@@ -51,12 +52,14 @@ pub(super) struct CodeActions {
     next_id: u64,
     lookup: Option<Lookup>,
     opening: Option<(CodeActionQuery, Feedback)>,
+    sent_preview: Option<(CodeActionMenuId, CodeActionPreviewId)>,
 }
 
 impl CodeActions {
     pub(super) fn disconnect(&mut self) {
         self.lookup = None;
         self.opening = None;
+        self.sent_preview = None;
     }
 
     pub(super) fn open(&mut self, query: CodeActionQuery, now: Instant) {
@@ -104,6 +107,69 @@ impl CodeActions {
         Ok(())
     }
 
+    pub(super) fn receive_preview(
+        &mut self,
+        workbench: &mut Workbench,
+        menu: CodeActionMenuId,
+        preview: CodeActionPreviewId,
+        result: Result<CodeActionPreview, ErrorReport>,
+    ) -> bool {
+        if self.sent_preview != Some((menu, preview)) || workbench.code_action_menu() != Some(menu)
+        {
+            return false;
+        }
+        let failed = result.is_err();
+        let accepted = workbench.editor.receive_preview(preview, result);
+        if accepted && failed {
+            self.sent_preview = None;
+        }
+        accepted
+    }
+
+    fn synchronize_preview(
+        &mut self,
+        active: &mut Connection,
+        workbench: &mut Workbench,
+        ui: &mut ClientUiState,
+    ) -> Result<()> {
+        let menu = workbench.code_action_menu();
+        let requested = workbench.editor.requested_preview();
+        if let Some((previous, preview)) = self.sent_preview {
+            if menu == Some(previous) {
+                if requested.is_some_and(|(id, _)| id == preview) {
+                    return Ok(());
+                }
+                active.send(&ClientMessage::CancelCodeActionPreview {
+                    menu: previous,
+                    preview,
+                })?;
+            }
+            // Closing the picker transfers the menu to the apply or dismiss path.
+            self.sent_preview = None;
+        }
+        let (Some(menu), Some((preview, index))) = (menu, requested) else {
+            return Ok(());
+        };
+        if !workbench.documents.workspace_command_ready() {
+            if workbench.documents.has_closed_edits()
+                || workbench.documents.conflict_notice().is_some()
+            {
+                let error = ErrorReport::message(
+                    "Resolve pending document conflicts before previewing changes",
+                );
+                ui.dirty |= workbench.editor.receive_preview(preview, Err(error));
+            }
+            return Ok(());
+        }
+        active.send(&ClientMessage::PreviewCodeAction {
+            menu,
+            index,
+            preview,
+        })?;
+        self.sent_preview = Some((menu, preview));
+        Ok(())
+    }
+
     pub(super) fn synchronize(
         &mut self,
         target: Option<CodeActionQuery>,
@@ -112,6 +178,7 @@ impl CodeActions {
         workbench: &mut Workbench,
         ui: &mut ClientUiState,
     ) -> Result<()> {
+        self.synchronize_preview(active, workbench, ui)?;
         let version = target.as_ref().and_then(|query| {
             workbench
                 .documents
