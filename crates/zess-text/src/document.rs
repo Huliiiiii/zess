@@ -4,7 +4,7 @@ use helix_core::{
     line_ending::auto_detect_line_ending,
 };
 use zess_protocol::{
-    TextRange,
+    ProjectHistoryDirection, TextRange,
     document::{DocumentChange, DocumentHistoryAction, DocumentOrigin, DocumentSelection},
 };
 use zess_ui::ScrollMode;
@@ -12,6 +12,7 @@ use zess_ui::ScrollMode;
 use super::{EditGroup, EditOwner, EditTransaction, TextBuffer, TextMode};
 
 mod history;
+pub use history::ProjectRevision;
 #[cfg(test)]
 mod tests;
 
@@ -192,8 +193,27 @@ impl TextBuffer {
             .map_or_else(|| Selection::point(0), |(_, view)| view.selection.clone())
     }
 
-    fn apply_document_transaction(&mut self, transaction: Transaction, selection: Selection) {
+    /// Commits one undoable revision, closing any pending edit group first.
+    /// Returns the parent revision after closing that group, or None for an empty edit.
+    /// The transaction must be built against this writable document's current contents.
+    pub fn commit_document_transaction(&mut self, transaction: Transaction) -> Option<usize> {
+        assert!(
+            !self.readonly,
+            "a document transaction requires a writable buffer"
+        );
+        if transaction.changes().is_empty() {
+            return None;
+        }
+        Some(self.apply_document_transaction(transaction, self.document_selection()))
+    }
+
+    fn apply_document_transaction(
+        &mut self,
+        transaction: Transaction,
+        selection: Selection,
+    ) -> usize {
         self.commit_group();
+        let parent = self.history_revision();
         let original = State {
             doc: self.rope.clone(),
             selection,
@@ -207,8 +227,8 @@ impl TextBuffer {
                 after: selection_state(&mapped),
             }));
         }
-        self.history
-            .commit_revision(&transaction.with_selection(mapped), &original);
+        self.commit_revision(&transaction.with_selection(mapped), &original);
+        parent
     }
 
     /// Applies a single remote revision and maps every attached view through it.
@@ -268,22 +288,33 @@ impl TextBuffer {
                     unreachable!()
                 };
                 group.original.selection = original_selection;
-                self.history.commit_revision(
+                self.commit_revision(
                     &group.transaction.with_selection(selection),
                     &group.original,
                 );
                 self.document_version += 1;
             }
             DocumentHistoryAction::Undo => {
+                self.move_history(ProjectHistoryDirection::Undo)?;
+            }
+            DocumentHistoryAction::Redo => {
+                self.move_history(ProjectHistoryDirection::Redo)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn move_history(&mut self, direction: ProjectHistoryDirection) -> Result<Transaction> {
+        let transaction = match direction {
+            ProjectHistoryDirection::Undo => {
                 ensure!(
                     !self.history.at_root() || self.has_pending_history(),
                     "document history has no matching revision"
                 );
                 self.commit_group();
-                let transaction = self.history.undo().unwrap().clone();
-                self.apply_without_history(None, &transaction, None);
+                self.history.undo().unwrap().clone()
             }
-            DocumentHistoryAction::Redo => {
+            ProjectHistoryDirection::Redo => {
                 ensure!(
                     !self.has_pending_history(),
                     "document history has no matching revision"
@@ -294,10 +325,11 @@ impl TextBuffer {
                     .cloned()
                     .context("document history has no matching revision")?;
                 self.commit_group();
-                self.apply_without_history(None, &transaction, None);
+                transaction
             }
-        }
-        Ok(())
+        };
+        self.apply_without_history(None, &transaction, None);
+        Ok(transaction)
     }
 
     pub(super) fn replace_contents(&mut self, contents: &str, selection: Selection) {

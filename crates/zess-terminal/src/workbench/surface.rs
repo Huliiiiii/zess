@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use super::*;
-use crossterm::event::Event;
+use crate::{ReceivedInput, client_commands::DeferredInput};
 use zess_protocol::workspace_view::LayerContent;
 
 /// The layout keeps its own document bindings while a temporary editor has focus.
@@ -24,12 +24,7 @@ pub(super) struct FileLayer {
     pub(super) pane: DocumentPane,
     // Once an edit needs the document, later keys must wait for its mode change.
     pub(super) waiting_edit: Option<FileEdit>,
-    events: VecDeque<Event>,
-}
-
-pub(crate) enum FileInput {
-    Edit(DocumentPane, FileEdit),
-    Event(Event),
+    events: VecDeque<ReceivedInput>,
 }
 
 /// The visible owner of a pane. A pending file comparison still displays its document.
@@ -40,6 +35,7 @@ pub(super) enum PaneSurface {
     GitSidebar,
     Page,
     ProjectDiff,
+    ProjectEdits(u64),
     PendingComparison,
     Comparison,
     Document { buffer_id: u64 },
@@ -94,6 +90,7 @@ impl Workbench {
             match &layer.content {
                 LayerContent::Manager(_) => return PaneSurface::Manager(layer.id),
                 LayerContent::GitSidebar { .. } => return PaneSurface::GitSidebar,
+                LayerContent::ProjectEdits { .. } => return PaneSurface::ProjectEdits(layer.id),
                 LayerContent::Page(_)
                 | LayerContent::Document { .. }
                 | LayerContent::ProjectDiff { .. } => {}
@@ -143,7 +140,7 @@ impl Workbench {
         &mut self,
         buffer_id: u64,
         state: &SessionSnapshot,
-        events: VecDeque<Event>,
+        events: VecDeque<ReceivedInput>,
     ) -> bool {
         if self.fullscreen.is_some() {
             return self
@@ -167,17 +164,21 @@ impl Workbench {
         true
     }
 
-    pub(crate) fn queued_file_input(&mut self) -> Option<&mut VecDeque<Event>> {
+    pub(crate) fn queued_file_input(
+        &mut self,
+        synchronized: bool,
+    ) -> Option<&mut VecDeque<ReceivedInput>> {
         let Fullscreen::File(layer) = self.fullscreen.as_mut()? else {
             return None;
         };
-        if layer.waiting_edit.is_none() && layer.events.is_empty() {
+        // During resync, fresh input can arrive before the queued events resume.
+        if layer.waiting_edit.is_none() && (synchronized || layer.events.is_empty()) {
             return None;
         }
         Some(&mut layer.events)
     }
 
-    pub(crate) fn next_file_input(&mut self) -> Option<FileInput> {
+    pub(crate) fn next_file_input(&mut self) -> Option<DeferredInput> {
         let Fullscreen::File(layer) = self.fullscreen.as_mut()? else {
             return None;
         };
@@ -185,9 +186,9 @@ impl Workbench {
             return None;
         }
         if let Some(edit) = layer.waiting_edit.take() {
-            return Some(FileInput::Edit(layer.pane, edit));
+            return Some(DeferredInput::Edit(layer.pane, edit));
         }
-        layer.events.pop_front().map(FileInput::Event)
+        layer.events.pop_front().map(DeferredInput::Event)
     }
 
     pub(crate) fn clear_file_input(&mut self) {
@@ -264,6 +265,7 @@ impl Workbench {
             PaneSurface::Page
             | PaneSurface::Manager(_)
             | PaneSurface::GitSidebar
+            | PaneSurface::ProjectEdits(_)
             | PaneSurface::ProjectDiff
             | PaneSurface::Document { .. } => None,
         };

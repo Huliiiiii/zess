@@ -181,3 +181,37 @@ fn a_fuzzy_candidate_keeps_its_match_highlight_after_completion() {
     };
     assert_eq!(name, "custom.align");
 }
+
+#[test]
+fn filtering_by_category_keeps_the_source_label_only_for_mixed_providers() {
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(commands().binding_catalog(), editor.identities.clone());
+    for (first_source, expected) in [
+        ("rust-analyzer", "Inline ★ · Refactor"),
+        ("other", "Inline ★ · Refactor · rust-analyzer"),
+    ] {
+        editor.open_picker(
+            "Actions".into(),
+            vec![
+                PickerItem {
+                    title: "Extract".into(),
+                    category: None,
+                    source: Some(first_source.into()),
+                    preferred: false,
+                },
+                PickerItem {
+                    title: "Inline".into(),
+                    category: Some("Refactor".into()),
+                    source: Some("rust-analyzer".into()),
+                    preferred: true,
+                },
+            ],
+        );
+        editor.paste("refactor");
+        assert_eq!(editor.picker_selection(), Some(1));
+        let frame = frame_at_width(&editor, 40);
+        let selected = &frame.rows[1].spans[0];
+        assert_eq!(selected.text.trim(), expected);
+        assert_eq!(selected.style, zess_ui::SELECTION_STYLE);
+    }
+}

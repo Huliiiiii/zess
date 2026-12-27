@@ -1,20 +1,20 @@
+mod actions;
 mod hints;
 mod server;
 mod transport;
+mod workspace_edit;
 
 use helix_core::syntax::config::{LanguageConfiguration, LanguageServerFeature as Feature};
 use helix_lsp_types::{Position, Url};
 use zess_platform::{FileSystem, ProcessRunner};
-use zess_protocol::{CommandOutcome, DocumentDiagnostics, InlayHintRequest, ServerMessage};
+use zess_protocol::{
+    CodeActionMenuId, CommandOutcome, DocumentDiagnostics, InlayHintRequest, ServerMessage,
+};
 use zess_text::DiagnosticDirection;
 
 use super::*;
+pub(super) use actions::ClientRequests;
 use server::{Encoding, Server};
-
-#[derive(Default)]
-pub(super) struct ClientRequests {
-    messages: Vec<ServerMessage>,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ServerInstance(u64);
@@ -46,6 +46,22 @@ impl ActiveProvider {
 }
 
 impl DocumentServer {
+    fn refresh_actions(
+        &self,
+        active: Option<&ActiveProvider>,
+        state: &mut ServerState,
+        uri: &Url,
+    ) -> bool {
+        let actions = |provider: &ActiveProvider| provider.instance_for(Feature::CodeAction);
+        let previous = self.active.as_ref().and_then(actions);
+        let current = active.and_then(actions);
+        let diagnostics_changed = match state {
+            ServerState::Running(server) if current.is_some() => server.take_action_refresh(uri),
+            _ => false,
+        };
+        previous != current || diagnostics_changed
+    }
+
     fn synchronize(
         &self,
         state: &mut ServerState,
@@ -56,7 +72,7 @@ impl DocumentServer {
         let ServerState::Running(server) = state else {
             return None;
         };
-        let features: Features = self
+        let mut features: Features = self
             .configured
             .iter()
             .copied()
@@ -66,6 +82,15 @@ impl DocumentServer {
             return None;
         }
         server.sync(uri, language, text).ok()?;
+        // A server can accept didOpen without supporting subsequent changes.
+        if features.contains(&Feature::CodeAction)
+            && !server.synchronized(uri, text.document_version())
+        {
+            features.retain(|feature| *feature != Feature::CodeAction);
+            if features.is_empty() {
+                return None;
+            }
+        }
         Some(ActiveProvider {
             instance: server.instance,
             features,
@@ -106,6 +131,7 @@ impl Document {
             let enabled: Features = [
                 Feature::GotoDefinition,
                 Feature::Diagnostics,
+                Feature::CodeAction,
                 Feature::InlayHints,
             ]
             .into_iter()
@@ -213,6 +239,12 @@ struct PendingRequest {
 
 enum Request {
     Definition(Source, DefinitionTarget),
+    Actions(CodeActionMenuId, usize),
+    Resolve {
+        operation: String,
+        original: Box<helix_lsp_types::CodeAction>,
+    },
+    Execute(String),
     Hints {
         view_id: ViewId,
         source: Source,
@@ -279,6 +311,7 @@ pub(super) struct LanguageServers {
     servers: HashMap<ServerKey, ServerState>,
     next_server: u64,
     refresh_hints: HashSet<BufferId>,
+    refresh_actions: HashSet<BufferId>,
     responses: Vec<Response>,
 }
 
@@ -329,6 +362,9 @@ impl LanguageServers {
                 && matches!(buffers.get(&buffer), Some(Buffer::Text(text))
                     if text.path() == Some(&document.path) && text.language_id() == Some(&document.language));
             if !retain {
+                if document.providers(Feature::CodeAction).next().is_some() {
+                    self.refresh_actions.insert(buffer);
+                }
                 released.push((document.uri.clone(), document.servers.iter().map(|server| server.key.clone()).collect::<Vec<_>>()));
                 changed = true;
             }
@@ -382,6 +418,9 @@ impl LanguageServers {
                     .map_or(ServerState::Failed, ServerState::Running)
                 });
                 let active = route.synchronize(state, &document.uri, &document.language_id, text);
+                if route.refresh_actions(active.as_ref(), state, &document.uri) {
+                    self.refresh_actions.insert(buffer);
+                }
                 changed |= route.active != active;
                 route.active = active;
             }
@@ -415,6 +454,10 @@ impl LanguageServers {
         self.supports(buffer, Feature::GotoDefinition)
     }
 
+    pub(super) fn supports_code_action(&self, buffer: BufferId) -> bool {
+        self.supports(buffer, Feature::CodeAction)
+    }
+
     pub(super) fn supports_inlay_hints(&self, buffer: BufferId) -> bool {
         self.supports(buffer, Feature::InlayHints)
     }
@@ -423,6 +466,8 @@ impl LanguageServers {
         [
             self.supports_definition(buffer)
                 .then_some(zess_protocol::DEFINITION_KEY_SCOPE),
+            self.supports_code_action(buffer)
+                .then_some(zess_protocol::CODE_ACTION_KEY_SCOPE),
             self.supports_inlay_hints(buffer)
                 .then_some(zess_protocol::INLAY_HINTS_KEY_SCOPE),
         ]
@@ -443,12 +488,37 @@ impl LanguageServers {
         let mut ranges = Vec::new();
         for (key, _) in document.providers(Feature::Diagnostics) {
             if let Some(ServerState::Running(server)) = self.servers.get(key) {
-                ranges.extend_from_slice(server.diagnostics(&document.uri, version));
+                ranges.extend(
+                    server
+                        .diagnostics(&document.uri, version)
+                        .iter()
+                        .map(|(range, _)| range.clone()),
+                );
             }
         }
         ranges.sort_unstable_by_key(|range| (range.start, range.end));
         ranges.dedup();
         (!ranges.is_empty()).then_some(DocumentDiagnostics { version, ranges })
+    }
+
+    fn synchronized_servers(
+        &self,
+        buffer: BufferId,
+        version: u64,
+    ) -> impl Iterator<Item = ServerInstance> {
+        self.documents
+            .get(&buffer)
+            .into_iter()
+            .flat_map(move |document| {
+                document.servers.iter().filter_map(move |route| {
+                    let ServerState::Running(server) = self.servers.get(&route.key)? else {
+                        return None;
+                    };
+                    server
+                        .synchronized(&document.uri, version)
+                        .then_some(server.instance)
+                })
+            })
     }
 
     fn first_provider(
@@ -534,6 +604,15 @@ impl Session {
             services.file_system().as_ref(),
             &services.process_runner(),
         );
+        for buffer_id in std::mem::take(&mut self.language_servers.refresh_actions) {
+            for client in
+                std::iter::once(&mut self.client_state).chain(self.parked_clients.values_mut())
+            {
+                client
+                    .lsp
+                    .refresh_code_actions(&mut self.language_servers, buffer_id);
+            }
+        }
         for buffer_id in self.language_servers.refresh_hints.drain() {
             for client in
                 std::iter::once(&mut self.client_state).chain(self.parked_clients.values_mut())
@@ -623,6 +702,7 @@ impl Session {
     }
 
     pub(super) fn complete_language_requests(&mut self) -> bool {
+        self.expire_code_actions();
         let mut changed = false;
         for response in std::mem::take(&mut self.language_servers.responses) {
             if response.pending.owner != self.active_client {
@@ -644,9 +724,15 @@ impl Session {
                     source,
                     request,
                 } => self.complete_hints(view_id, &source, request, result, encoding),
+                Request::Actions(menu, slot) => self.collect_code_actions(menu, slot, result),
+                Request::Resolve {
+                    operation,
+                    original,
+                } => self.resolved_code_action(&operation, *original, result),
+                Request::Execute(operation) => self.executed_code_action(&operation, result),
             }
         }
-        changed
+        changed | self.poll_code_action_edit()
     }
 
     fn complete_definition(
@@ -714,6 +800,7 @@ impl Session {
     }
 
     pub(crate) fn detach_language_requests(&mut self) {
+        self.detach_code_actions();
         self.cancel_language_requests(|target| matches!(target, Request::Hints { .. }));
         self.client_state.lsp.messages.clear();
     }

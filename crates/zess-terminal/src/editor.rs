@@ -25,11 +25,14 @@ use crate::terminal_frame::{clip_to_width, sanitize};
 
 pub(crate) mod filter;
 mod help;
+mod picker;
 #[cfg(test)]
 mod tests;
 
 use filter::{FilterExit, FilterTarget};
 use help::{Help, HelpAction};
+use picker::Picker;
+pub(super) use picker::PickerItem;
 
 #[derive(Clone, Copy)]
 pub(super) enum PromptEvent {
@@ -50,6 +53,7 @@ pub(super) enum ClientInput {
 enum PromptKind {
     #[default]
     Command,
+    Picker(Picker),
     HelpFilter {
         kind: QueryKind,
     },
@@ -126,6 +130,13 @@ pub(crate) fn render_prompt(
 }
 
 impl Prompt {
+    const fn is_external(&self) -> bool {
+        matches!(
+            self.kind,
+            PromptKind::External { .. } | PromptKind::Picker(_)
+        )
+    }
+
     fn previous_char(&self) -> usize {
         self.text[..self.cursor]
             .char_indices()
@@ -142,17 +153,31 @@ impl Prompt {
     }
 
     fn insert(&mut self, text: &str) {
-        self.error = None;
-        self.completion = None;
         self.text.insert_str(self.cursor, text);
         self.cursor += text.len();
+        self.input_changed();
+    }
+
+    fn input_changed(&mut self) {
+        self.completion = None;
+        self.error = match &mut self.kind {
+            PromptKind::Picker(picker) => picker
+                .filter(&self.text)
+                .err()
+                .map(|error| error.to_string()),
+            _ => None,
+        };
     }
 
     fn edit(&mut self, command: &str, catalog: &BindingCatalog, width: u16) -> bool {
-        self.error = None;
+        if !matches!(self.kind, PromptKind::Picker(_)) {
+            self.error = None;
+        }
         let command = if matches!(
             self.kind,
-            PromptKind::HelpFilter { .. } | PromptKind::External { query: Some(_), .. }
+            PromptKind::Picker(_)
+                | PromptKind::HelpFilter { .. }
+                | PromptKind::External { query: Some(_), .. }
         ) {
             match command {
                 "prompt.complete-left" => "prompt.move-left",
@@ -171,19 +196,20 @@ impl Prompt {
                 let start = self.previous_char();
                 self.text.drain(start..self.cursor);
                 self.cursor = start;
-                self.completion = None;
+                self.input_changed();
             }
             "prompt.delete-forward" => {
                 self.text.drain(self.cursor..self.next_char());
-                self.completion = None;
+                self.input_changed();
             }
             "prompt.clear" => {
                 self.text.clear();
                 self.cursor = 0;
-                self.completion = None;
+                self.input_changed();
             }
             "prompt.toggle-regex" | "prompt.toggle-glob" => {
-                if let PromptKind::HelpFilter { kind: query, .. }
+                if let PromptKind::Picker(Picker { kind: query, .. })
+                | PromptKind::HelpFilter { kind: query, .. }
                 | PromptKind::External {
                     query: Some(query), ..
                 } = &mut self.kind
@@ -198,6 +224,7 @@ impl Prompt {
                     } else {
                         next
                     };
+                    self.input_changed();
                 }
             }
             _ => {
@@ -210,6 +237,10 @@ impl Prompt {
                     "prompt.complete-down" => CompletionDirection::Down,
                     _ => return false,
                 };
+                if let PromptKind::Picker(picker) = &mut self.kind {
+                    picker.navigate(direction);
+                    return true;
+                }
                 if !matches!(self.kind, PromptKind::Command) {
                     return true;
                 }
@@ -323,6 +354,10 @@ impl Prompt {
                     .render(&mut frame.rows, frame.width.into());
                 (":", None)
             }
+            PromptKind::Picker(picker) => {
+                picker.render(frame);
+                ("filter", Some(&picker.kind))
+            }
             PromptKind::HelpFilter { kind: query, .. } => ("filter", Some(query)),
             PromptKind::External { label, query, .. } => (label.as_str(), query.as_ref()),
         };
@@ -414,7 +449,7 @@ fn key_context<'a>(
     mode: ModeId,
 ) -> (Cow<'a, [KeyScopeId]>, ModeId) {
     match prompt.map(|prompt| &prompt.kind) {
-        Some(PromptKind::Command | PromptKind::HelpFilter { .. }) => (
+        Some(PromptKind::Command | PromptKind::Picker(_) | PromptKind::HelpFilter { .. }) => (
             Cow::Owned(vec![identities.intern_scope("global")]),
             ModeId::PROMPT,
         ),
@@ -672,12 +707,11 @@ impl ClientEditor {
         scopes: &[String],
         query: Option<QueryKind>,
     ) {
-        self.reset_input();
         let scopes = scopes
             .iter()
             .map(|name| self.identities.intern_scope(name))
             .collect();
-        self.prompt = Some(Prompt {
+        self.set_external_prompt(Some(Prompt {
             cursor: text.len(),
             text,
             kind: PromptKind::External {
@@ -686,7 +720,41 @@ impl ClientEditor {
                 query,
             },
             ..Prompt::default()
-        });
+        }));
+    }
+
+    pub(super) fn open_picker(&mut self, title: String, items: Vec<PickerItem>) {
+        self.set_external_prompt(Some(Prompt {
+            kind: PromptKind::Picker(Picker::new(title, items)),
+            ..Prompt::default()
+        }));
+    }
+
+    pub(super) fn picker_active(&self) -> bool {
+        matches!(
+            self.prompt.as_ref().map(|prompt| &prompt.kind),
+            Some(PromptKind::Picker(_))
+        )
+    }
+
+    pub(super) fn picker_selection(&self) -> Option<usize> {
+        match &self.prompt.as_ref()?.kind {
+            PromptKind::Picker(picker) => picker.selection(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn picker_mouse(
+        &mut self,
+        event: &MouseEvent,
+        width: u16,
+        height: u16,
+        scroll_lines: usize,
+    ) -> Option<PromptEvent> {
+        let PromptKind::Picker(picker) = &mut self.prompt.as_mut()?.kind else {
+            return None;
+        };
+        picker.mouse(event, width, height, scroll_lines)
     }
 
     pub(super) fn open_filter_prompt(&mut self, query: Query) {
@@ -721,10 +789,7 @@ impl ClientEditor {
     }
 
     pub(super) fn external_prompt(&self) -> bool {
-        matches!(
-            self.prompt.as_ref().map(|prompt| &prompt.kind),
-            Some(PromptKind::External { .. })
-        )
+        self.prompt.as_ref().is_some_and(Prompt::is_external)
     }
 
     pub(super) fn prompt_text(&self) -> &str {
@@ -737,6 +802,7 @@ impl ClientEditor {
         match &self.prompt.as_ref()?.kind {
             PromptKind::External { query, .. } => *query,
             PromptKind::HelpFilter { kind, .. } => Some(*kind),
+            PromptKind::Picker(picker) => Some(picker.kind),
             PromptKind::Command => None,
         }
     }
@@ -755,12 +821,17 @@ impl ClientEditor {
     }
 
     pub(super) fn close_external_prompt(&mut self) {
-        if self.external_prompt() {
+        self.set_external_prompt(None);
+    }
+
+    fn set_external_prompt(&mut self, prompt: Option<Prompt>) {
+        if prompt.is_some() || self.external_prompt() {
             self.reset_input();
+            self.prompt = prompt;
         }
+        // Help can suspend the old input, but the caller owns only one prompt target.
         if let Some(help) = &mut self.help {
-            help.suspended
-                .take_if(|prompt| matches!(prompt.kind, PromptKind::External { .. }));
+            help.suspended.take_if(|prompt| prompt.is_external());
         }
     }
 
@@ -770,7 +841,12 @@ impl ClientEditor {
         };
         match prompt.kind {
             PromptKind::Command => ClientInput::Consumed,
-            PromptKind::External { .. } => ClientInput::Prompt(event),
+            PromptKind::Picker(ref picker)
+                if matches!(event, PromptEvent::Submit) && picker.selection().is_none() =>
+            {
+                ClientInput::Consumed
+            }
+            PromptKind::External { .. } | PromptKind::Picker(_) => ClientInput::Prompt(event),
             PromptKind::HelpFilter { kind } => {
                 let help = &mut self
                     .help

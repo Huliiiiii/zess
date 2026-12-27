@@ -112,6 +112,13 @@ enum Reload {
     AwaitingSnapshot { version: Option<u64> },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LanguageSource {
+    pub(super) pane: DocumentPane,
+    revision: u64,
+    metadata_revision: u64,
+}
+
 struct Replica {
     text: TextBuffer,
     inlay_hints: Option<bool>,
@@ -1048,6 +1055,15 @@ impl Documents {
 
     pub(crate) fn text_mut(&mut self, buffer: u64) -> Option<&mut TextBuffer> {
         Some(&mut self.copies.get_mut(&buffer)?.text)
+    }
+
+    pub(super) fn language_source(&self, pane: DocumentPane) -> Option<LanguageSource> {
+        let doc = self.copies.get(&pane.buffer_id)?;
+        Some(LanguageSource {
+            pane,
+            revision: doc.text.version(),
+            metadata_revision: doc.metadata_revision,
+        })
     }
 
     pub(super) fn synchronized_version(&self, buffer: u64) -> Option<u64> {

@@ -163,7 +163,13 @@ impl Workbench {
 
     pub(super) fn ensure_git_gutter(&mut self, state: &SessionSnapshot) {
         let file_for = |pane: DocumentPane| {
-            if !self.git_gutter_enabled(pane) || self.git_comparison_pane(pane) {
+            if !self.git_gutter_enabled(pane)
+                || self.git_comparison_pane(pane)
+                || matches!(
+                    self.pane_surface(pane.view_id),
+                    PaneSurface::ProjectEdits(_)
+                )
+            {
                 return None;
             }
             Some(File {

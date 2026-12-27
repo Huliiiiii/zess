@@ -6,7 +6,10 @@ require "zess/status"
 
 register-key-scope "global" "Global"
 register-key-scope "text" "Text"
+register-key-scope "multi-buffer" "Multi-buffer"
+register-key-scope "project-edits" "Project edits"
 register-key-scope "lsp-definition" "Language Server"
+register-key-scope "lsp-code-action" "Code Actions"
 register-key-scope "lsp-inlay-hints" "Inlay Hints"
 register-key-scope "data" "Items"
 register-key-scope "filter-list" "List filtering"
@@ -162,8 +165,14 @@ configure
     ("g" "s") "goto-first-nonwhitespace"
     ("g" "w") "goto-word"
     ("g" "f") "goto-file"
+  keys project-edits (normal select)
+    "{" "project-edits.previous"
+    "}" "project-edits.next"
+    ("g" "f") "project-edits.open-source"
   keys lsp-definition (normal select)
     ("g" "d") "goto-definition"
+  keys lsp-code-action (normal select)
+    ("space" "a") "code-action"
   keys lsp-inlay-hints (normal select)
     ("space" "i") "toggle-inlay-hints"
   keys text (normal select)

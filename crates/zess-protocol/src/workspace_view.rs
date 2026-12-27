@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer, Serialize};
 use zess_plugin::ItemSelection;
 
-use crate::{TextRange, resource::PageId};
+use crate::{ProjectTransaction, ProjectTransactionId, TextRange, resource::PageId};
 
 pub mod layout;
 pub mod pages;
@@ -125,6 +125,24 @@ pub struct ProjectPosition {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectEditsPosition {
+    /// File indices follow the transaction's document order. Row zero is the header.
+    pub active_file: usize,
+    pub top_file: usize,
+    pub top_row: usize,
+    pub viewport_size: Option<(usize, usize)>,
+    pub inline_edits: BTreeSet<ProjectTransactionId>,
+    pub documents: Vec<Option<ProjectDocumentPosition>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectDocumentPosition {
+    pub view: DocumentViewState,
+    /// Visible source lines in the matching document version.
+    pub excerpts: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SidebarPosition {
     pub selection: ItemSelection,
     pub scroll: usize,
@@ -145,6 +163,10 @@ pub enum LayerContent {
         buffer_ids: Vec<u64>,
         position: ProjectPosition,
     },
+    ProjectEdits {
+        transaction: ProjectTransaction,
+        position: ProjectEditsPosition,
+    },
     GitSidebar {
         target: Option<u64>,
         position: SidebarPosition,
@@ -152,12 +174,14 @@ pub enum LayerContent {
 }
 
 impl LayerContent {
-    pub const fn document_ids(&self) -> &[u64] {
-        match self {
-            Self::Document { buffer_id, .. } => std::slice::from_ref(buffer_id),
-            Self::ProjectDiff { buffer_ids, .. } => buffer_ids.as_slice(),
-            Self::Page(_) | Self::Manager(_) | Self::GitSidebar { .. } => &[],
-        }
+    pub fn document_ids(&self) -> impl Iterator<Item = &u64> {
+        let (ids, edits): (&[u64], &[crate::ProjectDocumentEdit]) = match self {
+            Self::Document { buffer_id, .. } => (std::slice::from_ref(buffer_id), &[]),
+            Self::ProjectDiff { buffer_ids, .. } => (buffer_ids, &[]),
+            Self::ProjectEdits { transaction, .. } => (&[], &transaction.documents),
+            Self::Page(_) | Self::Manager(_) | Self::GitSidebar { .. } => (&[], &[]),
+        };
+        ids.iter().chain(edits.iter().map(|edit| &edit.buffer_id))
     }
 }
 

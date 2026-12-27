@@ -1032,6 +1032,15 @@ impl SessionServer {
                 terminal.published.publish(&mut self.session, connection)?;
                 *refresh_documents = true;
             }
+            ClientMessage::CodeActions { request } => {
+                self.session.request_code_actions(&request);
+            }
+            ClientMessage::CancelCodeActions { id } => {
+                self.session.cancel_code_actions(id);
+            }
+            ClientMessage::DismissCodeActions { menu } => {
+                self.session.dismiss_code_actions(menu);
+            }
             ClientMessage::InlayHints { view_id, request } => {
                 self.session.request_inlay_hints(view_id, request);
             }
@@ -1204,6 +1213,15 @@ impl SessionServer {
             )
         {
             publish_resources(&mut self.session, Some(connection))?;
+        }
+        if matches!(
+            &result,
+            OperationResult::Completed {
+                outcome: CommandOutcome::ProjectHistoryChanged { .. },
+                ..
+            }
+        ) {
+            connection.publish_documents(&mut self.session)?;
         }
         let exited = client_exit
             && matches!(

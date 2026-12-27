@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 29;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -279,6 +279,12 @@ pub struct LanguageServerCapabilities {
     )]
     pub definition: bool,
     #[serde(
+        rename = "code_action_supported",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub code_action: bool,
+    #[serde(
         rename = "inlay_hints_supported",
         default,
         skip_serializing_if = "std::ops::Not::not"
@@ -300,10 +306,67 @@ pub struct BufferSummary {
 }
 
 pub const DEFINITION_KEY_SCOPE: &str = "lsp-definition";
+pub const CODE_ACTION_KEY_SCOPE: &str = "lsp-code-action";
 pub const INLAY_HINTS_KEY_SCOPE: &str = "lsp-inlay-hints";
 pub use zess_plugin::FILTER_LIST_KEY_SCOPE;
 pub const GOTO_DEFINITION_COMMAND: &str = "goto-definition";
+pub const CODE_ACTION_COMMAND: &str = "code-action";
 pub const TOGGLE_INLAY_HINTS_COMMAND: &str = "toggle-inlay-hints";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeActionRequestId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeActionRequest {
+    pub id: CodeActionRequestId,
+    pub buffer_id: u64,
+    pub version: u64,
+    pub range: TextRange,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CodeActionMenu {
+    pub menu: CodeActionMenuId,
+    pub items: Vec<CodeActionItem>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeActionMenuId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CodeActionItem {
+    pub title: String,
+    pub kind: Option<String>,
+    pub server: String,
+    pub preferred: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProjectTransactionId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectTransaction {
+    pub id: ProjectTransactionId,
+    pub title: String,
+    pub documents: Vec<ProjectDocumentEdit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDocumentEdit {
+    pub buffer_id: u64,
+    pub version: u64,
+    /// Whether this document had unsaved changes before its first edit in the transaction.
+    pub modified_before_edit: bool,
+    /// Half-open character ranges in this version. Deletions have zero width.
+    pub ranges: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectHistoryDirection {
+    Undo,
+    Redo,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InlayHintRequest {
@@ -745,6 +808,14 @@ pub enum CommandAction {
         row: usize,
         column: usize,
     },
+    ProjectHistory {
+        transaction: ProjectTransactionId,
+        direction: ProjectHistoryDirection,
+    },
+    ApplyCodeAction {
+        menu: CodeActionMenuId,
+        index: usize,
+    },
     DiscardScratch {
         buffer_id: u64,
         replacement: u64,
@@ -816,6 +887,14 @@ pub enum CommandOutcome {
         position: usize,
         version: u64,
     },
+    ProjectEdited {
+        transaction: ProjectTransaction,
+        error: Option<zess_error::ErrorReport>,
+    },
+    ProjectHistoryChanged {
+        transaction: ProjectTransaction,
+        direction: ProjectHistoryDirection,
+    },
     ScratchDiscarded {
         buffer_id: u64,
         replacement: u64,
@@ -853,6 +932,15 @@ impl CommandOutcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     Document(document::DocumentRequest),
+    CodeActions {
+        request: CodeActionRequest,
+    },
+    CancelCodeActions {
+        id: CodeActionRequestId,
+    },
+    DismissCodeActions {
+        menu: CodeActionMenuId,
+    },
     InlayHints {
         view_id: u64,
         /// None cancels the outstanding request for this view.
@@ -942,6 +1030,13 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     Bindings(bindings::BindingCatalog),
     Document(document::DocumentEvent),
+    CodeActions {
+        id: CodeActionRequestId,
+        result: Result<CodeActionMenu, zess_error::ErrorReport>,
+    },
+    RefreshCodeActions {
+        buffer_id: u64,
+    },
     InlayHints {
         view_id: u64,
         request: InlayHintRequest,

@@ -43,10 +43,10 @@ mod workspace_search;
 
 pub(super) use files_projection::project_workspace_files;
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(PathBuf);
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "zess-session-{}-{}-{}",
@@ -61,13 +61,13 @@ impl Fixture {
         Self(path)
     }
 
-    fn write(&self, name: &str, source: &str) -> PathBuf {
+    pub(super) fn write(&self, name: &str, source: &str) -> PathBuf {
         let path = self.0.join(name);
         fs::write(&path, source).unwrap();
         path
     }
 
-    fn session(&self, files: &[PathBuf]) -> Session {
+    pub(super) fn session(&self, files: &[PathBuf]) -> Session {
         let session = Session::new(self.0.clone(), files, None).unwrap();
         assert!(session.generation > 0, "{}", session.client_state.status);
         session

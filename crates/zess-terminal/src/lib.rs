@@ -10,7 +10,6 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-#[cfg(test)]
 use crossterm::event::{Event, KeyEventKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use zess_error::ErrorReport;
@@ -761,7 +760,39 @@ enum ClickTracker {
     Released(Click),
 }
 
+enum ReceivedInput {
+    Key(KeyEvent),
+    Paste(String),
+    Mouse(zess_ui::MouseEvent),
+    Resize(u16, u16),
+}
+
+impl ReceivedInput {
+    const fn is_key_or_paste(&self) -> bool {
+        matches!(self, Self::Key(_) | Self::Paste(_))
+    }
+}
+
 impl ClickTracker {
+    // Observe even mouse events without an editor action. They can break a
+    // double-click sequence, and replay must not measure the interval again.
+    fn receive(&mut self, event: Event) -> Option<ReceivedInput> {
+        if !matches!(event, Event::Mouse(_)) {
+            *self = Self::default();
+        }
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => Some(ReceivedInput::Key(key)),
+            Event::Paste(text) => Some(ReceivedInput::Paste(text)),
+            Event::Resize(width, height) => Some(ReceivedInput::Resize(width, height)),
+            Event::Mouse(mouse) => Some(ReceivedInput::Mouse(zess_ui::MouseEvent {
+                kind: self.at(mouse.kind, mouse.column, mouse.row, Instant::now())?,
+                column: mouse.column,
+                row: mouse.row,
+            })),
+            _ => None,
+        }
+    }
+
     fn at(
         &mut self,
         kind: MouseEventKind,

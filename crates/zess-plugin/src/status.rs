@@ -37,6 +37,7 @@ pub fn format_mode_label(label: &str, width: usize, visible: bool) -> String {
 
 pub const DEFAULT_STATUS_FORMATS: &[(&str, &str)] = &[
     ("modified", " [+]"),
+    ("modified-before-edit", " [unsaved before edit]"),
     ("deleted", " [deleted]"),
     ("loading", " …"),
     ("pending", "{count} pending"),

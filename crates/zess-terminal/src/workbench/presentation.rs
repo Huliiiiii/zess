@@ -80,7 +80,7 @@ pub(super) fn add_subframe(frame: &mut Frame, area: PreviewArea, part: Frame, fo
     add_rows(frame, area, part.rows);
 }
 
-fn document_title<'a>(
+pub(super) fn document_title<'a>(
     state: &'a SessionSnapshot,
     view: Option<&'a ViewSnapshot>,
     buffer: Option<&'a BufferSummary>,
@@ -158,6 +158,88 @@ impl Workbench {
             .selection_count(buffer_id, view_id)
             .unwrap_or(1);
         StatusContent::text(position, selection_count, deleted)
+    }
+
+    fn render_project_edits(
+        &mut self,
+        state: &SessionSnapshot,
+        frame: &mut Frame,
+        area: PreviewArea,
+        id: u64,
+        focused: bool,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let edits = self
+            .stack
+            .edits
+            .get_mut(&id)
+            .expect("the visible project edits layer has a view");
+        let pane = edits.active_document();
+        let DocumentPane { view_id, buffer_id } = pane;
+        let config = self.editor.catalog().map(|catalog| &catalog.status);
+        let (_, kind, options) = text_view_options(state, pane, config);
+        let status = options
+            .get("statusline")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let height = area.height - usize::from(!status.is_empty() && area.height > 1);
+        let caret = focused && !self.editor.help_focused() && !self.editor.prompt_active();
+        edits.render(
+            frame,
+            PreviewArea { height, ..area },
+            &mut self.documents,
+            caret,
+            state,
+            (config, &mut self.statuslines),
+        );
+        let mode = self.documents.mode(buffer_id, view_id).unwrap_or("normal");
+        if caret
+            && edits.ready()
+            && let Some(text) = self.documents.text(buffer_id)
+        {
+            frame.cursor_shape = CursorShape::for_mode(mode);
+            frame.prompt = text.pending_input(view_id);
+        }
+        if height == area.height {
+            return;
+        }
+        let title = edits.title().to_owned();
+        let document_status = if edits.ready() {
+            let deleted = state
+                .buffers
+                .iter()
+                .any(|buffer| buffer.id == buffer_id && buffer.deleted);
+            self.document_status_content(pane, deleted)
+        } else {
+            StatusContent::None
+        };
+        let context = StatusContext {
+            kind: kind.into(),
+            title,
+            view_id,
+            buffer_id,
+            active: focused && !self.editor.help_focused(),
+            modified: self.documents.is_modified(buffer_id, state),
+            mode: Some(mode.into()),
+            options: options.clone(),
+            width: area.width,
+            content: document_status,
+            ..Default::default()
+        };
+        let spans =
+            self.statuslines
+                .render(Target::Document(view_id), config, status, context, None);
+        add_rows(
+            frame,
+            PreviewArea {
+                y: area.y + height,
+                height: 1,
+                ..area
+            },
+            vec![FrameRow { spans }],
+        );
     }
 
     fn render_stack_manager(
@@ -557,6 +639,9 @@ impl Workbench {
                     }
                     PaneSurface::Manager(_) => {
                         self.render_stack_manager(state, &mut frame, area, pane, focused);
+                    }
+                    PaneSurface::ProjectEdits(id) => {
+                        self.render_project_edits(state, &mut frame, area, id, focused);
                     }
                     PaneSurface::ProjectDiff => {
                         self.render_git_project(pane.view_id, &mut frame, area, caret, state);

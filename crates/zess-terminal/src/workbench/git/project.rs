@@ -3022,6 +3022,7 @@ impl ProjectDiff {
                     FileHeader {
                         title: &self.comparison_title(&self.files[file]),
                         style: "status.diff",
+                        modified_before_edit: false,
                     },
                     header.width,
                     self.editor(file).and_then(DiffEditor::worktree_pane),

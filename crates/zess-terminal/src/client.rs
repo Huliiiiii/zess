@@ -7,18 +7,20 @@ use zess_protocol::{ClientMessage, CommandAction};
 
 use crate::{
     ClientConnection, ClientUiState, Clipboard, ConnectionFactory, EVENT_POLL_INTERVAL,
-    RemoteStateCache, SessionMenuLauncher, TerminalIo,
-    client_commands::{ClientCommands, OperationCompletion},
+    ReceivedInput, RemoteStateCache, SessionMenuLauncher, TerminalIo,
+    client_commands::{ClientCommands, DeferredInput, OperationCompletion},
     client_connection::AttachRequest,
     client_detach::{ClientDetach, OfflineExit},
     clipboard_actions::ClipboardActions,
-    workbench::{self, FileInput, Workbench},
+    workbench::{self, Workbench},
     workspace_view::WorkspaceViewSync,
 };
 
+mod code_actions;
 mod screen;
 mod server;
 
+use code_actions::CodeActions;
 use screen::ClientScreen;
 
 pub(super) fn run_client<C: Clipboard>(
@@ -73,7 +75,7 @@ pub(super) fn run_client<C: Clipboard>(
         let editing = screen.editing(&connection, &session);
         session.apply_effects(&connection, &mut screen, &mut ui, launcher, &wake)?;
         if !connection.draining() {
-            session.synchronize_workspace(&mut connection, &mut ui)?;
+            session.synchronize_workspace(&mut connection, &mut ui, &screen)?;
         }
         ui.dirty |=
             session.workbench.poll_syntax() || session.workbench.statuslines.loading_due(now);
@@ -89,33 +91,8 @@ pub(super) fn run_client<C: Clipboard>(
             }
         }
 
-        let poll_timeout = session
-            .workbench
-            .statuslines
-            .loading_poll_timeout(Instant::now(), EVENT_POLL_INTERVAL);
-        let pending = if session.synchronized(&connection) {
-            session.workbench.next_file_input()
-        } else {
-            None
-        };
-        let event = match pending {
-            Some(FileInput::Edit(pane, edit)) => {
-                let state = &session
-                    .remote
-                    .as_ref()
-                    .expect("a synchronized session has a snapshot")
-                    .state;
-                let result = session.workbench.resume_file_edit(pane, edit, state);
-                session.accept_input(result, true, &mut ui)?;
-                continue;
-            }
-            Some(FileInput::Event(event)) => InputEvent::Replay(event),
-            None => {
-                let Some(event) = terminal.poll_event(poll_timeout)? else {
-                    continue;
-                };
-                InputEvent::Terminal(event)
-            }
+        let Some(event) = session.next_input(terminal, &connection, &mut ui)? else {
+            continue;
         };
         if connection.waiting_for_exit() {
             continue;
@@ -144,7 +121,7 @@ pub(super) fn run_client<C: Clipboard>(
 
 enum InputEvent {
     Terminal(crossterm::event::Event),
-    Replay(crossterm::event::Event),
+    Replay(ReceivedInput),
 }
 
 enum InputOutcome {
@@ -158,6 +135,7 @@ struct ClientSession<C: Clipboard> {
     remote: Option<RemoteStateCache>,
     workbench: Workbench,
     commands: ClientCommands,
+    code_actions: CodeActions,
     positions: WorkspaceViewSync,
     detach: ClientDetach,
     effects: VecDeque<workbench::Effect>,
@@ -171,6 +149,7 @@ impl<C: Clipboard> ClientSession<C> {
             remote: None,
             workbench: Workbench::default(),
             commands: ClientCommands::new(),
+            code_actions: CodeActions::default(),
             positions: WorkspaceViewSync::default(),
             detach: ClientDetach::Idle,
             effects: VecDeque::new(),
@@ -179,8 +158,42 @@ impl<C: Clipboard> ClientSession<C> {
         }
     }
 
+    fn next_input(
+        &mut self,
+        terminal: &mut impl TerminalIo,
+        connection: &ClientConnection,
+        ui: &mut ClientUiState,
+    ) -> Result<Option<InputEvent>> {
+        let poll_timeout = self
+            .workbench
+            .statuslines
+            .loading_poll_timeout(Instant::now(), EVENT_POLL_INTERVAL);
+        let pending = if self.synchronized(connection) {
+            self.commands.next_input(&mut self.workbench)
+        } else {
+            None
+        };
+        let event = match pending {
+            Some(DeferredInput::Edit(pane, edit)) => {
+                let state = &self
+                    .remote
+                    .as_ref()
+                    .expect("a synchronized session has a snapshot")
+                    .state;
+                let result = self.workbench.resume_file_edit(pane, edit, state);
+                self.accept_input(result, true, ui)?;
+                return Ok(None);
+            }
+            Some(DeferredInput::Event(event)) => InputEvent::Replay(event),
+            None => return Ok(terminal.poll_event(poll_timeout)?.map(InputEvent::Terminal)),
+        };
+        Ok(Some(event))
+    }
+
     fn update_page_availability(&mut self, connection: &ClientConnection) {
         if !connection.attached() {
+            self.code_actions.disconnect();
+            self.workbench.close_code_actions();
             self.commands.cancel_file_requests();
             self.workbench.clear_file_input();
         }
@@ -268,10 +281,15 @@ impl<C: Clipboard> ClientSession<C> {
                         ui.show_notice("Workspace unavailable; command was not submitted");
                     }
                 }
-                workbench::Effect::OpenDocument { .. } | workbench::Effect::DocumentJump { .. }
+                workbench::Effect::CodeActions(_)
+                | workbench::Effect::OpenDocument { .. }
+                | workbench::Effect::DocumentJump { .. }
                     if !synchronized =>
                 {
                     ui.show_notice("Workspace unavailable; command was not submitted");
+                }
+                workbench::Effect::CodeActions(query) => {
+                    self.code_actions.open(query, Instant::now());
                 }
                 workbench::Effect::OpenDocument { view_id, path } => {
                     self.commands.enqueue(
@@ -319,6 +337,7 @@ impl<C: Clipboard> ClientSession<C> {
         &mut self,
         connection: &mut ClientConnection,
         ui: &mut ClientUiState,
+        screen: &ClientScreen,
     ) -> Result<()> {
         if let (Some(active), Some(remote)) = (connection.synchronized_mut(), &self.remote) {
             if self
@@ -362,6 +381,25 @@ impl<C: Clipboard> ClientSession<C> {
                 ui,
                 &mut self.effects,
             )?;
+
+            let target = if self.detach.requested()
+                || screen.session_menu_active()
+                || self.commands.code_actions_blocked()
+            {
+                None
+            } else {
+                self.workbench.code_action_target(&remote.state)
+            };
+            self.code_actions.synchronize(
+                target,
+                Instant::now(),
+                active,
+                &mut self.workbench,
+                ui,
+            )?;
+            if let Some(menu) = self.workbench.code_action_menu() {
+                self.commands.offer_code_actions(menu);
+            }
 
             let saved = self.workbench.workspace_view_ready()
                 && self.workbench.detach_synchronized()

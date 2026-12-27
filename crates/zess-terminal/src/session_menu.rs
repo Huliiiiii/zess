@@ -6,18 +6,17 @@ use std::{
 };
 
 use anyhow::Result;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Case, Filter, Query};
 use zess_plugin::{BindingCatalog, CommandCount, KeyScopeId, ModeId};
 use zess_protocol::SessionStatus;
-use zess_ui::{
-    DisplayCell, DisplayRow, Frame, MouseEvent, Span, TextStyle, fit_matches, fitting_prefix,
-};
+use zess_ui::{DisplayCell, DisplayRow, Frame, Span, TextStyle, fit_matches, fitting_prefix};
 
 use crate::{
-    ClickTracker, ConnectionFactory, ConnectionPage, EVENT_POLL_INTERVAL, TerminalIo,
+    ClickTracker, ConnectionFactory, ConnectionPage, EVENT_POLL_INTERVAL, ReceivedInput,
+    TerminalIo,
     editor::{
         ClientEditor, ClientInput, KeyContext, PromptEvent,
         filter::{FilterExit, FilterTarget},
@@ -561,28 +560,32 @@ impl SessionManagerLayer {
 
     pub(super) fn event(
         &mut self,
-        event: Event,
-        clicks: &mut ClickTracker,
+        event: ReceivedInput,
         width: u16,
         height: u16,
         scroll_lines: usize,
     ) -> Result<SessionMenuAction> {
         if let Some(page) = self.menu.connection_prompt() {
-            if matches!(&event, Event::Key(key) if key.kind != KeyEventKind::Release
-                && (key.code == KeyCode::Esc || (key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL))))
-            {
-                self.menu.cancel_operation();
-            } else {
-                page.event(&event);
+            match event {
+                ReceivedInput::Key(key)
+                    if key.code == KeyCode::Esc
+                        || (key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL)) =>
+                {
+                    self.menu.cancel_operation();
+                }
+                ReceivedInput::Key(key) => {
+                    page.event(&Event::Key(key));
+                }
+                ReceivedInput::Paste(text) => {
+                    page.event(&Event::Paste(text));
+                }
+                _ => {}
             }
             return Ok(SessionMenuAction::Continue);
         }
-        if !matches!(event, Event::Mouse(_)) {
-            *clicks = ClickTracker::default();
-        }
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
+            ReceivedInput::Key(key) => {
                 let Some(key) = encode_key(key) else {
                     return Ok(SessionMenuAction::Continue);
                 };
@@ -627,27 +630,20 @@ impl SessionManagerLayer {
                     _ => {}
                 }
             }
-            Event::Paste(text) => {
+            ReceivedInput::Paste(text) => {
                 if self.editor.paste(&text) && self.editor.external_prompt() {
                     return self.prompt_event(PromptEvent::Changed);
                 }
             }
-            Event::Mouse(mouse) => {
-                if let Some(kind) = clicks.at(mouse.kind, mouse.column, mouse.row, Instant::now()) {
-                    let event = MouseEvent {
-                        kind,
-                        column: mouse.column,
-                        row: mouse.row,
-                    };
-                    if !self.editor.mouse(&event, width, height)
-                        && let Some(PageMouseHit::Command(name)) =
-                            self.list.pages.mouse(&event, scroll_lines)
-                    {
-                        return self.command(&name, false);
-                    }
+            ReceivedInput::Mouse(event) => {
+                if !self.editor.mouse(&event, width, height)
+                    && let Some(PageMouseHit::Command(name)) =
+                        self.list.pages.mouse(&event, scroll_lines)
+                {
+                    return self.command(&name, false);
                 }
             }
-            _ => {}
+            ReceivedInput::Resize(..) => {}
         }
         Ok(SessionMenuAction::Continue)
     }
@@ -690,7 +686,10 @@ pub fn run_session_manager(
         if notice.take().is_some() {
             previous = None;
         }
-        match layer.event(event, &mut clicks, width, height, scroll_lines) {
+        let Some(event) = clicks.receive(event) else {
+            continue;
+        };
+        match layer.event(event, width, height, scroll_lines) {
             Ok(SessionMenuAction::Continue) => {}
             Ok(action) => return Ok(action),
             Err(error) => notice = Some(SessionStatus::from_error(&error)),

@@ -13,6 +13,7 @@ enum Position {
     Document { buffer: u64, jump: TrackedJump },
     Item(crate::pages::ItemJumpOrigin),
     Git(Box<git::GitJump>),
+    Edits(Option<Box<project_edits::ProjectEditsJump>>),
 }
 
 pub(in crate::workbench) enum JumpRestore {
@@ -92,6 +93,13 @@ impl Workbench {
         let view = pane.view_id;
         let layer = self.stack_top(view)?;
         let position = match self.pane_surface(view) {
+            PaneSurface::ProjectEdits(id) => Position::Edits(
+                self.stack
+                    .edits
+                    .get(&id)?
+                    .jump(&mut self.documents)
+                    .map(Box::new),
+            ),
             PaneSurface::Comparison | PaneSurface::ProjectDiff => {
                 Position::Git(Box::new(self.git_jump_location(pane)?))
             }
@@ -195,10 +203,18 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Result<()> {
         // PendingInput restores the text. A comparison also owns the outer viewport.
-        if self.jump_origin_is_current(origin)
-            && let Position::Git(location) = &origin.position
-        {
-            self.restore_git_jump(origin.layer, location, state)?;
+        if self.jump_origin_is_current(origin) {
+            match &origin.position {
+                Position::Git(location) => {
+                    self.restore_git_jump(origin.layer, location, state)?;
+                }
+                Position::Edits(Some(location)) => {
+                    if let Some(edits) = self.stack.edits.get_mut(&origin.layer) {
+                        edits.restore_jump(location, &mut self.documents);
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -258,6 +274,20 @@ impl Workbench {
                     return Ok(JumpRestore::Unavailable);
                 };
                 if !self.pages.restore_jump_item(page.page_id, item) {
+                    return Ok(JumpRestore::Unavailable);
+                }
+                self.reveal_stack_layer(layer)?;
+            }
+            Position::Edits(None) => {
+                self.reveal_stack_layer(layer)?;
+            }
+            Position::Edits(Some(location)) => {
+                if !self
+                    .stack
+                    .edits
+                    .get_mut(&layer)
+                    .is_some_and(|edits| edits.restore_jump(location, &mut self.documents))
+                {
                     return Ok(JumpRestore::Unavailable);
                 }
                 self.reveal_stack_layer(layer)?;

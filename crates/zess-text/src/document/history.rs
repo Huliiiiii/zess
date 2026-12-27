@@ -1,16 +1,171 @@
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
+
 use anyhow::{Result, ensure};
 use helix_core::{
-    Rope,
+    Range, Rope, Selection, Transaction,
     history::{History, State},
 };
-use zess_protocol::document::{DocumentHistory, HistoryRevision};
+use zess_protocol::{
+    ProjectHistoryDirection, ProjectTransactionId,
+    document::{DocumentHistory, HistoryRevision},
+};
 
 use super::{
     EditGroup, EditOwner, EditTransaction, TextBuffer, replacements, selection_from_state,
     selection_state, transaction,
 };
 
+/// A committed edge on the active Helix branch. The marker expires on a
+/// fork before this edge or a history replacement, even if indices are reused.
+pub struct ProjectRevision {
+    before: usize,
+    after: usize,
+    marker: Weak<ProjectTransactionId>,
+}
+
+impl ProjectRevision {
+    pub fn is_active(&self) -> bool {
+        self.marker.strong_count() != 0
+    }
+}
+
+fn changed_ranges(transaction: &Transaction) -> Selection {
+    let mut old_end = 0;
+    let mut new_end = 0;
+    transaction
+        .changes_iter()
+        .map(|(start, end, insert)| {
+            let from = new_end + (start - old_end);
+            old_end = end;
+            new_end = from + insert.map_or(0, |value| value.chars().count());
+            Range::new(from, new_end)
+        })
+        .collect()
+}
+
 impl TextBuffer {
+    pub(crate) fn commit_revision(&mut self, transaction: &Transaction, original: &State) {
+        // Helix appends revisions, so all higher indices on this branch are
+        // descendants that the new commit removes from the redo path.
+        let current = self.history_revision();
+        while self
+            .project_revisions
+            .last_key_value()
+            .is_some_and(|(&revision, _)| revision > current)
+        {
+            self.project_revisions.pop_last();
+        }
+        self.history.commit_revision(transaction, original);
+    }
+
+    pub fn next_project_transaction(
+        &mut self,
+        direction: ProjectHistoryDirection,
+    ) -> Option<ProjectTransactionId> {
+        if self.has_pending_history() || self.project_revisions.is_empty() {
+            return None;
+        }
+        let revision = match direction {
+            ProjectHistoryDirection::Undo => self.history_revision(),
+            ProjectHistoryDirection::Redo => {
+                self.history.redo()?;
+                let next = self.history_revision();
+                self.history.undo();
+                next
+            }
+        };
+        self.project_revisions.get(&revision).map(|id| **id)
+    }
+
+    /// Commits a nonempty workspace edit after any open typing group.
+    pub fn commit_project_transaction(
+        &mut self,
+        id: ProjectTransactionId,
+        transaction: Transaction,
+    ) -> (ProjectRevision, Selection) {
+        let ranges = changed_ranges(&transaction);
+        let before = self
+            .commit_document_transaction(transaction)
+            .expect("prepared project edits contain at least one change");
+        let after = self.history_revision();
+        let marker = Arc::new(id);
+        let revision = ProjectRevision {
+            before,
+            after,
+            marker: Arc::downgrade(&marker),
+        };
+        self.project_revisions.insert(after, marker);
+        (revision, ranges)
+    }
+
+    pub fn validate_project_history(
+        &self,
+        revisions: &[ProjectRevision],
+        direction: ProjectHistoryDirection,
+    ) -> Result<()> {
+        ensure!(!self.readonly, "buffer is read-only");
+        ensure!(
+            !self.has_pending_history(),
+            "document has an unfinished edit"
+        );
+        let first = revisions
+            .first()
+            .expect("an edited document has a committed revision");
+        let last = revisions.last().unwrap();
+        ensure!(
+            revisions.iter().all(|revision| self
+                .project_revisions
+                .get(&revision.after)
+                .is_some_and(|marker| std::ptr::eq(Arc::as_ptr(marker), revision.marker.as_ptr()))),
+            "project edits no longer belong to the active history"
+        );
+        ensure!(
+            revisions
+                .windows(2)
+                .all(|pair| pair[0].after == pair[1].before),
+            "document has other edits between project revisions"
+        );
+        let expected = match direction {
+            ProjectHistoryDirection::Undo => last.after,
+            ProjectHistoryDirection::Redo => first.before,
+        };
+        ensure!(
+            self.history_revision() == expected,
+            "document has other edits at the history boundary"
+        );
+        Ok(())
+    }
+
+    /// Moves across the exact revisions validated for this document.
+    pub fn apply_project_history(
+        &mut self,
+        revisions: &[ProjectRevision],
+        direction: ProjectHistoryDirection,
+    ) -> Selection {
+        self.validate_project_history(revisions, direction)
+            .expect("all project documents must pass validation before applying history");
+        let mut ranges: Option<Selection> = None;
+        for _ in revisions {
+            let transaction = self
+                .move_history(direction)
+                .expect("each active project revision has a matching history step");
+            let changed = changed_ranges(&transaction);
+            ranges = Some(if let Some(previous) = ranges {
+                previous
+                    .map(transaction.changes())
+                    .into_iter()
+                    .chain(changed)
+                    .collect()
+            } else {
+                changed
+            });
+        }
+        ranges.expect("a project edit contains at least one revision")
+    }
+
     pub fn history_revision(&self) -> usize {
         self.history.current_revision()
     }
@@ -42,6 +197,7 @@ impl TextBuffer {
                         |view| view.selection.clone(),
                     );
                 Some(HistoryRevision {
+                    project: None,
                     changes: replacements(&group.transaction),
                     before: selection_state(&group.original.selection),
                     after: selection_state(&after),
@@ -70,6 +226,7 @@ impl TextBuffer {
             let before = selection_state(inverse.selection().expect("undo selection"));
             self.history.redo();
             revisions.push(HistoryRevision {
+                project: self.project_revisions.get(&revision).map(|id| **id),
                 changes,
                 before,
                 after,
@@ -108,6 +265,7 @@ impl TextBuffer {
             .as_deref()
             .map_or_else(|| self.rope.clone(), Rope::from_str);
         let mut history = History::default();
+        let mut projects = BTreeMap::new();
         for revision in &state.revisions {
             let forward = transaction(&rope, &revision.changes)?;
             let before = State {
@@ -117,6 +275,9 @@ impl TextBuffer {
             ensure!(forward.apply(&mut rope), "undo revision does not apply");
             let after = selection_from_state(&revision.after, rope.len_chars())?;
             history.commit_revision(&forward.with_selection(after), &before);
+            if let Some(id) = revision.project {
+                projects.insert(history.current_revision(), Arc::new(id));
+            }
         }
         while history.current_revision() > state.current {
             history.undo().unwrap().apply(&mut rope);
@@ -144,6 +305,7 @@ impl TextBuffer {
             "undo history does not match the document contents"
         );
         self.history = history;
+        self.project_revisions = projects;
         self.group = group;
         self.saved_revision = state.saved.unwrap_or(usize::MAX);
         Ok(())

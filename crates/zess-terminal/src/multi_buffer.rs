@@ -148,10 +148,15 @@ impl<F: Fn(usize) -> usize> SectionLayout<F> {
 pub(crate) struct FileHeader<'a> {
     pub(crate) title: &'a str,
     pub(crate) style: &'a str,
+    pub(crate) modified_before_edit: bool,
 }
 
 pub(crate) fn file_header(
-    FileHeader { title, style }: FileHeader<'_>,
+    FileHeader {
+        title,
+        style,
+        modified_before_edit,
+    }: FileHeader<'_>,
     width: usize,
     pane: Option<DocumentPane>,
     documents: &Documents,
@@ -159,13 +164,22 @@ pub(crate) fn file_header(
     config: Option<&StatusConfig>,
 ) -> FrameRow {
     let modified = pane.is_some_and(|pane| documents.is_modified(pane.buffer_id, state));
-    let text = if modified {
+    let text = if modified || modified_before_edit {
         let options = pane.map(|pane| text_view_options(state, pane, config).2);
-        let marker = status_format_template(config, options, "modified").unwrap_or_default();
+        let format = |name| status_format_template(config, options, name).unwrap_or_default();
+        let marker = if modified { format("modified") } else { "" };
+        let history = if modified_before_edit {
+            format("modified-before-edit")
+        } else {
+            ""
+        };
         let title_width = title.width();
         let available = width.saturating_sub(marker.width());
         let mut text = fit(title, available.min(title_width));
         text.push_str(marker);
+        if title_width + history.width() <= available {
+            text.push_str(history);
+        }
         fit(&text, width)
     } else {
         fit(title, width)

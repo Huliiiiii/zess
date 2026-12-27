@@ -100,6 +100,13 @@ impl Workbench {
                         .stack_page_info(page);
                     (title, modified)
                 }
+                LayerContent::ProjectEdits { transaction, .. } => (
+                    transaction.title.clone(),
+                    layer
+                        .content
+                        .document_ids()
+                        .any(|&id| self.documents.is_modified(id, state)),
+                ),
                 LayerContent::ProjectDiff { buffer_ids, .. } => (
                     "Project Diff".into(),
                     buffer_ids

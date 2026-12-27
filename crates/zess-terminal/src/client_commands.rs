@@ -1,23 +1,31 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result};
-use crossterm::event::Event;
 use zess_git::mutation::{CommitCommand, GitCommand};
 use zess_ipc::framing;
 use zess_plugin::HostRequest;
 use zess_protocol::{
-    ClientActionKind, ClientMessage, CommandAction, CommandOutcome, CommandTarget, MAX_INPUT_BYTES,
-    OperationResult, RequestId, ServerInstanceId, ServerMessage, editor_events::EventSource,
+    ClientActionKind, ClientMessage, CodeActionMenuId, CommandAction, CommandOutcome,
+    CommandTarget, MAX_INPUT_BYTES, OperationResult, RequestId, ServerInstanceId, ServerMessage,
+    editor_events::EventSource,
 };
 
 use super::{
-    ClientConnection, ClientUiState, Connection, RemoteStateCache, pages::PendingFileEdit,
-    workbench,
+    ClientConnection, ClientUiState, Connection, ReceivedInput, RemoteStateCache,
+    pages::PendingFileEdit, workbench,
 };
 
+pub(crate) enum DeferredInput {
+    Edit(
+        zess_protocol::workspace_view::DocumentPane,
+        workbench::FileEdit,
+    ),
+    Event(ReceivedInput),
+}
+
 enum FileRequest {
-    AwaitingAcceptance(VecDeque<Event>),
-    Accepted(VecDeque<Event>),
+    AwaitingAcceptance(VecDeque<ReceivedInput>),
+    Accepted(VecDeque<ReceivedInput>),
     Inactive,
 }
 
@@ -177,8 +185,29 @@ enum QueuedAction {
     Reload(u64),
 }
 
+impl QueuedAction {
+    fn prepare(
+        self,
+        documents: &mut crate::documents::Documents,
+        ui: &mut ClientUiState,
+    ) -> Option<(CommandAction, OperationCompletion)> {
+        Some(match self {
+            Self::Command(action, completion) => (action, completion),
+            Self::Reload(buffer_id) => match documents.reload_action(buffer_id) {
+                Ok(action) => (action, OperationCompletion::Reload { buffer_id }),
+                Err(error) => {
+                    documents.cancel_queued_reload(buffer_id);
+                    ui.show_error(zess_error::ErrorReport::capture(&error));
+                    return None;
+                }
+            },
+        })
+    }
+}
+
 enum CommandScope {
     Workspace,
+    WorkspaceEdit(Option<CodeActionMenuId>),
     Commit {
         _reservation: crate::documents::CommitReservation,
         file_request: FileRequest,
@@ -207,6 +236,8 @@ impl CommandScope {
                     },
                 }
             }
+            CommandAction::ApplyCodeAction { menu, .. } => CommandScope::WorkspaceEdit(Some(*menu)),
+            CommandAction::ProjectHistory { .. } => CommandScope::WorkspaceEdit(None),
             CommandAction::ClientExit { .. }
             | CommandAction::ForceClientExit { .. }
             | CommandAction::StopSession { .. } => CommandScope::Workspace,
@@ -283,6 +314,8 @@ pub(super) struct ClientCommands {
     interaction: u64,
     next_request_id: u64,
     queued: VecDeque<QueuedCommand>,
+    input_after_edit: VecDeque<ReceivedInput>,
+    offered_menu: Option<CodeActionMenuId>,
     operations: HashMap<RequestId, PendingOperation>,
     page_acks: HashSet<RequestId>,
     submitted_actions: HashSet<u64>,
@@ -295,6 +328,8 @@ impl ClientCommands {
             interaction: 0,
             next_request_id: 1,
             queued: VecDeque::new(),
+            input_after_edit: VecDeque::new(),
+            offered_menu: None,
             operations: HashMap::new(),
             page_acks: HashSet::new(),
             submitted_actions: HashSet::new(),
@@ -338,7 +373,7 @@ impl ClientCommands {
     // The session accepts one Git command per client and sends its Pending
     // result before polling Git for a file. An unconfirmed request may still
     // be rejected because an external command already owns the editor.
-    fn take_accepted_file_input(&mut self) -> VecDeque<Event> {
+    fn take_accepted_file_input(&mut self) -> VecDeque<ReceivedInput> {
         for operation in self.operations.values_mut() {
             if let CommandScope::Commit { file_request, .. } = &mut operation.scope
                 && let FileRequest::Accepted(events) = file_request
@@ -351,19 +386,80 @@ impl ClientCommands {
         VecDeque::new()
     }
 
-    pub(super) fn input_before_open(&mut self) -> Option<&mut VecDeque<Event>> {
-        self.operations
-            .values_mut()
-            .map(|op| &mut op.scope)
-            .chain(self.queued.iter_mut().map(|command| &mut command.scope))
-            .find_map(|scope| match scope {
-                CommandScope::Commit {
-                    file_request:
-                        FileRequest::AwaitingAcceptance(events) | FileRequest::Accepted(events),
-                    ..
-                } => Some(events),
-                _ => None,
-            })
+    pub(super) const fn offer_code_actions(&mut self, menu: CodeActionMenuId) {
+        self.offered_menu = Some(menu);
+    }
+
+    fn pending_scopes(&self) -> impl Iterator<Item = &CommandScope> {
+        self.queued
+            .iter()
+            .map(|command| &command.scope)
+            .chain(self.operations.values().map(|op| &op.scope))
+    }
+
+    fn workspace_edit_pending(&self) -> bool {
+        self.pending_scopes()
+            .any(|scope| matches!(scope, CommandScope::WorkspaceEdit(_)))
+    }
+
+    pub(super) fn code_actions_blocked(&self) -> bool {
+        self.pending_scopes().any(|scope| {
+            matches!(
+                scope,
+                CommandScope::WorkspaceEdit(_) | CommandScope::Workspace
+            )
+        })
+    }
+
+    pub(super) fn next_input(
+        &mut self,
+        workbench: &mut workbench::Workbench,
+    ) -> Option<DeferredInput> {
+        if self.workspace_edit_pending() {
+            return None;
+        }
+        workbench
+            .next_file_input()
+            .or_else(|| self.input_after_edit.pop_front().map(DeferredInput::Event))
+    }
+
+    pub(super) fn route_input(
+        &mut self,
+        input: ReceivedInput,
+        workbench: &mut workbench::Workbench,
+        synchronized: bool,
+    ) -> Option<ReceivedInput> {
+        if self.workspace_edit_pending() || (!synchronized && !self.input_after_edit.is_empty()) {
+            // Resizes and pointer events must see the same sequence of pane layouts.
+            self.input_after_edit.push_back(input);
+            return None;
+        }
+        if matches!(input, ReceivedInput::Resize(..)) {
+            return Some(input);
+        }
+        let waiting = if workbench.file_layer().is_some() {
+            workbench.queued_file_input(synchronized)
+        } else {
+            self.operations
+                .values_mut()
+                .map(|op| &mut op.scope)
+                .chain(self.queued.iter_mut().map(|command| &mut command.scope))
+                .find_map(|scope| match scope {
+                    CommandScope::Commit {
+                        file_request:
+                            FileRequest::AwaitingAcceptance(events) | FileRequest::Accepted(events),
+                        ..
+                    } => Some(events),
+                    _ => None,
+                })
+        };
+        if let Some(events) = waiting {
+            if input.is_key_or_paste() {
+                events.push_back(input);
+            }
+            return None;
+        }
+        Some(input)
     }
 
     pub(super) fn enqueue(
@@ -552,9 +648,13 @@ impl ClientCommands {
                         .operations
                         .values()
                         .any(|operation| operation.writes_index)
-                        || workbench.documents.pending_stages().next().is_some() =>
+                        || workbench.documents.pending_stages().next().is_some() => {}
+                CommandScope::WorkspaceEdit(_)
+                    if !workbench.documents.workspace_command_ready()
+                        && workbench.documents.conflict_notice().is_none()
+                        && !workbench.documents.has_closed_edits() =>
                 {
-                    continue;
+                    waiting_for_workspace = true;
                 }
                 CommandScope::Workspace
                     if !self.operations.is_empty()
@@ -630,18 +730,15 @@ impl ClientCommands {
         effects: &mut VecDeque<workbench::Effect>,
     ) -> Result<()> {
         while let Some(command) = self.ready_command(workbench) {
-            let (action, completion) = match command.action {
-                QueuedAction::Command(action, completion) => (action, completion),
-                QueuedAction::Reload(buffer_id) => {
-                    match workbench.documents.reload_action(buffer_id) {
-                        Ok(action) => (action, OperationCompletion::Reload { buffer_id }),
-                        Err(error) => {
-                            workbench.documents.cancel_queued_reload(buffer_id);
-                            ui.show_error(zess_error::ErrorReport::capture(&error));
-                            continue;
-                        }
-                    }
-                }
+            if matches!(command.scope, CommandScope::WorkspaceEdit(_))
+                && !workbench.documents.workspace_command_ready()
+            {
+                ui.show_notice("Resolve pending document conflicts before editing the workspace");
+                continue;
+            }
+            let Some((action, completion)) = command.action.prepare(&mut workbench.documents, ui)
+            else {
+                continue;
             };
             if matches!(action, CommandAction::ForceClientExit { .. })
                 && command.interaction != self.interaction
@@ -693,6 +790,9 @@ impl ClientCommands {
             if let OperationCompletion::Reload { buffer_id } = &completion {
                 workbench.documents.reload_submitted(*buffer_id);
             }
+            if let CommandScope::WorkspaceEdit(Some(_)) = command.scope {
+                self.offered_menu = None;
+            }
             self.operations.insert(
                 request_id,
                 PendingOperation {
@@ -706,7 +806,30 @@ impl ClientCommands {
             );
             active.send(&message)?;
         }
+        // A confirmed action can still be waiting for edits in other documents.
+        if let Some(menu) = self.offered_menu
+            && workbench.code_action_menu() != Some(menu)
+            && !self.queued.iter().any(
+                |command| matches!(command.scope, CommandScope::WorkspaceEdit(Some(id)) if id == menu),
+            )
+        {
+            self.offered_menu = None;
+            active.send(&ClientMessage::DismissCodeActions { menu })?;
+        }
         Ok(())
+    }
+
+    pub(super) fn expire_code_actions(&mut self, ui: &mut ClientUiState) {
+        self.offered_menu = None;
+        self.queued.retain(|command| {
+            if matches!(command.scope, CommandScope::WorkspaceEdit(Some(_))) {
+                ui.show_notice(
+                    "Code action cancelled because the connection was lost before submission",
+                );
+                return false;
+            }
+            true
+        });
     }
 
     pub(super) fn query_outstanding(
@@ -722,7 +845,10 @@ impl ClientCommands {
                 operation.exit_notice = ExitNotice::None;
             }
             if reattached
-                || matches!(operation.scope, CommandScope::Commit { .. })
+                || matches!(
+                    operation.scope,
+                    CommandScope::Commit { .. } | CommandScope::WorkspaceEdit(_)
+                )
                 || matches!(
                     operation.completion,
                     OperationCompletion::OpenDocument { .. }
@@ -872,6 +998,23 @@ impl ClientCommands {
         };
         self.complete_operation(operation, &outcome, state, workbench, ui, effects)?;
         match outcome {
+            CommandOutcome::ProjectEdited { transaction, error } => {
+                let focus = self.input_after_edit.iter().all(|event| match event {
+                    ReceivedInput::Resize(..) => true,
+                    ReceivedInput::Mouse(mouse) => {
+                        matches!(mouse.kind, zess_ui::MouseKind::Release)
+                    }
+                    ReceivedInput::Key(_) | ReceivedInput::Paste(_) => false,
+                });
+                effects.extend(workbench.code_action_applied(transaction, error, state, focus));
+                ui.dirty = true;
+                return Ok(true);
+            }
+            CommandOutcome::ProjectHistoryChanged { transaction, .. } => {
+                effects.extend(workbench.project_history_changed(&transaction));
+                ui.dirty = true;
+                return Ok(true);
+            }
             CommandOutcome::BufferClosed {
                 buffer_id,
                 replacement,
@@ -1013,6 +1156,8 @@ impl ClientCommands {
                     CommandOutcome::DocumentOpened { .. }
                     | CommandOutcome::DocumentLocationOpened { .. }
                     | CommandOutcome::DefinitionFound { .. }
+                    | CommandOutcome::ProjectEdited { .. }
+                    | CommandOutcome::ProjectHistoryChanged { .. }
                     | CommandOutcome::ScratchDiscarded { .. }
                     | CommandOutcome::PageApplied { .. },
                 ..

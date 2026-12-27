@@ -119,6 +119,10 @@ impl StackState {
     pub(in crate::workbench) fn invalidate_document(&mut self, buffer_id: u64) {
         let valid = |content: &mut LayerContent| match content {
             LayerContent::Document { buffer_id: id, .. } => *id != buffer_id,
+            LayerContent::ProjectEdits { transaction, .. } => !transaction
+                .documents
+                .iter()
+                .any(|edit| edit.buffer_id == buffer_id),
             LayerContent::ProjectDiff {
                 buffer_ids,
                 position,

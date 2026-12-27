@@ -1,6 +1,7 @@
 use super::*;
 use std::fs;
 
+mod editable_excerpts;
 mod editing;
 mod history;
 mod inlay;

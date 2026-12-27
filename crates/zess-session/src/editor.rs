@@ -49,6 +49,7 @@ mod lsp;
 mod navigation;
 mod pages;
 mod preview;
+mod project_history;
 mod resources;
 mod semantic;
 mod snapshot;
@@ -678,6 +679,7 @@ impl ClientState {
 pub struct Session {
     syntax_provider: Arc<dyn SyntaxProvider>,
     language_servers: lsp::LanguageServers,
+    project_history: project_history::ProjectHistory,
     file_watches: BTreeMap<BufferId, files::FileWatch>,
     workspace: PathBuf,
     name: Option<String>,
@@ -772,6 +774,7 @@ impl Session {
         let mut session = Self {
             syntax_provider,
             language_servers: lsp::LanguageServers::default(),
+            project_history: project_history::ProjectHistory::default(),
             file_watches: BTreeMap::new(),
             workspace,
             name: None,

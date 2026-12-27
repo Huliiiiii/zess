@@ -14,6 +14,7 @@ use helix_core::{
 };
 use helix_stdx::rope::RopeSliceExt;
 use zess_plugin::CommandCount;
+use zess_protocol::ProjectHistoryDirection;
 use zess_ui::ScrollMode;
 
 use super::{
@@ -146,7 +147,7 @@ impl TextBuffer {
         Some(prefix)
     }
 
-    fn toggle_comments(&mut self, id: u64, command: TextCommand) {
+    fn toggle_comments(&mut self, id: u64, command: TextCommand) -> Result<()> {
         let selection = self.views[&id].selection.clone();
         let config = self.language.as_ref().map(LanguageAttachment::config);
         let line_tokens = config.and_then(|config| config.comment_tokens.as_deref());
@@ -179,8 +180,9 @@ impl TextBuffer {
         } else {
             comment::toggle_line_comments(&self.rope, &selection, line_token)
         };
-        self.apply(id, transaction, None);
+        self.apply(id, transaction, None)?;
         self.views.get_mut(&id).unwrap().mode = TextMode::Normal;
+        Ok(())
     }
 
     fn goto_file_boundary(
@@ -189,12 +191,20 @@ impl TextBuffer {
         command: TextCommand,
         explicit_count: Option<usize>,
     ) -> bool {
+        let slice = self.rope.slice(..);
+        let excerpts = self.views[&id].editable_excerpts.as_ref();
         let line = match explicit_count {
             Some(count) => count.saturating_sub(1),
-            None if command == TextCommand::GotoFileStart => 0,
-            None => self.rope.len_lines() - 1,
+            None if command == TextCommand::GotoFileStart => excerpts
+                .and_then(|excerpts| excerpts.ranges().first())
+                .map_or(0, |range| slice.char_to_line(range.start)),
+            None => excerpts
+                .and_then(|excerpts| excerpts.ranges().last())
+                .map_or_else(
+                    || slice.len_lines() - 1,
+                    |range| slice.char_to_line(range.end),
+                ),
         };
-        let slice = self.rope.slice(..);
         let pos = slice.line_to_char(line.min(slice.len_lines() - 1));
         let extend = self.views[&id].mode == TextMode::Select;
         let selection = self.views[&id]
@@ -226,7 +236,7 @@ impl TextBuffer {
             .ensure_invariants(slice);
     }
 
-    fn change_indentation(&mut self, id: u64, command: TextCommand, count: usize) {
+    fn change_indentation(&mut self, id: u64, command: TextCommand, count: usize) -> Result<()> {
         let (style, tab_width) = self.indentation();
         let indent_width = style.indent_width(tab_width);
         let slice = self.rope.slice(..);
@@ -278,10 +288,10 @@ impl TextBuffer {
                 }
             }),
         );
-        self.apply(id, transaction, None);
+        self.apply(id, transaction, None)
     }
 
-    fn change_case(&mut self, id: u64, command: TextCommand) {
+    fn change_case(&mut self, id: u64, command: TextCommand) -> Result<()> {
         let transaction =
             Transaction::change_by_selection(&self.rope, &self.views[&id].selection, |range| {
                 let text = range.fragment(self.rope.slice(..));
@@ -301,7 +311,7 @@ impl TextBuffer {
                 };
                 (range.from(), range.to(), Some(value.into()))
             });
-        self.apply(id, transaction, None);
+        self.apply(id, transaction, None)
     }
 
     fn goto_syntax_object(
@@ -352,9 +362,7 @@ impl TextBuffer {
             .ensure_invariants(slice);
     }
 
-    fn enter_insert_mode(&mut self, id: u64, command: TextCommand) {
-        self.begin_group(id);
-
+    fn enter_insert_mode(&mut self, id: u64, command: TextCommand) -> Result<()> {
         let slice = self.rope.slice(..);
         let selection = self.views[&id].selection.clone().transform(|range| {
             let cursor = range.cursor(slice);
@@ -375,13 +383,19 @@ impl TextBuffer {
 
             Range::point(pos)
         });
+        let view = &self.views[&id];
+        if let Some(excerpts) = &view.editable_excerpts {
+            excerpts.check_selection(slice, &view.selection)?;
+            excerpts.check_selection(slice, &selection)?;
+        }
+        self.begin_group(id);
         let view = self.views.get_mut(&id).unwrap();
-
         view.selection = selection;
         view.mode = TextMode::Insert;
+        Ok(())
     }
 
-    fn add_newlines(&mut self, id: u64, command: TextCommand, count: usize) {
+    fn add_newlines(&mut self, id: u64, command: TextCommand, count: usize) -> Result<()> {
         let slice = self.rope.slice(..);
         let newlines = self.line_ending.as_str().repeat(count);
         let changes = self.views[&id].selection.iter().map(|range| {
@@ -395,7 +409,7 @@ impl TextBuffer {
             (pos, pos, Some(newlines.as_str().into()))
         });
         let transaction = Transaction::change(&self.rope, changes);
-        self.apply(id, transaction, None);
+        self.apply(id, transaction, None)
     }
 
     fn delete_or_change(
@@ -417,25 +431,32 @@ impl TextBuffer {
                     && range.from() == slice.line_to_char(first)
                     && range.to() == slice.line_to_char((last + 1).min(slice.len_lines()))
             });
-        let clipboard = if matches!(command, TextCommand::Delete | TextCommand::Change) {
-            self.yank(id, register)?
-        } else {
-            None
-        };
-
-        if changing {
-            self.views.get_mut(&id).unwrap().mode = TextMode::Insert;
-        }
-
-        self.replace_selections(id, &[String::new()], false, false);
+        let transaction = self.replacement(self.views[&id].selection.clone(), &[String::new()]);
+        let clipboard = self.apply_with(id, transaction, None, |buffer| {
+            let clipboard = if matches!(command, TextCommand::Delete | TextCommand::Change) {
+                buffer.yank(id, register)?
+            } else {
+                None
+            };
+            if changing {
+                buffer.views.get_mut(&id).unwrap().mode = TextMode::Insert;
+            }
+            Ok(clipboard)
+        })?;
         if whole_lines {
-            self.open_lines(id, true, count);
+            self.open_lines(id, true, count)?;
         }
 
         Ok(clipboard)
     }
 
-    fn paste_from_register(&mut self, id: u64, command: TextCommand, register: char, count: usize) {
+    fn paste_from_register(
+        &mut self,
+        id: u64,
+        command: TextCommand,
+        register: char,
+        count: usize,
+    ) -> Result<()> {
         if let Some(values) = self
             .read_register(id, register)
             .filter(|values| !values.is_empty())
@@ -460,14 +481,29 @@ impl TextBuffer {
                             )
                         }),
                 );
-                self.apply(id, transaction, None);
+                self.apply(id, transaction, None)?;
             } else {
-                self.paste(id, &values, command == TextCommand::PasteBefore);
+                let transaction =
+                    self.paste_transaction(id, &values, command == TextCommand::PasteBefore);
+                self.apply(id, transaction, None)?;
             }
         }
+        Ok(())
     }
 
-    fn undo_or_redo(&mut self, id: u64, command: TextCommand, count: usize) {
+    fn undo_or_redo(&mut self, id: u64, command: TextCommand, count: usize) -> Result<()> {
+        if self.views[&id].editable_excerpts.is_some() {
+            let direction = if command == TextCommand::Undo {
+                ProjectHistoryDirection::Undo
+            } else {
+                ProjectHistoryDirection::Redo
+            };
+            let (_, project) = self.excerpt_history_plan(id, direction, count)?;
+            anyhow::ensure!(
+                project.is_none(),
+                "Undo or redo this project edit from its own results page."
+            );
+        }
         self.commit_group();
 
         for _ in 0..count {
@@ -492,6 +528,7 @@ impl TextBuffer {
                 break;
             }
         }
+        Ok(())
     }
 
     fn start_regex_prompt(
@@ -628,7 +665,7 @@ impl TextBuffer {
             Selection::new(ranges, primary).ensure_invariants(slice);
     }
 
-    fn apply_insert_command(&mut self, id: u64, command: TextCommand) {
+    fn apply_insert_command(&mut self, id: u64, command: TextCommand) -> Result<()> {
         match command {
             TextCommand::DeleteBackward | TextCommand::DeleteForward => {
                 let selection = self.views[&id].selection.clone();
@@ -644,7 +681,7 @@ impl TextBuffer {
                     }),
                 );
 
-                self.apply(id, transaction, None);
+                self.apply(id, transaction, None)?;
             }
             TextCommand::InsertNewline => {
                 let line_ending = self.line_ending.as_str();
@@ -659,13 +696,14 @@ impl TextBuffer {
                     })
                     .collect::<Vec<_>>();
 
-                self.replace_selections(id, &values, false, false);
+                self.replace_selections(id, &values)?;
             }
             TextCommand::InsertTab => {
-                self.replace_selections(id, &[self.indentation().0.as_str().into()], false, false);
+                self.replace_selections(id, &[self.indentation().0.as_str().into()])?;
             }
             _ => unreachable!("only insert-mode editing commands should be applied here"),
         }
+        Ok(())
     }
 
     #[expect(
@@ -687,7 +725,7 @@ impl TextBuffer {
         match command {
             TextCommand::ToggleComments
             | TextCommand::ToggleLineComments
-            | TextCommand::ToggleBlockComments => self.toggle_comments(id, command),
+            | TextCommand::ToggleBlockComments => self.toggle_comments(id, command)?,
             TextCommand::SelectMode => {
                 let view = self.views.get_mut(&id).unwrap();
 
@@ -723,13 +761,13 @@ impl TextBuffer {
             }
             TextCommand::SelectLinesAbove => self.select_lines_above(id, count),
             TextCommand::Join | TextCommand::JoinSelectSpace => {
-                self.join_lines(id, command == TextCommand::JoinSelectSpace);
+                self.join_lines(id, command == TextCommand::JoinSelectSpace)?;
             }
             TextCommand::Indent | TextCommand::Unindent => {
-                self.change_indentation(id, command, count);
+                self.change_indentation(id, command, count)?;
             }
             TextCommand::SwitchCase | TextCommand::Lowercase | TextCommand::Uppercase => {
-                self.change_case(id, command);
+                self.change_case(id, command)?;
             }
             TextCommand::FlipSelections => {
                 let view = self.views.get_mut(&id).unwrap();
@@ -764,12 +802,12 @@ impl TextBuffer {
             TextCommand::Insert
             | TextCommand::Append
             | TextCommand::InsertLineStart
-            | TextCommand::AppendLineEnd => self.enter_insert_mode(id, command),
+            | TextCommand::AppendLineEnd => self.enter_insert_mode(id, command)?,
             TextCommand::OpenBelow | TextCommand::OpenAbove => {
-                self.open_lines(id, command == TextCommand::OpenAbove, count);
+                self.open_lines(id, command == TextCommand::OpenAbove, count)?;
             }
             TextCommand::AddNewlineAbove | TextCommand::AddNewlineBelow => {
-                self.add_newlines(id, command, count);
+                self.add_newlines(id, command, count)?;
             }
             TextCommand::Delete
             | TextCommand::Change
@@ -796,9 +834,9 @@ impl TextBuffer {
                 effect.message = Some("Clipboard write requested".into());
             }
             TextCommand::PasteAfter | TextCommand::PasteBefore | TextCommand::ReplaceWithYank => {
-                self.paste_from_register(id, command, register, count);
+                self.paste_from_register(id, command, register, count)?;
             }
-            TextCommand::Undo | TextCommand::Redo => self.undo_or_redo(id, command, count),
+            TextCommand::Undo | TextCommand::Redo => self.undo_or_redo(id, command, count)?,
             TextCommand::RepeatInsert => {
                 effect = self.repeat_insert(id, count)?;
             }
@@ -829,8 +867,16 @@ impl TextBuffer {
                 view.selection = view.selection.clone().into_single();
             }
             TextCommand::SelectAll => {
-                self.views.get_mut(&id).unwrap().selection =
-                    Selection::single(0, self.rope.len_chars());
+                let view = self.views.get_mut(&id).unwrap();
+                view.selection = if let Some(excerpts) = &view.editable_excerpts {
+                    excerpts
+                        .ranges()
+                        .iter()
+                        .map(|range| Range::new(range.start, range.end))
+                        .collect()
+                } else {
+                    Selection::single(0, self.rope.len_chars())
+                };
             }
             TextCommand::CopySelectionDown => self.copy_selection_down(id, count),
             TextCommand::Escape
@@ -864,10 +910,6 @@ impl TextBuffer {
         Ok(effect)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The command shares one view state while it records insert events, consumes counts and registers, and updates the mode and revision after execution."
-    )]
     pub fn execute_with_vertical_distance(
         &mut self,
         id: u64,
@@ -875,6 +917,39 @@ impl TextBuffer {
         source_distance: &dyn Fn(usize, usize) -> usize,
     ) -> Result<TextEffect> {
         self.ensure_view(id);
+        let view = &self.views[&id];
+        view.check_visible_selection(self.rope.slice(..))?;
+        let was_insert = view.mode == TextMode::Insert;
+        let register = view.register;
+        let effect = self
+            .execute_command_with_distance(id, command, source_distance)
+            .inspect_err(|_| {
+                let view = self.views.get_mut(&id).unwrap();
+                if view.editable_excerpts.is_some() && self.clipboard_input.is_none() {
+                    view.register = register;
+                }
+            })?;
+        if was_insert
+            && effect.clipboard_read.is_none()
+            && self.insert_playback == InsertPlayback::Idle
+            && let InsertRecording::Recording(recording) =
+                &mut self.views.get_mut(&id).unwrap().insert_recording
+        {
+            recording.events.push(InsertEvent::Command(command));
+        }
+        Ok(effect)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The command shares one view state while it records insert events, consumes counts and registers, and updates the mode and revision after execution."
+    )]
+    fn execute_command_with_distance(
+        &mut self,
+        id: u64,
+        command: TextCommand,
+        source_distance: &dyn Fn(usize, usize) -> usize,
+    ) -> Result<TextEffect> {
         if !command.starts_jump()
             && !matches!(
                 command,
@@ -887,15 +962,6 @@ impl TextBuffer {
         let old_version = self.version;
         let mut effect = TextEffect::default();
         let was_insert = self.views[&id].mode == TextMode::Insert;
-        if was_insert
-            && self.insert_playback == InsertPlayback::Idle
-            && command != TextCommand::RepeatInsert
-            && let InsertRecording::Recording(recording) =
-                &mut self.views.get_mut(&id).unwrap().insert_recording
-        {
-            recording.events.push(InsertEvent::Command(command));
-        }
-
         if command == TextCommand::Escape {
             self.set_text_mode(id, TextMode::Normal)?;
 
@@ -940,7 +1006,7 @@ impl TextBuffer {
         } else {
             register
         };
-        if !self.reading_clipboard
+        if self.clipboard_input.is_none()
             && matches!(read_register, '+' | '*')
             && matches!(
                 command,
@@ -974,7 +1040,7 @@ impl TextBuffer {
                 return Ok(effect);
             }
 
-            self.apply_insert_command(id, command);
+            self.apply_insert_command(id, command)?;
 
             self.refresh_cursors();
             effect.changed = old_version != self.version;
@@ -1000,13 +1066,15 @@ impl TextBuffer {
             self.commit_group();
         }
 
-        let mut effect = self.apply_command(
-            id,
-            command,
-            explicit_count,
-            selected_register,
-            source_distance,
-        )?;
+        let mut effect = self.with_visible_selection(id, |buffer| {
+            buffer.apply_command(
+                id,
+                command,
+                explicit_count,
+                selected_register,
+                source_distance,
+            )
+        })?;
 
         if register == '*' {
             effect.primary_clipboard = effect.clipboard.take();
@@ -1065,7 +1133,7 @@ impl TextBuffer {
         self.execute(id, command)
     }
 
-    fn insert_surround(&mut self, id: u64, open: &str, close: &str) {
+    fn insert_surround(&mut self, id: u64, open: &str, close: &str) -> Result<()> {
         let selection = &self.views[&id].selection;
         let mut changes = Vec::new();
         let mut ranges = SmallVec::new();
@@ -1082,10 +1150,10 @@ impl TextBuffer {
         }
         let transaction = Transaction::change(&self.rope, changes.into_iter());
         let selection = Selection::new(ranges, selection.primary_index());
-        self.apply(id, transaction, Some(selection));
+        self.apply(id, transaction, Some(selection))
     }
 
-    fn replace_surround(&mut self, id: u64, positions: &[usize], delimiter: char) {
+    fn replace_surround(&mut self, id: u64, positions: &[usize], delimiter: char) -> Result<()> {
         let (open, close) = helix_core::match_brackets::get_pair(delimiter);
         let mut changes = positions
             .as_chunks::<2>()
@@ -1100,7 +1168,7 @@ impl TextBuffer {
                 .into_iter()
                 .map(|(pos, ch)| (pos, pos + 1, Some(ch.to_string().into()))),
         );
-        self.apply(id, transaction, None);
+        self.apply(id, transaction, None)
     }
 
     fn apply_pending_input(
@@ -1126,7 +1194,7 @@ impl TextBuffer {
                     let (open, close) = helix_core::match_brackets::get_pair(character.unwrap());
                     (open.to_string(), close.to_string())
                 };
-                self.insert_surround(id, &open, &close);
+                self.insert_surround(id, &open, &close)?;
                 self.views.get_mut(&id).unwrap().mode = TextMode::Normal;
             }
             PendingInput::SurroundReplace | PendingInput::SurroundDelete if character.is_some() => {
@@ -1150,12 +1218,12 @@ impl TextBuffer {
                         &self.rope,
                         positions.into_iter().map(|pos| (pos, pos + 1)),
                     );
-                    self.apply(id, transaction, None);
+                    self.apply(id, transaction, None)?;
                     self.views.get_mut(&id).unwrap().mode = TextMode::Normal;
                 }
             }
             PendingInput::SurroundReplaceWith(positions) if character.is_some() => {
-                self.replace_surround(id, &positions, character.unwrap());
+                self.replace_surround(id, &positions, character.unwrap())?;
                 self.views.get_mut(&id).unwrap().mode = TextMode::Normal;
             }
             PendingInput::TextObject(object) => {
@@ -1202,7 +1270,7 @@ impl TextBuffer {
                         })
                         .collect::<Vec<_>>();
 
-                    self.replace_selections(id, &values, false, false);
+                    self.replace_selections(id, &values)?;
                 }
             }
             PendingInput::Register => {
@@ -1219,18 +1287,11 @@ impl TextBuffer {
     pub(super) fn input_event(&mut self, id: u64, key: TextInput) -> Result<TextEffect> {
         self.ensure_view(id);
 
+        self.views[&id].check_visible_selection(self.rope.slice(..))?;
         let old_version = self.version;
         let pending = self.views[&id].pending.clone();
         let mut effect = TextEffect::default();
         let character = key.character();
-
-        if self.views[&id].mode == TextMode::Insert
-            && self.insert_playback == InsertPlayback::Idle
-            && let InsertRecording::Recording(recording) =
-                &mut self.views.get_mut(&id).unwrap().insert_recording
-        {
-            recording.events.push(InsertEvent::Input(key));
-        }
 
         if key == TextInput::Escape && !matches!(pending, PendingInput::None) {
             self.cancel_pending_command(id);
@@ -1281,6 +1342,9 @@ impl TextBuffer {
                     };
                     let selection = Selection::single(range.anchor, range.head)
                         .ensure_invariants(self.rope.slice(..));
+                    if let Some(excerpts) = &view.editable_excerpts {
+                        excerpts.check_selection(self.rope.slice(..), &selection)?;
+                    }
                     effect.jumped = view.jump_to(selection);
                 }
             } else if index * 26 < words.len() {
@@ -1292,16 +1356,25 @@ impl TextBuffer {
             }
             self.cancel_pending_command(id);
         } else if !matches!(pending, PendingInput::None) {
-            self.apply_pending_input(id, pending, key)?;
+            self.with_visible_selection(id, |buffer| buffer.apply_pending_input(id, pending, key))?;
         } else if self.views[&id].mode == TextMode::Insert
             && !self.readonly
             && let Some(ch) = character
         {
+            self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::FollowSelection;
             if ch == '}' && self.is_rust() {
-                self.insert_closing_brace(id);
+                self.insert_closing_brace(id)?;
             } else {
-                self.replace_selections(id, &[ch.to_string()], false, false);
+                self.replace_selections(id, &[ch.to_string()])?;
             }
+        }
+
+        if self.views[&id].mode == TextMode::Insert
+            && self.insert_playback == InsertPlayback::Idle
+            && let InsertRecording::Recording(recording) =
+                &mut self.views.get_mut(&id).unwrap().insert_recording
+        {
+            recording.events.push(InsertEvent::Input(key));
         }
 
         if self.views[&id].mode != TextMode::Insert {

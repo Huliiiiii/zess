@@ -165,6 +165,8 @@ impl Workbench {
         }
         if let Some(manager) = manager {
             self.split_manager(target.view_id, manager);
+        } else if let PaneSurface::ProjectEdits(id) = self.pane_surface(source.view_id) {
+            self.split_project_edits(id, target.view_id);
         } else if git_layer {
             self.split_git_layer(source.view_id, target.view_id);
         }
@@ -257,11 +259,11 @@ impl Workbench {
         &mut self,
         event: &MouseEvent,
         state: &SessionSnapshot,
-    ) -> Option<PageMouseHit> {
+    ) -> Result<Option<PageMouseHit>> {
         let scroll_lines = state.editor_options.scroll_lines;
         let dragging = matches!(event.kind, MouseKind::Drag | MouseKind::Release);
         if dragging && self.hits.drag.is_some() {
-            return None;
+            return Ok(None);
         }
         let height = self.editor.source_height(self.height);
         let areas = self.pane_rectangles(self.width, height);
@@ -273,7 +275,7 @@ impl Workbench {
                 ),
                 ..*event
             };
-            return self.pages.mouse(&event, scroll_lines);
+            return Ok(self.pages.mouse(&event, scroll_lines));
         }
         let x = usize::from(event.column);
         let y = usize::from(event.row);
@@ -287,13 +289,15 @@ impl Workbench {
         if event.kind == MouseKind::Release {
             self.page_drag = None;
         }
-        let (pane, area) = hit?;
+        let Some((pane, area)) = hit else {
+            return Ok(None);
+        };
         let pressing = matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick);
         if pressing
             && self.active_pane() != Some(pane)
             && (self.prompt.is_some() || self.draft.is_some())
         {
-            return Some(PageMouseHit::Handled);
+            return Ok(Some(PageMouseHit::Handled));
         }
         let local = MouseEvent {
             kind: event.kind,
@@ -305,21 +309,36 @@ impl Workbench {
         let surface = self.pane_surface(pane.view_id);
         let hit = if matches!(surface, PaneSurface::Manager(_)) {
             if !state.editor_options.mouse || (dragging && self.page_drag.is_none()) {
-                return Some(PageMouseHit::Handled);
+                return Ok(Some(PageMouseHit::Handled));
             }
             if let Some((manager, layers)) = self.stack.manager_rows(pane.view_id) {
                 manager.mouse(&local, layers, scroll_lines);
             }
             PageMouseHit::Handled
+        } else if let PaneSurface::ProjectEdits(id) = surface {
+            if state.editor_options.mouse {
+                self.stack
+                    .edits
+                    .get_mut(&id)
+                    .context("project edits are no longer available")?
+                    .mouse(event, scroll_lines, &mut self.documents)?;
+            }
+            PageMouseHit::Handled
         } else if matches!(surface, PaneSurface::Page) {
-            self.pages_mut(pane.view_id)?.mouse(&local, scroll_lines)?
+            let Some(hit) = self
+                .pages_mut(pane.view_id)
+                .and_then(|pages| pages.mouse(&local, scroll_lines))
+            else {
+                return Ok(None);
+            };
+            hit
         } else {
-            return None;
+            return Ok(None);
         };
         if pressing {
             self.focus_pane(pane.view_id);
             self.page_drag = Some(pane.view_id);
         }
-        Some(hit)
+        Ok(Some(hit))
     }
 }

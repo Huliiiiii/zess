@@ -1,15 +1,16 @@
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use zess_error::ErrorReport;
 use zess_ipc::WakeSignal;
 use zess_protocol::{ClientMessage, ServerMessage, SessionStatus, workspace_view::DocumentPane};
-use zess_ui::{Frame, MouseEvent};
+use zess_ui::Frame;
 
 use crate::{
     ClickTracker, ClientConnection, ClientUiState, Clipboard, ConnectionFactory, ConnectionPage,
-    RemoteStateCache, SessionMenu, SessionMenuAction, SessionMenuLauncher, TerminalIo,
+    ReceivedInput, RemoteStateCache, SessionMenu, SessionMenuAction, SessionMenuLauncher,
+    TerminalIo,
     client_detach::LeaveTarget,
     encode_key, session_menu,
     terminal_frame::{PresentedFrame, render},
@@ -93,6 +94,10 @@ impl ClientScreen {
         session.remote.is_some()
             && !self.page.needs_attention()
             && !matches!(connection, ClientConnection::Failed { .. })
+    }
+
+    pub(super) const fn session_menu_active(&self) -> bool {
+        self.menu.is_some()
     }
 
     pub(super) fn open_session_menu(
@@ -186,7 +191,8 @@ impl ClientScreen {
             self.show_initial_progress |= self.page.awaiting_input();
             if editing {
                 let status = &session.remote.as_ref().unwrap().state.status;
-                let notice = ui.notice(status).filter(|notice| {
+                let waiting = session.code_actions.notice();
+                let notice = ui.notice(status).or(waiting.as_ref()).filter(|notice| {
                     !notice.errors.is_empty()
                         || session.detach.requested()
                         || (!session.workbench.editor.external_prompt()
@@ -206,22 +212,8 @@ impl ClientScreen {
                 || matches!(connection, ClientConnection::Failed { .. })
             {
                 self.workspace_frame = WorkspaceFrame::Hidden;
-                let failure;
-                let notice = match connection {
-                    ClientConnection::Failed { error, .. } => {
-                        self.page.failed = true;
-                        failure = SessionStatus::from_error(error);
-                        Some(&failure)
-                    }
-                    ClientConnection::Disconnected { .. } => ui.notice.as_ref(),
-                    _ => None,
-                };
-                let panel = self.page.frame_with_notice(
-                    width,
-                    height,
-                    session.remote.as_ref().map(|_| &self.frame),
-                    notice,
-                );
+                let panel =
+                    self.connection_frame(connection, ui, session.remote.is_some(), width, height);
                 render(
                     terminal.writer(),
                     &panel,
@@ -236,6 +228,28 @@ impl ClientScreen {
         Ok(())
     }
 
+    fn connection_frame(
+        &mut self,
+        connection: &ClientConnection,
+        ui: &ClientUiState,
+        show_previous: bool,
+        width: u16,
+        height: u16,
+    ) -> Frame {
+        let failure;
+        let notice = match connection {
+            ClientConnection::Failed { error, .. } => {
+                self.page.failed = true;
+                failure = SessionStatus::from_error(error);
+                Some(&failure)
+            }
+            ClientConnection::Disconnected { .. } => ui.notice.as_ref(),
+            _ => None,
+        };
+        self.page
+            .frame_with_notice(width, height, show_previous.then_some(&self.frame), notice)
+    }
+
     pub(super) fn dispatch(
         &mut self,
         input: InputEvent,
@@ -245,47 +259,69 @@ impl ClientScreen {
         session: &mut ClientSession<impl Clipboard>,
         ui: &mut ClientUiState,
     ) -> Result<InputOutcome> {
-        let (event, replay) = match input {
-            InputEvent::Terminal(event) => (event, false),
-            InputEvent::Replay(event) => (event, true),
-        };
-        let new_input = match &event {
-            Event::Paste(_) => true,
-            Event::Key(key) => key.kind != KeyEventKind::Release,
-            _ => false,
-        };
-        let observed_focus = match event {
-            Event::FocusGained => Some(true),
-            Event::FocusLost => Some(false),
-            _ => new_input.then_some(true),
-        };
-        if let Some(focused) = observed_focus {
-            ui.dirty |= session.workbench.set_terminal_focused(focused);
-            self.focus.observe(focused, connection)?;
-        }
-        if matches!(event, Event::FocusGained | Event::FocusLost) {
-            return Ok(InputOutcome::Continue);
-        }
-        if self.menu.is_some() && !matches!(event, Event::Resize(..)) {
-            if !matches!(event, Event::Mouse(_)) || terminal.mouse_capture() {
-                self.dispatch_menu(event, new_input, session, ui);
+        let replay = matches!(input, InputEvent::Replay(_));
+        let event = match input {
+            InputEvent::Terminal(event) => {
+                let focus = match event {
+                    Event::FocusGained | Event::Paste(_) => Some(true),
+                    Event::FocusLost => Some(false),
+                    Event::Key(key) if key.kind != KeyEventKind::Release => Some(true),
+                    _ => None,
+                };
+                if let Some(focused) = focus {
+                    ui.dirty |= session.workbench.set_terminal_focused(focused);
+                    self.focus.observe(focused, connection)?;
+                }
+                if self.menu.is_none()
+                    && !editing
+                    && !connection.attached()
+                    && let Some(outcome) = self.dispatch_connection(&event, connection, ui)
+                {
+                    return Ok(outcome);
+                }
+                if let Event::Mouse(mouse) = &event
+                    && matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_))
+                    && self
+                        .presented
+                        .as_ref()
+                        .is_some_and(|frame| frame.error_rows.contains(&mouse.row))
+                {
+                    self.clicks = ClickTracker::default();
+                    return Ok(InputOutcome::Continue);
+                }
+                let Some(event) = self.clicks.receive(event) else {
+                    return Ok(InputOutcome::Continue);
+                };
+                event
             }
+            InputEvent::Replay(event) => event,
+        };
+        if matches!(event, ReceivedInput::Mouse(_)) && !terminal.mouse_capture() {
             return Ok(InputOutcome::Continue);
         }
-        if !editing
-            && !connection.attached()
-            && let Some(outcome) = self.dispatch_connection(&event, connection, ui)
-        {
-            return Ok(outcome);
+        if self.menu.is_some() && !matches!(event, ReceivedInput::Resize(..)) {
+            self.dispatch_menu(event, session, ui);
+            return Ok(InputOutcome::Continue);
         }
         let synchronized = session.synchronized(connection);
-        if synchronized && new_input {
+        // Deferred input was received before the workspace edit reported its result.
+        if !replay && synchronized && event.is_key_or_paste() {
             ui.dismiss_notice(session.remote.as_ref());
         }
-        if !matches!(event, Event::Mouse(_)) {
-            self.clicks = ClickTracker::default();
+        if !matches!(event, ReceivedInput::Resize(..))
+            && (!editing
+                || session.detach.blocks_input()
+                || session.commands.blocks_input(connection.draining()))
+        {
+            return Ok(InputOutcome::Continue);
         }
-        if let Event::Resize(new_width, new_height) = event {
+        let Some(event) = session
+            .commands
+            .route_input(event, &mut session.workbench, synchronized)
+        else {
+            return Ok(InputOutcome::Continue);
+        };
+        if let ReceivedInput::Resize(new_width, new_height) = event {
             self.presented = None;
             self.workspace_frame = WorkspaceFrame::Hidden;
             self.size = (new_width, new_height);
@@ -299,38 +335,23 @@ impl ClientScreen {
             }
             return Ok(InputOutcome::Continue);
         }
-        if !editing
-            || session.detach.blocks_input()
-            || session.commands.blocks_input(connection.draining())
+        if matches!(self.workspace_frame, WorkspaceFrame::Retained(_)) {
+            self.workspace_frame = WorkspaceFrame::Hidden;
+            ui.dirty = true;
+            // A click on the old pixels cannot target the incoming document.
+            if matches!(event, ReceivedInput::Mouse(_)) {
+                return Ok(InputOutcome::Continue);
+            }
+        }
+        let escape = matches!(&event, ReceivedInput::Key(key) if key.code == KeyCode::Esc);
+        if !matches!(&event, ReceivedInput::Mouse(mouse) if matches!(mouse.kind, zess_ui::MouseKind::Release))
+            && let Some(active) = connection.attached_mut()
+            && session.code_actions.interrupt(escape, active)?
         {
+            ui.dirty = true;
             return Ok(InputOutcome::Continue);
         }
-        if !replay {
-            let queued = if session.workbench.file_layer().is_some() {
-                session.workbench.queued_file_input()
-            } else {
-                session.commands.input_before_open()
-            };
-            if let Some(events) = queued {
-                if new_input {
-                    events.push_back(event);
-                }
-                return Ok(InputOutcome::Continue);
-            }
-        }
-        if matches!(self.workspace_frame, WorkspaceFrame::Retained(_)) {
-            let pointer =
-                matches!(event, Event::Mouse(mouse) if crate::mouse_kind(mouse.kind).is_some());
-            if new_input || pointer {
-                self.workspace_frame = WorkspaceFrame::Hidden;
-                ui.dirty = true;
-            }
-            // A click on the old pixels cannot target the incoming document.
-            if pointer {
-                return Ok(InputOutcome::Continue);
-            }
-        }
-        self.dispatch_workbench(event, terminal, synchronized, session, ui)
+        self.dispatch_workbench(event, synchronized, session, ui)
     }
 
     fn dispatch_connection(
@@ -363,8 +384,7 @@ impl ClientScreen {
 
     fn dispatch_menu(
         &mut self,
-        event: Event,
-        new_input: bool,
+        event: ReceivedInput,
         session: &mut ClientSession<impl Clipboard>,
         ui: &mut ClientUiState,
     ) {
@@ -376,11 +396,11 @@ impl ClientScreen {
             .remote
             .as_ref()
             .expect("the Session Manager opens after attachment");
-        if new_input {
+        if event.is_key_or_paste() {
             ui.dismiss_notice(Some(remote));
         }
         let scroll_lines = remote.state.editor_options.scroll_lines;
-        match menu.event(event, &mut self.clicks, self.size, scroll_lines) {
+        match menu.event(event, self.size, scroll_lines) {
             Ok(SessionMenuAction::Continue | SessionMenuAction::Prompt { .. }) => {}
             Ok(SessionMenuAction::Close) => self.menu = None,
             Ok(SessionMenuAction::Switch(factory)) => {
@@ -403,9 +423,8 @@ impl ClientScreen {
     }
 
     fn dispatch_workbench(
-        &mut self,
-        event: Event,
-        terminal: &impl TerminalIo,
+        &self,
+        event: ReceivedInput,
         synchronized: bool,
         session: &mut ClientSession<impl Clipboard>,
         ui: &mut ClientUiState,
@@ -417,7 +436,7 @@ impl ClientScreen {
             .expect("the workbench receives input once a session snapshot is available")
             .state;
         let result = match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
+            ReceivedInput::Key(key) => {
                 if key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL) {
                     let notice =
                         match session
@@ -440,26 +459,9 @@ impl ClientScreen {
                     session.workbench.key(&key, state, width)
                 }
             }
-            Event::Paste(text) => session.workbench.paste(text, state),
-            Event::Mouse(mouse) if terminal.mouse_capture() => {
-                let Some(kind) =
-                    self.clicks
-                        .at(mouse.kind, mouse.column, mouse.row, Instant::now())
-                else {
-                    return Ok(InputOutcome::Continue);
-                };
-                session.workbench.mouse(
-                    &MouseEvent {
-                        kind,
-                        column: mouse.column,
-                        row: mouse.row,
-                    },
-                    state,
-                    width,
-                    height,
-                )
-            }
-            _ => return Ok(InputOutcome::Continue),
+            ReceivedInput::Paste(text) => session.workbench.paste(text, state),
+            ReceivedInput::Mouse(mouse) => session.workbench.mouse(&mouse, state, width, height),
+            ReceivedInput::Resize(..) => unreachable!("the screen consumes resize events"),
         };
         session.accept_input(result, synchronized, ui)
     }
@@ -574,12 +576,11 @@ impl EmbeddedSessionMenu {
 
     fn event(
         &mut self,
-        event: Event,
-        clicks: &mut ClickTracker,
+        event: ReceivedInput,
         (width, height): (u16, u16),
         scroll_lines: usize,
     ) -> Result<SessionMenuAction> {
-        let action = self.layer.event(event, clicks, width, height, scroll_lines);
+        let action = self.layer.event(event, width, height, scroll_lines);
         self.presented = None;
         action
     }

@@ -1,4 +1,5 @@
 mod clipboard_order;
+mod code_actions;
 mod command_order;
 mod document_reload;
 mod page_yank;
@@ -762,7 +763,9 @@ fn canceling_the_session_filter_restores_the_query_and_position_on_refreshed_row
     let height = 8;
     let mut clicks = ClickTracker::default();
     let mut event = |manager: &mut session_menu::SessionManagerLayer, event| {
-        manager.event(event, &mut clicks, width, height, 3).unwrap();
+        manager
+            .event(clicks.receive(event).unwrap(), width, height, 3)
+            .unwrap();
     };
     let frame = |manager: &mut session_menu::SessionManagerLayer| {
         manager.frame(width, height, std::collections::HashMap::default(), false)
@@ -1589,6 +1592,70 @@ fn reconnect_acknowledges_a_resent_result_without_applying_it_again() {
             .count(),
         1
     );
+}
+
+#[test]
+fn an_unavailable_plugin_action_reports_an_error_and_acknowledges_the_request() {
+    let phase = Arc::new(Phase::default());
+    let request = zess_plugin::HostRequest::Action {
+        name: zess_protocol::CODE_ACTION_COMMAND.into(),
+        argument: serde_json::Value::Null,
+    };
+    let stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (0, vec![attached(), review_snapshot(1)]),
+            (
+                2,
+                vec![ServerMessage::CommandResult {
+                    request_id: RequestId(1),
+                    server_instance: ServerInstanceId("server".into()),
+                    result: OperationResult::Completed {
+                        outcome: CommandOutcome::ClientRequest { request },
+                        state_revision: 1,
+                    },
+                }],
+            ),
+            (5, vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    let output = stream.output.clone();
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: VecDeque::from([
+            key(KeyCode::Enter),
+            None,
+            None,
+            key(KeyCode::Char('x')),
+            None,
+            None,
+        ]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([stream])),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+    let sent = messages(&output);
+    assert!(
+        String::from_utf8(terminal.output)
+            .unwrap()
+            .contains("an editable file is required")
+    );
+    assert!(sent.iter().any(|message| matches!(
+        message,
+        ClientMessage::ResultAck {
+            request_id: RequestId(1),
+            ..
+        }
+    )));
+    assert_eq!(invoked_commands(&sent), ["review.open", "review.archive"]);
 }
 
 #[test]

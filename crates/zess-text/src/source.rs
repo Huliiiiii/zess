@@ -80,6 +80,8 @@ impl TextBuffer {
     ) -> Result<TextEffect> {
         self.ensure_view(view);
         self.cancel_pending_command(view);
+        self.view(view)
+            .check_visible_selection(self.rope.slice(..))?;
         let (line, column) = self.view(view).cursor();
         let value = match command {
             SourceCopyCommand::SymbolName => {

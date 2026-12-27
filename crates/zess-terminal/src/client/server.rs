@@ -62,6 +62,17 @@ impl<C: Clipboard> ClientSession<C> {
                         .extend(self.workbench.apply_document(event, &state.state)?);
                     ui.dirty = true;
                 }
+                ServerMessage::CodeActions { id, result } => {
+                    if let Some(active) = connection.attached_mut() {
+                        self.code_actions.receive(id, result, active)?;
+                    }
+                }
+                ServerMessage::RefreshCodeActions { buffer_id } => {
+                    if let Some(active) = connection.attached_mut() {
+                        self.code_actions.refresh(buffer_id, active)?;
+                        ui.dirty |= self.workbench.invalidate_code_actions(buffer_id);
+                    }
+                }
                 ServerMessage::InlayHints {
                     view_id,
                     request,
@@ -255,6 +266,9 @@ impl<C: Clipboard> ClientSession<C> {
                     if !state.status.errors.contains(&report) {
                         ui.show_error(report);
                     }
+                }
+                if reconnecting {
+                    self.commands.expire_code_actions(ui);
                 }
                 self.commands.query_outstanding(
                     active,

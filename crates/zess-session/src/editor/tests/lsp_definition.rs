@@ -12,6 +12,7 @@ use zess_watcher::NativeWatchBackend;
 
 use super::*;
 
+mod code_actions;
 mod inlay_hints;
 
 struct DefinitionServer {

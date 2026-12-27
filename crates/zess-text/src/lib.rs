@@ -3,7 +3,7 @@
 //! Editing, grapheme movement, selection mapping, and branching history use
 //! Helix's MPL-2.0 core at the revision pinned in Cargo.toml.
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ops,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -31,6 +31,7 @@ use zess_ui::{FrameRow, JUMP_LABEL_STYLE, SELECTION_STYLE, ScrollMode, Span};
 mod commands;
 mod diagnostics;
 pub mod diff;
+mod excerpts;
 mod inlay;
 use inlay::DisplayLayout;
 mod jump;
@@ -45,7 +46,7 @@ pub use wrap::wrap_indicator_width;
 pub use zess_protocol::editor_events::Cursor;
 
 mod document;
-pub use document::DocumentStep;
+pub use document::{DocumentStep, ProjectRevision};
 mod language;
 pub mod runtime;
 
@@ -401,6 +402,7 @@ pub struct TextView {
     viewport_width: usize,
     viewport_height: usize,
     projection: Option<Projection>,
+    editable_excerpts: Option<excerpts::EditableExcerpts>,
     highlights: VisibleHighlights,
     inlay_hints: Vec<zess_protocol::InlayHint>,
     hints_version: u64,
@@ -427,6 +429,7 @@ impl Default for TextView {
             viewport_width: 0,
             viewport_height: 1,
             projection: None,
+            editable_excerpts: None,
             highlights: VisibleHighlights::default(),
             inlay_hints: Vec::new(),
             hints_version: 0,
@@ -731,6 +734,7 @@ pub struct TextBuffer {
     document_version: u64,
     recorded_changes: Option<Vec<document::RecordedStep>>,
     history: History,
+    project_revisions: BTreeMap<usize, Arc<zess_protocol::ProjectTransactionId>>,
     saved_revision: usize,
     saved_file: Option<SavedFile>,
     group: EditTransaction,
@@ -739,7 +743,7 @@ pub struct TextBuffer {
     registers: Registers,
     insert_history: InsertHistory,
     insert_playback: InsertPlayback,
-    reading_clipboard: bool,
+    clipboard_input: Option<(char, String)>,
     readonly: bool,
     language: Option<LanguageAttachment>,
     language_detection: LanguageDetection,
@@ -843,6 +847,7 @@ impl TextBuffer {
             document_version: 0,
             recorded_changes: None,
             history: History::default(),
+            project_revisions: BTreeMap::new(),
             saved_revision: 0,
             saved_file: None,
             group: EditTransaction::Idle,
@@ -851,7 +856,7 @@ impl TextBuffer {
             registers: Registers::default(),
             insert_history: InsertHistory::default(),
             insert_playback: InsertPlayback::Idle,
-            reading_clipboard: false,
+            clipboard_input: None,
             readonly: false,
             language: None,
             language_detection: LanguageDetection::Automatic,
@@ -1148,9 +1153,15 @@ impl TextBuffer {
         if self.readonly && is_insert {
             anyhow::bail!("buffer is read-only");
         }
+        let view = &self.views[&id];
+        let was_insert = view.mode == TextMode::Insert;
+        if is_insert
+            && !was_insert
+            && let Some(excerpts) = &view.editable_excerpts
+        {
+            excerpts.check_selection(self.rope.slice(..), &view.selection)?;
+        }
         self.cancel_pending_command(id);
-
-        let was_insert = self.views[&id].mode == TextMode::Insert;
 
         if !is_insert {
             self.commit_group();
@@ -1351,16 +1362,21 @@ impl TextBuffer {
                 ),
             "buffer is read-only"
         );
-        self.registers
-            .values
-            .lock()
-            .unwrap()
-            .insert(read.register, vec![text]);
         view.register = Some(read.register);
         view.count = read.count.into();
-        self.reading_clipboard = true;
+        self.clipboard_input = Some((read.register, text));
         let result = self.execute(id, read.command);
-        self.reading_clipboard = false;
+        let (register, text) = self
+            .clipboard_input
+            .take()
+            .expect("the clipboard command borrows the supplied input");
+        if result.is_ok() {
+            self.registers
+                .values
+                .lock()
+                .unwrap()
+                .insert(register, vec![text]);
+        }
         result
     }
 
@@ -1497,7 +1513,11 @@ impl TextBuffer {
         self.commit_group();
         self.cancel_pending_command(id);
         let view = self.views.get_mut(&id).unwrap();
-        view.selection = selection.ensure_invariants(self.rope.slice(..));
+        let selection = selection.ensure_invariants(self.rope.slice(..));
+        if !view.selection_is_visible(self.rope.slice(..), &selection) {
+            return;
+        }
+        view.selection = selection;
         view.scroll_mode = ScrollMode::FollowSelection;
         self.refresh_cursors();
     }
@@ -1657,6 +1677,9 @@ impl TextBuffer {
         let selection = Selection::point(pos).ensure_invariants(self.rope.slice(..));
 
         let view = self.views.get_mut(&id).unwrap();
+        if !view.selection_is_visible(self.rope.slice(..), &selection) {
+            return;
+        }
         view.selection = selection;
         view.scroll_mode = ScrollMode::FollowSelection;
         self.refresh_cursors();
@@ -1667,6 +1690,9 @@ impl TextBuffer {
             return Vec::new();
         };
         let text = self.rope.slice(..);
+        if view.check_visible_selection(text).is_err() {
+            return Vec::new();
+        }
         let selection = view.selection();
         if selection.len() == 1 && selection.primary().len() <= 1 {
             let range = selection.primary();
@@ -1720,6 +1746,9 @@ impl TextBuffer {
             return Vec::new();
         };
         let slice = self.rope.slice(..);
+        if view.check_visible_selection(slice).is_err() {
+            return Vec::new();
+        }
 
         view.selection
             .iter()
@@ -1774,8 +1803,13 @@ impl TextBuffer {
             })
             .collect();
 
-        self.views.get_mut(&id).unwrap().selection =
+        let view = self.views.get_mut(&id).unwrap();
+        let selection =
             Selection::new(ranges, primary.min(cursors.len() - 1)).ensure_invariants(slice);
+        if !view.selection_is_visible(slice, &selection) {
+            return;
+        }
+        view.selection = selection;
         self.refresh_cursors();
     }
 
@@ -1783,6 +1817,7 @@ impl TextBuffer {
         let slice = self.rope.slice(..);
 
         for view in self.views.values_mut() {
+            view.constrain_selection(slice);
             let pos = view.cursor_char(slice).min(slice.len_chars());
             let row = slice.char_to_line(pos);
 
@@ -1835,7 +1870,7 @@ impl TextBuffer {
                     },
                 ));
             }
-            self.history.commit_revision(
+            self.commit_revision(
                 &group.transaction.with_selection(selection),
                 &group.original,
             );
@@ -1843,10 +1878,38 @@ impl TextBuffer {
         }
     }
 
-    fn apply(&mut self, id: u64, transaction: Transaction, selection: Option<Selection>) {
-        if self.readonly {
-            return;
+    fn apply(
+        &mut self,
+        id: u64,
+        transaction: Transaction,
+        selection: Option<Selection>,
+    ) -> Result<()> {
+        self.apply_with(id, transaction, selection, |_| Ok(()))
+    }
+
+    fn apply_as_group(&mut self, id: u64, transaction: Transaction) -> Result<()> {
+        self.apply_with(id, transaction, None, |buffer| {
+            buffer.commit_group();
+            Ok(())
+        })?;
+        self.commit_group();
+        Ok(())
+    }
+
+    fn apply_with<T>(
+        &mut self,
+        id: u64,
+        transaction: Transaction,
+        selection: Option<Selection>,
+        prepare: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        anyhow::ensure!(!self.readonly, "buffer is read-only");
+        let view = &self.views[&id];
+        if let Some(excerpts) = &view.editable_excerpts {
+            excerpts.check_selection(self.rope.slice(..), &view.selection)?;
+            excerpts.check_transaction(&transaction)?;
         }
+        let result = prepare(self)?;
 
         self.begin_group(id);
         if let Some(steps) = &mut self.recorded_changes
@@ -1870,6 +1933,7 @@ impl TextBuffer {
         };
 
         group.transaction = group.transaction.clone().compose(transaction);
+        Ok(result)
     }
 
     // Equal line counts alone miss deletions followed by insertions elsewhere.
@@ -1930,6 +1994,9 @@ impl TextBuffer {
                 view.cancel_pending_input(self.rope.slice(..));
                 view.inlay_hints.clear();
                 view.selection = view.selection.clone().map(changes);
+                if let Some(excerpts) = &mut view.editable_excerpts {
+                    excerpts.map(changes);
+                }
                 if syntax_failed {
                     view.highlights.clear();
                 } else if let Some(old) = &old_rope {
@@ -1942,14 +2009,10 @@ impl TextBuffer {
             }
         }
 
-        if let Some(id) = id {
-            let view = self.views.get_mut(&id).unwrap();
-            if !changes.is_empty() {
-                view.scroll_mode = ScrollMode::FollowSelection;
-            }
-            if let Some(selection) = selection.or_else(|| transaction.selection().cloned()) {
-                view.selection = selection;
-            }
+        if let Some(id) = id
+            && let Some(selection) = selection.or_else(|| transaction.selection().cloned())
+        {
+            self.views.get_mut(&id).unwrap().selection = selection;
         }
 
         let slice = self.rope.slice(..);
@@ -1963,44 +2026,34 @@ impl TextBuffer {
         self.refresh_cursors();
     }
 
-    fn replace_selections(&mut self, id: u64, values: &[String], insert: bool, before: bool) {
-        if values.is_empty() {
-            return;
-        }
-
-        let selection = self.views[&id].selection.clone();
+    fn replacement(&self, selection: Selection, values: &[String]) -> Transaction {
         let transaction = Transaction::change(
             &self.rope,
             selection.iter().enumerate().map(|(index, range)| {
-                let (from, to) = if insert {
-                    let pos = if before { range.from() } else { range.to() };
-
-                    (pos, pos)
-                } else {
-                    (range.from(), range.to())
-                };
-
                 (
-                    from,
-                    to,
+                    range.from(),
+                    range.to(),
                     Some(values[index.min(values.len() - 1)].as_str().into()),
                 )
             }),
         );
         let selection = selection.transform(|range| {
-            let pos = if insert && !before {
-                range.to()
-            } else {
-                range.from()
-            };
-
-            Range::point(transaction.changes().map_pos(pos, Assoc::After))
+            Range::point(transaction.changes().map_pos(range.from(), Assoc::After))
         });
+        transaction.with_selection(selection)
+    }
 
-        self.apply(id, transaction, Some(selection));
+    fn replace_selections(&mut self, id: u64, values: &[String]) -> Result<()> {
+        let transaction = self.replacement(self.views[&id].selection.clone(), values);
+        self.apply(id, transaction, None)
     }
 
     fn read_register(&self, id: u64, register: char) -> Option<Vec<String>> {
+        if let Some((source, text)) = &self.clipboard_input
+            && *source == register
+        {
+            return Some(vec![text.clone()]);
+        }
         match register {
             '_' => Some(Vec::new()),
             '#' => Some(
@@ -2052,7 +2105,6 @@ impl TextBuffer {
     ) -> Result<TextEffect> {
         anyhow::ensure!(!self.readonly, "buffer is read-only");
         self.ensure_view(id);
-        self.commit_group();
         let previous = self.version;
         let transaction = Transaction::change(
             &self.rope,
@@ -2062,8 +2114,7 @@ impl TextBuffer {
                 (!replacement.is_empty()).then_some(replacement.into()),
             )),
         );
-        self.apply(id, transaction, None);
-        self.commit_group();
+        self.apply_as_group(id, transaction)?;
         Ok(TextEffect {
             changed: self.version != previous,
             ..TextEffect::default()
@@ -2076,21 +2127,24 @@ impl TextBuffer {
         if text.is_empty() {
             return Ok(TextEffect::default());
         }
-        self.commit_group();
         let old_version = self.version;
         let text = text.to_owned();
-        if self.views[&id].mode == TextMode::Insert {
-            self.replace_selections(id, std::slice::from_ref(&text), false, false);
-            if self.insert_playback == InsertPlayback::Idle
-                && let InsertRecording::Recording(recording) =
-                    &mut self.views.get_mut(&id).unwrap().insert_recording
-            {
-                recording.events.push(InsertEvent::Paste(text));
-            }
+        let values = std::slice::from_ref(&text);
+        let insert = self.views[&id].mode == TextMode::Insert;
+        let transaction = if insert {
+            self.replacement(self.views[&id].selection.clone(), values)
         } else {
-            self.paste(id, &[text], false);
+            self.paste_transaction(id, values, false)
+        };
+        self.apply_as_group(id, transaction)?;
+        self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::FollowSelection;
+        if insert
+            && self.insert_playback == InsertPlayback::Idle
+            && let InsertRecording::Recording(recording) =
+                &mut self.views.get_mut(&id).unwrap().insert_recording
+        {
+            recording.events.push(InsertEvent::Paste(text));
         }
-        self.commit_group();
         Ok(TextEffect {
             changed: old_version != self.version,
             ..TextEffect::default()
@@ -2146,7 +2200,7 @@ impl TextBuffer {
         result
     }
 
-    fn join_lines(&mut self, id: u64, select_space: bool) {
+    fn join_lines(&mut self, id: u64, select_space: bool) -> Result<()> {
         let slice = self.rope.slice(..);
         let mut changes = Vec::new();
         for range in &self.views[&id].selection {
@@ -2187,7 +2241,7 @@ impl TextBuffer {
         changes.sort_unstable_by_key(|(from, _, _)| *from);
         changes.dedup();
         if changes.is_empty() {
-            return;
+            return Ok(());
         }
         let transaction = Transaction::change(&self.rope, changes.iter().cloned());
         let selection = if select_space {
@@ -2203,13 +2257,10 @@ impl TextBuffer {
         } else {
             None
         };
-        self.apply(id, transaction, selection);
+        self.apply(id, transaction, selection)
     }
 
-    fn paste(&mut self, id: u64, values: &[String], before: bool) {
-        if values.is_empty() {
-            return;
-        }
+    fn paste_transaction(&self, id: u64, values: &[String], before: bool) -> Transaction {
         let slice = self.rope.slice(..);
         let selection = self.views[&id].selection.clone();
         let linewise = values
@@ -2237,9 +2288,11 @@ impl TextBuffer {
                 (pos, pos, Some(value.as_str().into()))
             }),
         );
-        let selection = (self.views[&id].mode == TextMode::Normal)
-            .then(|| Selection::new(ranges, selection.primary_index()));
-        self.apply(id, transaction, selection);
+        if self.views[&id].mode == TextMode::Normal {
+            transaction.with_selection(Selection::new(ranges, selection.primary_index()))
+        } else {
+            transaction
+        }
     }
 
     fn start_word_jump(&mut self, id: u64) {
@@ -2268,6 +2321,19 @@ impl TextBuffer {
                 };
                 Vec::from_iter(std::iter::once(visible))
             }
+        };
+        let ranges: Vec<_> = if let Some(excerpts) = &view.editable_excerpts {
+            ranges
+                .into_iter()
+                .flat_map(|visible| {
+                    excerpts.ranges().iter().filter_map(move |excerpt| {
+                        let chars = visible.start.max(excerpt.start)..visible.end.min(excerpt.end);
+                        (!chars.is_empty()).then_some(chars)
+                    })
+                })
+                .collect()
+        } else {
+            ranges
         };
         let cursor = view.selection.primary().cursor(slice);
         let mut forward = ranges
@@ -2482,9 +2548,7 @@ impl TextBuffer {
         self.views.get_mut(&id).unwrap().selection = selection.ensure_invariants(slice);
     }
 
-    fn open_lines(&mut self, id: u64, above: bool, count: usize) {
-        self.begin_group(id);
-
+    fn open_lines(&mut self, id: u64, above: bool, count: usize) -> Result<()> {
         let line_ending = self.line_ending.as_str();
         let selection = self.views[&id].selection.clone();
         let mut changes = Vec::new();
@@ -2527,8 +2591,10 @@ impl TextBuffer {
             selection.primary_index(),
         );
 
-        self.views.get_mut(&id).unwrap().mode = TextMode::Insert;
-        self.apply(id, transaction, Some(selection));
+        self.apply_with(id, transaction, Some(selection), |buffer| {
+            buffer.views.get_mut(&id).unwrap().mode = TextMode::Insert;
+            Ok(())
+        })
     }
 
     fn detect_language(&self, path: &Path) -> Option<LanguageAttachment> {
@@ -2624,9 +2690,7 @@ impl TextBuffer {
         indentation
     }
 
-    fn insert_closing_brace(&mut self, id: u64) {
-        self.begin_group(id);
-
+    fn insert_closing_brace(&mut self, id: u64) -> Result<()> {
         let slice = self.rope.slice(..);
         let language = &mut self.language;
         let selection = self.views[&id].selection.clone().transform(|range| {
@@ -2692,8 +2756,8 @@ impl TextBuffer {
             Range::new(range.head - removed, range.head)
         });
 
-        self.views.get_mut(&id).unwrap().selection = selection;
-        self.replace_selections(id, &["}".into()], false, false);
+        let transaction = self.replacement(selection, &["}".into()]);
+        self.apply(id, transaction, None)
     }
 
     fn find_character(
@@ -2765,6 +2829,7 @@ impl TextBuffer {
     ) -> Result<()> {
         let slice = self.rope.slice(..);
         let view = self.views.get_mut(&id).unwrap();
+        view.check_visible_selection(slice)?;
         if matches!(operation, TextPromptKind::Select | TextPromptKind::Split) {
             let selection = if operation == TextPromptKind::Select {
                 helix_core::selection::select_on_matches(slice, &view.selection, regex)
@@ -2784,7 +2849,28 @@ impl TextBuffer {
             helix_core::graphemes::ensure_grapheme_boundary_next(slice, primary.to())
         };
         let start = slice.char_to_byte(start);
-        let found = if operation == TextPromptKind::SearchBackward {
+        let found = if let Some(excerpts) = &view.editable_excerpts {
+            let backward = operation == TextPromptKind::SearchBackward;
+            let search = |bounds: ops::Range<usize>| {
+                let mut ranges = excerpts.ranges().iter().filter_map(|range| {
+                    let from = slice.char_to_byte(range.start).max(bounds.start);
+                    let to = slice.char_to_byte(range.end).min(bounds.end);
+                    (from <= to).then_some(from..to)
+                });
+                if backward {
+                    ranges
+                        .rev()
+                        .find_map(|range| regex.find_iter(slice.regex_input_at_bytes(range)).last())
+                } else {
+                    ranges.find_map(|range| regex.find(slice.regex_input_at_bytes(range)))
+                }
+            };
+            if backward {
+                search(0..start).or_else(|| search(start..slice.len_bytes()))
+            } else {
+                search(start..slice.len_bytes()).or_else(|| search(0..slice.len_bytes()))
+            }
+        } else if operation == TextPromptKind::SearchBackward {
             regex
                 .find_iter(slice.regex_input_at_bytes(..start))
                 .last()
@@ -2844,11 +2930,15 @@ impl TextBuffer {
         } else {
             Selection::point(position)
         };
-        view.selection = if view.mode == TextMode::Insert && !extend {
+        let selection = if view.mode == TextMode::Insert && !extend {
             selection
         } else {
             selection.ensure_invariants(slice)
         };
+        if !view.selection_is_visible(slice, &selection) {
+            return;
+        }
+        view.selection = selection;
         view.scroll_mode = ScrollMode::FollowSelection;
         self.refresh_cursors();
     }

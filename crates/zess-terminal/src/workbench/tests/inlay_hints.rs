@@ -244,3 +244,44 @@ fn a_metadata_change_refreshes_pending_and_visible_hints_in_every_split() {
         assert_no_requests(&mut terminal);
     }
 }
+
+#[test]
+fn capability_changes_during_a_prefix_keep_valid_bindings_and_consume_cancelled_keys() {
+    use zess_protocol::{CODE_ACTION_COMMAND, CODE_ACTION_KEY_SCOPE, INLAY_HINTS_KEY_SCOPE};
+    let mut terminal = editor("x = 1");
+    terminal.bindings(&[
+        ("text", "normal", &["i"], "insert"),
+        ("text", "normal", &["a"], "append"),
+        (
+            CODE_ACTION_KEY_SCOPE,
+            "normal",
+            &["space", "a"],
+            CODE_ACTION_COMMAND,
+        ),
+        (
+            INLAY_HINTS_KEY_SCOPE,
+            "normal",
+            &["space", "i"],
+            TOGGLE_INLAY_HINTS_COMMAND,
+        ),
+    ]);
+    terminal.state.buffers[0].lsp.code_action = true;
+    terminal.key("space");
+    terminal.state.buffers[0].lsp.inlay_hints = false;
+    assert!(matches!(
+        terminal.key("a").as_slice(),
+        [super::Effect::CodeActions(_)]
+    ));
+    for key in ["a", "i"] {
+        terminal.state.buffers[0].lsp.inlay_hints = true;
+        terminal.state.buffers[0].lsp.code_action = true;
+        terminal.key("space");
+        terminal.state.buffers[0].lsp.inlay_hints = false;
+        terminal.state.buffers[0].lsp.code_action = false;
+        assert!(terminal.key(key).is_empty());
+        assert_eq!(
+            terminal.workbench.documents.mode(7, terminal.active_view()),
+            Some("normal")
+        );
+    }
+}

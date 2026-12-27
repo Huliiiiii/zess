@@ -2,6 +2,7 @@ use super::*;
 use zess_plugin::{CommandImplementation, Registry};
 use zess_ui::{FrameRow, Span};
 
+mod picker;
 mod rendering;
 
 fn commands() -> Registry<()> {

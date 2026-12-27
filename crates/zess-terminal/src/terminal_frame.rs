@@ -541,6 +541,7 @@ impl TerminalFooter {
 }
 
 pub(super) struct PresentedFrame {
+    pub(super) error_rows: std::ops::Range<u16>,
     size: (u16, u16),
     body: TerminalRows,
     footer: TerminalFooter,
@@ -734,6 +735,7 @@ pub(super) fn render(
     .context("flush terminal frame")?;
 
     *presented = Some(PresentedFrame {
+        error_rows: error_start..body_height,
         size: (width, height),
         body,
         footer,

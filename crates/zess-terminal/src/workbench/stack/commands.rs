@@ -182,6 +182,9 @@ impl Workbench {
             ) => {
                 return Ok(false);
             }
+            (WriteOrQuit::Write { path: Some(_), .. }, LayerContent::ProjectEdits { .. }) => {
+                anyhow::bail!("Open the full file to save it under a different path.")
+            }
             (WriteOrQuit::Write { close, .. }, _) => {
                 self.save_layers(vec![id], close, state, effects)?;
             }

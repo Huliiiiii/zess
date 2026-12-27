@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, mpsc::TryRecvError},
@@ -9,16 +9,16 @@ use std::{
 use anyhow::{Context, Result, bail};
 use helix_core::{Rope, line_ending::line_end_char_index};
 use helix_lsp_types::{
-    GotoDefinitionResponse, OneOf, Position, PositionEncodingKind, PublishDiagnosticsParams,
-    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncSaveOptions, Url,
+    CodeActionProviderCapability, Diagnostic, GotoDefinitionResponse, OneOf, Position,
+    PositionEncodingKind, PublishDiagnosticsParams, ServerCapabilities, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextDocumentSyncSaveOptions, Url,
 };
 use serde_json::{Value, json};
 use zess_platform::{ProcessRunner, ProcessSpec};
 use zess_text::TextBuffer;
 
 use super::{
-    Definition, DefinitionResult, Feature, PendingRequest, Response, ServerInstance,
+    Definition, DefinitionResult, Feature, PendingRequest, Request, Response, ServerInstance,
     transport::{DocumentText, Event, Transport},
 };
 
@@ -106,8 +106,10 @@ impl Encoding {
 
 struct OpenDocument {
     version: u64,
+    synchronized: bool,
     text: Rope,
-    diagnostics: Vec<Range<usize>>,
+    diagnostics: Vec<(Range<usize>, Diagnostic)>,
+    refresh_actions: bool,
 }
 
 #[expect(
@@ -120,6 +122,53 @@ enum Phase {
     ShuttingDown(Instant),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CommandId(u64);
+
+// applyEdit carries no parent request ID. A cancelled command still owns the
+// connection's command slot until its final response, but cannot edit anything.
+#[derive(Default)]
+enum CommandState {
+    #[default]
+    Idle,
+    Executing(RunningCommand),
+    Cancelling(CommandId),
+}
+
+struct RunningCommand {
+    id: CommandId,
+    owner: Option<String>,
+    operation: String,
+    deadline: Instant,
+    edits: VecDeque<EditRequest>,
+}
+
+impl RunningCommand {
+    fn response(self, result: Result<Value>, encoding: Encoding) -> Response {
+        Response {
+            pending: PendingRequest {
+                owner: self.owner,
+                target: Request::Execute(self.operation),
+            },
+            result,
+            encoding,
+        }
+    }
+}
+
+enum EditRequest {
+    Queued { id: Value, edit: Value },
+    Preparing { id: Value },
+}
+
+impl EditRequest {
+    const fn id(&self) -> &Value {
+        match self {
+            Self::Queued { id, .. } | Self::Preparing { id } => id,
+        }
+    }
+}
+
 pub(super) struct Server {
     transport: Transport,
     phase: Phase,
@@ -129,6 +178,7 @@ pub(super) struct Server {
     documents: HashMap<Url, OpenDocument>,
     diagnostics_changed: bool,
     requests: HashMap<u64, (PendingRequest, Instant)>,
+    command: CommandState,
     pub(super) instance: ServerInstance,
     pub(super) refresh_hints: bool,
     next_id: u64,
@@ -166,11 +216,21 @@ impl Server {
                         "general": { "positionEncodings": ["utf-8", "utf-16", "utf-32"] },
                         "textDocument": {
                             "definition": { "linkSupport": true },
-                            "publishDiagnostics": { "versionSupport": true },
+                            "publishDiagnostics": { "versionSupport": true, "dataSupport": true },
+                            "codeAction": {
+                                "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [
+                                    "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                                    "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"
+                                ] } },
+                                "isPreferredSupport": true, "disabledSupport": true, "dataSupport": true,
+                                "resolveSupport": { "properties": ["edit", "command"] }
+                            },
                             "inlayHint": {},
                         },
                         "workspace": {
-                            "configuration": true, "workspaceFolders": true,
+                            "configuration": true, "workspaceFolders": true, "applyEdit": true,
+                            "workspaceEdit": { "documentChanges": true, "failureHandling": "transactional" },
+                            "executeCommand": { "dynamicRegistration": false },
                             "inlayHint": { "refreshSupport": true }
                         },
                     },
@@ -188,6 +248,7 @@ impl Server {
             documents: HashMap::new(),
             diagnostics_changed: false,
             requests: HashMap::new(),
+            command: CommandState::Idle,
             next_id: 2,
             instance,
             refresh_hints: false,
@@ -223,6 +284,13 @@ impl Server {
                 caps.definition_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
+            Feature::CodeAction => matches!(
+                caps.code_action_provider,
+                Some(
+                    CodeActionProviderCapability::Simple(true)
+                        | CodeActionProviderCapability::Options(_)
+                )
+            ),
             Feature::InlayHints => matches!(
                 caps.inlay_hint_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
@@ -230,6 +298,25 @@ impl Server {
             Feature::Diagnostics => true,
             _ => false,
         })
+    }
+
+    pub(super) fn can_resolve(&self) -> bool {
+        matches!(self.capabilities().and_then(|caps| caps.code_action_provider.as_ref()),
+            Some(CodeActionProviderCapability::Options(options)) if options.resolve_provider == Some(true))
+    }
+
+    pub(super) fn validate_command(&self, name: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.capabilities()
+                .and_then(|caps| caps.execute_command_provider.as_ref())
+                .is_some_and(|provider| provider.commands.iter().any(|command| command == name)),
+            "the language server does not support command {name}"
+        );
+        anyhow::ensure!(
+            matches!(self.command, CommandState::Idle),
+            "the language server is already executing a command"
+        );
+        Ok(())
     }
 
     fn open_close(&self) -> bool {
@@ -243,12 +330,18 @@ impl Server {
         }
     }
 
+    pub(super) fn synchronized(&self, uri: &Url, version: u64) -> bool {
+        self.documents
+            .get(uri)
+            .is_some_and(|document| document.synchronized && document.version == version)
+    }
+
     pub(super) fn sync(&mut self, uri: &Url, language: &str, text: &TextBuffer) -> Result<()> {
         let Some(capabilities) = self.capabilities() else {
             return Ok(());
         };
         let version = text.document_version();
-        if let Some(previous) = self.documents.get(uri) {
+        let synchronized = if let Some(previous) = self.documents.get(uri) {
             if previous.version == version {
                 return Ok(());
             }
@@ -285,6 +378,7 @@ impl Server {
                 Some(DocumentText::Change(text.rope().clone())),
             )?;
             self.diagnostics_changed |= !previous.diagnostics.is_empty();
+            previous.synchronized || change == Some(TextDocumentSyncKind::FULL)
         } else if self.open_close() {
             self.notify(
                 "textDocument/didOpen",
@@ -295,13 +389,18 @@ impl Server {
                 }),
                 Some(DocumentText::Open(text.rope().clone())),
             )?;
-        }
+            true
+        } else {
+            false
+        };
         self.documents.insert(
             uri.clone(),
             OpenDocument {
                 version,
+                synchronized,
                 text: text.rope().clone(),
                 diagnostics: Vec::new(),
+                refresh_actions: false,
             },
         );
         Ok(())
@@ -382,6 +481,100 @@ impl Server {
         pending
     }
 
+    pub(super) fn execute(
+        &mut self,
+        owner: Option<String>,
+        operation: &str,
+        command: &helix_lsp_types::Command,
+    ) -> Result<CommandId> {
+        self.validate_command(&command.command)?;
+        let id = CommandId(self.send_request(
+            "workspace/executeCommand",
+            json!({
+                "command": command.command,
+                "arguments": command.arguments.as_deref().unwrap_or_default(),
+            }),
+        )?);
+        self.command = CommandState::Executing(RunningCommand {
+            id,
+            owner,
+            operation: operation.to_owned(),
+            deadline: Instant::now() + self.timeout,
+            edits: VecDeque::new(),
+        });
+        Ok(id)
+    }
+
+    fn queue_edit(&mut self, id: &Value, edit: &Value) -> Result<()> {
+        let CommandState::Executing(command) = &mut self.command else {
+            return self.edit_reply(id, Some("No selected code action is executing"));
+        };
+        command.edits.push_back(EditRequest::Queued {
+            id: id.clone(),
+            edit: edit.clone(),
+        });
+        Ok(())
+    }
+
+    pub(super) fn take_edit(&mut self, command_id: CommandId) -> Option<Value> {
+        let CommandState::Executing(command) = &mut self.command else {
+            return None;
+        };
+        if command.id != command_id {
+            return None;
+        }
+        let request = command.edits.front_mut()?;
+        let EditRequest::Queued { id, edit } = request else {
+            return None;
+        };
+        let edit = edit.take();
+        *request = EditRequest::Preparing { id: id.take() };
+        Some(edit)
+    }
+
+    pub(super) fn edit_applied(&mut self, command_id: CommandId) -> Result<()> {
+        let CommandState::Executing(command) = &mut self.command else {
+            bail!("the language server command ended before its edit completed");
+        };
+        anyhow::ensure!(
+            command.id == command_id,
+            "the executing language server command changed"
+        );
+        let Some(EditRequest::Preparing { id }) = command.edits.pop_front() else {
+            unreachable!("only a prepared workspace edit can be applied")
+        };
+        self.edit_reply(&id, None)
+    }
+
+    pub(super) fn cancel_command(&mut self, id: CommandId, reason: &str) {
+        self.cancel_execution(id, reason);
+    }
+
+    fn cancel_execution(&mut self, id: CommandId, reason: &str) -> Option<RunningCommand> {
+        if !matches!(&self.command, CommandState::Executing(command) if command.id == id) {
+            return None;
+        }
+        let CommandState::Executing(command) =
+            std::mem::replace(&mut self.command, CommandState::Cancelling(id))
+        else {
+            unreachable!()
+        };
+        for edit in &command.edits {
+            let _ = self.edit_reply(edit.id(), Some(reason));
+        }
+        let _ = self.notify("$/cancelRequest", &json!({"id":id.0}), None);
+        Some(command)
+    }
+
+    fn edit_reply(&self, id: &Value, failure: Option<&str>) -> Result<()> {
+        let mut result = json!({"applied": failure.is_none()});
+        if let Some(reason) = failure {
+            result["failureReason"] = json!(reason);
+        }
+        self.transport
+            .send(json!({"jsonrpc":"2.0", "id":id, "result":result}), None)
+    }
+
     fn settings_at(&self, section: Option<&str>) -> Value {
         let mut settings = self.settings.as_ref().unwrap_or(&Value::Null);
         if let Some(section) = section {
@@ -398,6 +591,7 @@ impl Server {
                 self.refresh_hints = true;
                 json!({"result":null})
             }
+            "workspace/applyEdit" => return self.queue_edit(id, &params["edit"]),
             "workspace/configuration" => json!({
                 "result": params["items"].as_array().into_iter().flatten()
                     .map(|item| self.settings_at(item["section"].as_str()))
@@ -442,11 +636,17 @@ impl Server {
         }))
     }
 
-    pub(super) fn diagnostics(&self, uri: &Url, version: u64) -> &[Range<usize>] {
+    pub(super) fn diagnostics(&self, uri: &Url, version: u64) -> &[(Range<usize>, Diagnostic)] {
         self.documents
             .get(uri)
             .filter(|document| document.version == version)
             .map_or(&[], |document| document.diagnostics.as_slice())
+    }
+
+    pub(super) fn take_action_refresh(&mut self, uri: &Url) -> bool {
+        self.documents
+            .get_mut(uri)
+            .is_some_and(|document| std::mem::take(&mut document.refresh_actions))
     }
 
     fn publish_diagnostics(&mut self, params: PublishDiagnosticsParams) {
@@ -463,19 +663,18 @@ impl Server {
         {
             return;
         }
-        let mut ranges = params
+        let ranges = params
             .diagnostics
             .into_iter()
             .filter_map(|diagnostic| {
                 let start = encoding.offset(&document.text, diagnostic.range.start)?;
                 let end = encoding.offset(&document.text, diagnostic.range.end)?;
-                (start <= end).then_some(start..end)
+                (start <= end).then_some((start..end, diagnostic))
             })
             .collect::<Vec<_>>();
-        ranges.sort_unstable_by_key(|range| (range.start, range.end));
-        ranges.dedup();
         if document.diagnostics != ranges {
             document.diagnostics = ranges;
+            document.refresh_actions = true;
             self.diagnostics_changed = true;
         }
     }
@@ -526,7 +725,25 @@ impl Server {
                 self.notify("exit", &Value::Null, None)?;
             }
             Some(id) => {
-                if let Some((pending, _)) = self.requests.remove(&id) {
+                if matches!(&self.command, CommandState::Cancelling(cancelled) if cancelled.0 == id)
+                {
+                    self.command = CommandState::Idle;
+                } else if matches!(&self.command, CommandState::Executing(command) if command.id.0 == id)
+                {
+                    let CommandState::Executing(command) = std::mem::take(&mut self.command) else {
+                        unreachable!()
+                    };
+                    let result = if command.edits.is_empty() {
+                        Self::response_result(message)
+                    } else {
+                        let reason = "language server ended the command before its edit completed";
+                        for edit in &command.edits {
+                            let _ = self.edit_reply(edit.id(), Some(reason));
+                        }
+                        Err(anyhow::anyhow!(reason))
+                    };
+                    responses.push(command.response(result, self.encoding()));
+                } else if let Some((pending, _)) = self.requests.remove(&id) {
                     responses.push(Response {
                         pending,
                         encoding: self.encoding(),
@@ -564,6 +781,9 @@ impl Server {
             let encoding = self
                 .capabilities()
                 .map_or(Encoding::Utf16, Encoding::negotiated);
+            if let CommandState::Executing(command) = std::mem::take(&mut self.command) {
+                responses.push(command.response(Err(error.clone().into()), encoding));
+            }
             for (_, (pending, _)) in self.requests.drain() {
                 responses.push(Response {
                     pending,
@@ -572,6 +792,15 @@ impl Server {
                 });
             }
             return Err(error.into());
+        }
+        if let CommandState::Executing(command) = &self.command
+            && now >= command.deadline
+        {
+            let reason = "language server command timed out";
+            let command = self
+                .cancel_execution(command.id, reason)
+                .expect("the expired command is executing");
+            responses.push(command.response(Err(anyhow::anyhow!(reason)), self.encoding()));
         }
         let expired = self
             .requests
@@ -594,7 +823,10 @@ impl Server {
     }
 
     pub(super) fn stop(&mut self, now: Instant) -> bool {
-        if self.shutting_down() || !self.requests.is_empty() {
+        if self.shutting_down()
+            || !self.requests.is_empty()
+            || matches!(self.command, CommandState::Executing(_))
+        {
             return true;
         }
         if !matches!(self.phase, Phase::Ready(_))

@@ -33,7 +33,7 @@ use zess_text::{
 use zess_ui::{MouseEvent, MouseKind};
 
 use crate::{
-    documents::{CloseTarget, DocumentUpdate, Documents},
+    documents::{CloseTarget, DocumentUpdate, Documents, LanguageSource},
     editor::{
         ClientEditor, ClientInput, KeyContext, PrefixTarget, PromptEvent, filter::FilterTarget,
     },
@@ -43,6 +43,7 @@ use crate::{
     },
 };
 
+mod code_actions;
 mod events;
 mod git;
 
@@ -52,20 +53,27 @@ mod layer;
 use layer::Draft;
 mod panes;
 mod presentation;
+mod project_edits;
 mod stack;
 use stack::{JumpLocation, JumpRestore};
 mod surface;
 use presentation::DocumentHits;
 pub(crate) use presentation::text_view_options;
-pub(super) use surface::FileInput;
 use surface::{Fullscreen, PaneSurface, WriteOrQuit};
 
 #[cfg(test)]
 mod tests;
 
+#[derive(PartialEq, Eq)]
+pub(super) struct CodeActionQuery {
+    pub(super) source: LanguageSource,
+    pub(super) range: zess_protocol::TextRange,
+}
+
 pub(super) enum Effect {
     Command(CommandAction),
     IndexWriteFailed,
+    CodeActions(CodeActionQuery),
     ReloadDocument {
         buffer_id: u64,
     },
@@ -111,6 +119,11 @@ impl From<DocumentPane> for TextTarget {
 }
 
 enum PromptTarget {
+    CodeActions {
+        query: CodeActionQuery,
+        version: u64,
+        menu: zess_protocol::CodeActionMenuId,
+    },
     Text(TextTarget, TextPromptKind, Option<JumpLocation>),
     Filter {
         page: (PageId, Option<u64>),
@@ -232,6 +245,7 @@ fn is_workspace_document(state: &SessionSnapshot, buffer: u64) -> bool {
 #[derive(Default)]
 struct LanguageCommands {
     definition: bool,
+    code_action: bool,
     inlay_hints: bool,
 }
 
@@ -240,6 +254,8 @@ impl LanguageCommands {
         [
             self.definition
                 .then_some(zess_protocol::DEFINITION_KEY_SCOPE),
+            self.code_action
+                .then_some(zess_protocol::CODE_ACTION_KEY_SCOPE),
             self.inlay_hints
                 .then_some(zess_protocol::INLAY_HINTS_KEY_SCOPE),
         ]
@@ -325,6 +341,7 @@ impl Workbench {
         match self.active_surface() {
             PaneSurface::Fullscreen(pane) => Some(pane),
             PaneSurface::Page => None,
+            PaneSurface::ProjectEdits(id) => self.project_edits_document(id),
             PaneSurface::ProjectDiff => self.git_project_document(self.active_pane()?),
             PaneSurface::Document { .. }
             | PaneSurface::Comparison
@@ -348,6 +365,7 @@ impl Workbench {
         };
         let editable = match self.active_surface() {
             PaneSurface::Document { buffer_id } => buffer_id == pane.buffer_id,
+            PaneSurface::ProjectEdits(id) => self.project_edits_document(id) == Some(pane),
             _ => false,
         } && self
             .documents
@@ -356,7 +374,10 @@ impl Workbench {
 
         LanguageCommands {
             definition: self.workspace_available() && buffer.lsp.definition,
-            inlay_hints: editable && buffer.lsp.inlay_hints,
+            code_action: editable && buffer.lsp.code_action,
+            inlay_hints: editable
+                && matches!(self.active_surface(), PaneSurface::Document { .. })
+                && buffer.lsp.inlay_hints,
         }
     }
 
@@ -543,6 +564,8 @@ impl Workbench {
                 if self.active_git_project() {
                     scopes.extend([scope_id("multi-buffer"), scope_id("git-project-diff")]);
                 }
+            } else if matches!(self.active_surface(), PaneSurface::ProjectEdits(_)) {
+                scopes.extend([scope_id("multi-buffer"), scope_id("project-edits")]);
             } else if self.git_gutter_is_ready(pane, state) {
                 scopes.push(scope_id("git-gutter"));
             }
@@ -552,6 +575,18 @@ impl Workbench {
                     .or_else(|| self.documents.mode(pane.buffer_id, pane.view_id))
                     .map_or(ModeId::NORMAL, mode_id),
                 Some(pane),
+            );
+        }
+        if state.prompt.is_none() && matches!(self.active_surface(), PaneSurface::ProjectEdits(_)) {
+            return (
+                vec![
+                    scope_id("global"),
+                    scope_id("text"),
+                    scope_id("multi-buffer"),
+                    scope_id("project-edits"),
+                ],
+                ModeId::NORMAL,
+                None,
             );
         }
         if state.prompt.is_none() && self.active_git_comparison() {
@@ -796,6 +831,13 @@ impl Workbench {
 
     fn reconcile_text_prompt(&mut self, state: &SessionSnapshot) {
         self.reconcile_filter_prompt();
+        if let Some(PromptTarget::CodeActions {
+            ref query, version, ..
+        }) = self.prompt
+            && !self.code_action_source_is_current(query, version, state)
+        {
+            self.close_code_actions();
+        }
         let Some(PromptTarget::Text(target, kind, _)) = self.prompt else {
             return;
         };
@@ -929,7 +971,7 @@ impl Workbench {
                     buffer_id: layer.buffer_id,
                 })
             });
-        self.restore_stacks(saved, state);
+        self.restore_stacks(saved, state)?;
         if let Some(layer) = &self.fullscreen {
             let pane = layer.pane();
             self.documents.open(pane.buffer_id);
@@ -1307,6 +1349,7 @@ impl Workbench {
 
     pub(super) fn reconnect(&mut self) {
         self.cancel_document_jump();
+        self.close_code_actions();
         self.documents.reconnect();
         self.pages.clear_cache();
         self.close_filter_prompt();
@@ -1484,6 +1527,7 @@ impl Workbench {
         }
         self.prune_saved_git_worktree_comparisons(state);
         self.restore_document_positions(&mut effects)?;
+        self.sync_project_edits()?;
         self.activate_git_project();
         self.finish_git_project_symbol(&mut effects);
         self.apply_document_jump(state)?;
@@ -1591,6 +1635,16 @@ impl Workbench {
             && let TextTarget::Document(pane) = target
         {
             self.keep_edited_document(pane);
+            if let Err(error) = self.sync_project_edits() {
+                effects.push(Effect::Error(zess_error::ErrorReport::capture(&error)));
+            }
+        }
+        if let TextTarget::Document(document) = target
+            && let PaneSurface::ProjectEdits(id) = self.active_surface()
+            && let Some(edits) = self.stack.edits.get_mut(&id)
+            && edits.active_document() == document
+        {
+            edits.reveal();
         }
         if effect.jumped {
             self.record_jump(origin.take());
@@ -1727,6 +1781,21 @@ impl Workbench {
             return;
         }
         match *target {
+            PromptTarget::CodeActions {
+                ref query,
+                version,
+                menu,
+            } => {
+                if matches!(event, PromptEvent::Submit)
+                    && self.code_action_source_is_current(query, version, state)
+                    && let Some(index) = self.editor.picker_selection()
+                {
+                    effects.push(Effect::Command(CommandAction::ApplyCodeAction {
+                        menu,
+                        index,
+                    }));
+                }
+            }
             PromptTarget::Text(target, kind, _) => {
                 return self.notify_text_prompt(target, kind, event, state, effects);
             }
@@ -2484,6 +2553,9 @@ impl Workbench {
         if name == "data.filter" && (self.pages.scope().is_some() || self.git_sidebar_focused()) {
             anyhow::bail!("the focused view does not support filtering items");
         }
+        if self.project_edits_command(name, state, effects)? {
+            return Ok(());
+        }
         if self.git_native_command(name, state, effects)? {
             return Ok(());
         }
@@ -2572,16 +2644,30 @@ impl Workbench {
                     },
                 });
             }
-            zess_protocol::TOGGLE_INLAY_HINTS_COMMAND => {
+            zess_protocol::CODE_ACTION_COMMAND | zess_protocol::TOGGLE_INLAY_HINTS_COMMAND => {
                 ensure!(arg.is_empty(), "{name} takes no argument");
                 let pane = doc.context("an editable file is required")?;
                 let commands = self.language_commands(pane, state);
                 self.cancel_active_command(state);
-                ensure!(
-                    commands.inlay_hints,
-                    "no language server supports inlay hints for this document"
-                );
-                self.toggle_inlay_hints(pane, state);
+                if name == zess_protocol::CODE_ACTION_COMMAND {
+                    ensure!(
+                        commands.code_action,
+                        "no language server supports code actions for this document"
+                    );
+                    self.documents
+                        .text_for_view(pane)
+                        .context("document has not loaded")?;
+                    let query = self
+                        .code_action_query(pane)
+                        .context("document has not loaded")?;
+                    effects.push(Effect::CodeActions(query));
+                } else {
+                    ensure!(
+                        commands.inlay_hints,
+                        "no language server supports inlay hints for this document"
+                    );
+                    self.toggle_inlay_hints(pane, state);
+                }
             }
             zess_protocol::GOTO_DEFINITION_COMMAND => {
                 self.require_workspace()?;
@@ -2685,11 +2771,9 @@ impl Workbench {
                     buffers.contains(&buffer),
                     "buffer {buffer} is not available"
                 );
-                self.visit_document(active.view_id, buffer);
-                self.panes
-                    .as_mut()
-                    .unwrap()
-                    .set_buffer(active.view_id, buffer);
+                let view = self.active_pane().context("no active pane")?.view_id;
+                self.visit_document(view, buffer);
+                self.panes.as_mut().unwrap().set_buffer(view, buffer);
                 self.documents.open(buffer);
                 self.pages.set_source_buffer(Some(buffer));
             }
@@ -3214,6 +3298,15 @@ impl Workbench {
         if self.submitted_prompt.is_some() {
             return Ok(effects);
         }
+        if self.editor.picker_active() {
+            if let Some(event) =
+                self.editor
+                    .picker_mouse(event, width, height, state.editor_options.scroll_lines)
+            {
+                self.notify_prompt(event, state, &mut effects);
+            }
+            return Ok(effects);
+        }
         if !self.editor.mouse(event, width, height)
             && !self.layer_mouse(event, state.editor_options.scroll_lines)
         {
@@ -3221,7 +3314,7 @@ impl Workbench {
             let hit = if hit.is_some() {
                 hit
             } else {
-                self.page_mouse(event, state)
+                self.page_mouse(event, state)?
             };
             if let Some(hit) = hit {
                 if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {

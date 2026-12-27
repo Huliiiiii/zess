@@ -5,7 +5,9 @@ use zess_protocol::{
 
 use super::*;
 
+mod edits;
 mod jumps;
+mod language_keys;
 mod manager;
 
 fn snapshot(buffer_id: u64) -> DocumentEvent {

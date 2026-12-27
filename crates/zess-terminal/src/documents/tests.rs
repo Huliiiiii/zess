@@ -314,6 +314,7 @@ fn saved_edit() -> DocumentSnapshot {
     remote.history = DocumentHistory {
         root: Some("猫".into()),
         revisions: vec![HistoryRevision {
+            project: None,
             changes: vec![DocumentChange {
                 start: 1,
                 end: 1,

@@ -1,8 +1,9 @@
 use super::*;
 use zess_plugin::{
-    CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion, PaneCommand, StackCommand,
+    CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion, PaneCommand,
+    ProjectEditsCommand, StackCommand,
 };
-use zess_protocol::{GOTO_DEFINITION_COMMAND, TOGGLE_INLAY_HINTS_COMMAND};
+use zess_protocol::{CODE_ACTION_COMMAND, GOTO_DEFINITION_COMMAND, TOGGLE_INLAY_HINTS_COMMAND};
 use zess_text::{DiagnosticDirection, SourceCopyCommand};
 
 macro_rules! native_commands {
@@ -49,6 +50,7 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     Git => ("git", "Run a Git subcommand"),
     GotoFile => ("goto-file", "Open files referenced by the selection or cursor"),
     GotoDefinition => (GOTO_DEFINITION_COMMAND, "Go to definition"),
+    CodeAction => (CODE_ACTION_COMMAND, "Show code actions for the selection"),
     ToggleInlayHints => (TOGGLE_INLAY_HINTS_COMMAND, "Toggle inlay hints"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
     CommandPrompt => ("command-prompt", "Enter a command"),
@@ -152,6 +154,7 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
         .copied()
         .chain(StackCommand::action_infos())
         .chain(PaneCommand::action_infos())
+        .chain(ProjectEditsCommand::action_infos())
         .filter(|(id, _)| {
             !matches!(
                 *id,
@@ -184,6 +187,7 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
         .copied()
         .chain(StackCommand::action_infos())
         .chain(PaneCommand::action_infos())
+        .chain(ProjectEditsCommand::action_infos())
         .chain(
             DATA_COMMANDS
                 .iter()
@@ -211,6 +215,7 @@ pub(super) enum NativeAction {
     Text(TextCommand),
     Stack,
     Pane,
+    ProjectEdits,
     Prompt(PromptCommand),
     Data(DataCommand),
     Help(HelpCommand),
@@ -233,6 +238,9 @@ impl NativeAction {
         }
         if let Some(command) = PromptCommand::parse(name) {
             return Ok(Self::Prompt(command));
+        }
+        if ProjectEditsCommand::parse(name).is_some() {
+            return Ok(Self::ProjectEdits);
         }
         if PaneCommand::parse(name).is_some() {
             return Ok(Self::Pane);
@@ -300,6 +308,7 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             &["stack-manager"]
         }
         NativeAction::Text(command) if stack_edit_command(command) => &["text", "stack-manager"],
+        NativeAction::ProjectEdits => &["project-edits"],
         NativeAction::Editor(EditorCommand::CloseWorkspaceSearch) => &["workspace-search"],
         NativeAction::Editor(
             EditorCommand::SetLanguage
@@ -314,6 +323,7 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
         NativeAction::Editor(EditorCommand::GotoDefinition) => {
             &[zess_protocol::DEFINITION_KEY_SCOPE]
         }
+        NativeAction::Editor(EditorCommand::CodeAction) => &[zess_protocol::CODE_ACTION_KEY_SCOPE],
         NativeAction::Editor(EditorCommand::ToggleInlayHints) => {
             &[zess_protocol::INLAY_HINTS_KEY_SCOPE]
         }
@@ -399,6 +409,9 @@ impl Session {
         argument: &Value,
     ) -> Result<()> {
         match action {
+            NativeAction::ProjectEdits => {
+                bail!("project edit navigation requires a terminal client")
+            }
             NativeAction::Pane => bail!("pane commands require a terminal client"),
             NativeAction::Stack => bail!("stack commands require a terminal client"),
             NativeAction::Text(command) => self.text_command(origin, command),
@@ -662,7 +675,7 @@ impl Session {
             }
             EditorCommand::GotoFile => self.goto_file(origin)?,
             EditorCommand::GotoDefinition => self.goto_definition(origin)?,
-            EditorCommand::ToggleInlayHints => {
+            EditorCommand::CodeAction | EditorCommand::ToggleInlayHints => {
                 bail!("this language server command requires a terminal client")
             }
             EditorCommand::Reload => {
