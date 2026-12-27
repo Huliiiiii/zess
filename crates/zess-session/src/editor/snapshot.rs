@@ -156,6 +156,26 @@ impl Session {
         }
     }
 
+    fn validate_command_buffer(&self, target: &CommandTarget, name: &str) -> Result<()> {
+        let scripts = self
+            .scripts
+            .as_ref()
+            .context("plugin runtime unavailable")?;
+        let buffer_kind = match target {
+            CommandTarget::View { view_id, .. } => self.command_buffer_kind(*view_id),
+            CommandTarget::Page {
+                subscription_id, ..
+            } => self.page_buffer_kind(*subscription_id),
+            CommandTarget::Document { .. } => None,
+        };
+        scripts.with_commands(|catalog| {
+            let command = catalog
+                .resolve(name)
+                .with_context(|| format!("unknown command: {name}"))?;
+            command.require_buffer(buffer_kind, name)
+        })
+    }
+
     fn target_command(
         &mut self,
         target: &CommandTarget,
@@ -163,23 +183,7 @@ impl Session {
     ) -> Result<CommandOutcome> {
         self.validate_command_target(target)?;
         if let TargetedCommand::Registered(name, _) = invocation {
-            let scripts = self
-                .scripts
-                .as_ref()
-                .context("plugin runtime unavailable")?;
-            let buffer_kind = match target {
-                CommandTarget::View { view_id, .. } => self.command_buffer_kind(*view_id),
-                CommandTarget::Page {
-                    subscription_id, ..
-                } => self.page_buffer_kind(*subscription_id),
-                CommandTarget::Document { .. } => None,
-            };
-            scripts.with_commands(|catalog| {
-                let command = catalog
-                    .resolve(name)
-                    .with_context(|| format!("unknown command: {name}"))?;
-                command.require_buffer(buffer_kind, name)
-            })?;
+            self.validate_command_buffer(target, name)?;
         }
         let request = match invocation {
             TargetedCommand::Request(request) => (*request).clone(),
@@ -203,6 +207,11 @@ impl Session {
                 }
             },
         };
+        if let HostRequest::Action { name, .. } = &request
+            && name == zess_protocol::TOGGLE_INLAY_HINTS_COMMAND
+        {
+            return Ok(CommandOutcome::ClientRequest { request });
+        }
         if let HostRequest::Message { text } = request {
             return Ok(CommandOutcome::Message { message: text });
         }

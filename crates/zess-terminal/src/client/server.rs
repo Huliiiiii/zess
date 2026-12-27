@@ -62,6 +62,23 @@ impl<C: Clipboard> ClientSession<C> {
                         .extend(self.workbench.apply_document(event, &state.state)?);
                     ui.dirty = true;
                 }
+                ServerMessage::InlayHints {
+                    view_id,
+                    request,
+                    result,
+                } => {
+                    match self
+                        .workbench
+                        .documents
+                        .receive_inlay_hints(view_id, &request, result)
+                    {
+                        Ok(changed) => ui.dirty |= changed,
+                        Err(error) => ui.show_error(error),
+                    }
+                }
+                ServerMessage::RefreshInlayHints { buffer_id } => {
+                    ui.dirty |= self.workbench.documents.refresh_inlay_hints(buffer_id);
+                }
                 ServerMessage::FormattedStatusline { id, result } => {
                     match self.workbench.statuslines.receive(id, result) {
                         Ok(changed) => ui.dirty |= changed,

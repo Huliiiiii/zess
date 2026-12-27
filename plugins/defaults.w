@@ -7,6 +7,7 @@ require "zess/status"
 register-key-scope "global" "Global"
 register-key-scope "text" "Text"
 register-key-scope "lsp-definition" "Language Server"
+register-key-scope "lsp-inlay-hints" "Inlay Hints"
 register-key-scope "data" "Items"
 register-key-scope "filter-list" "List filtering"
 register-key-scope "diff" "Diff"
@@ -163,6 +164,8 @@ configure
     ("g" "f") "goto-file"
   keys lsp-definition (normal select)
     ("g" "d") "goto-definition"
+  keys lsp-inlay-hints (normal select)
+    ("space" "i") "toggle-inlay-hints"
   keys text (normal select)
     ("[" "d") "goto-prev-diagnostic"
     ("]" "d") "goto-next-diagnostic"

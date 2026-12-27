@@ -627,6 +627,7 @@ struct ClientState {
     height: u16,
     current_operation: Option<String>,
     pending_operations: HashSet<String>,
+    lsp: lsp::ClientRequests,
     operation_outcome: Option<zess_protocol::CommandOutcome>,
     operation_completions: Vec<(String, zess_protocol::CommandOutcome)>,
     client_config_generation: u64,
@@ -1073,7 +1074,7 @@ impl Session {
             .context("workspace watcher")
             .err();
         let file_changed = self.poll_file_changes();
-        let language_servers_changed = self.sync_language_servers();
+        let language_servers_changed = self.poll_language_servers();
         let mut syntax_changed = false;
         for buffer in self.buffers.values_mut() {
             if let Some(text) = buffer.text() {
@@ -1090,7 +1091,7 @@ impl Session {
     }
 
     pub(crate) fn tick_client(&mut self, shared: &SharedChanges) -> bool {
-        let definitions_completed = self.complete_definitions();
+        let language_requests_completed = self.complete_language_requests();
         let config_changed = self.client_state.client_config_generation != self.generation;
         if config_changed {
             self.client_state.client_config_generation = self.generation;
@@ -1161,7 +1162,7 @@ impl Session {
             || source_changed
             || syntax_changed
             || shared.language_servers_changed
-            || definitions_completed
+            || language_requests_completed
             || shared.watch_error.is_some()
             || shared.file_changed
             || filesystem_changed
@@ -2132,11 +2133,8 @@ impl Session {
                 (scopes, view.location.mode)
             }
         };
-        if self
-            .language_servers
-            .supports_definition(view.location.buffer)
-        {
-            scopes.push(scope(zess_protocol::DEFINITION_KEY_SCOPE));
+        for name in self.language_servers.key_scopes(view.location.buffer) {
+            scopes.push(scope(name));
         }
         if let Some(name) = view
             .location

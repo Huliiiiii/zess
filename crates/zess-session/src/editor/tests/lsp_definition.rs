@@ -12,6 +12,8 @@ use zess_watcher::NativeWatchBackend;
 
 use super::*;
 
+mod inlay_hints;
+
 struct DefinitionServer {
     script: PathBuf,
     launches: AtomicUsize,
@@ -57,11 +59,90 @@ def receive():
         raise EOFError
     return json.loads(sys.stdin.buffer.read(length))
 
-def respond(request, result):
-    body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+def send(message):
+    body = json.dumps({"jsonrpc": "2.0", **message}).encode()
     sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
     sys.stdout.buffer.flush()
+
+def respond(request, result):
+    send({"id": request["id"], "result": result})
 "#;
+
+fn language_server_session(
+    fixture: &Fixture,
+    text: &str,
+    servers: &str,
+    scenario: &str,
+) -> (Session, u64) {
+    const PRELUDE: &str = r#"
+import traceback
+
+def report_error(*error):
+    Path("server-error").write_text("".join(traceback.format_exception(*error)))
+
+sys.excepthook = report_error
+
+def expect(method):
+    request = receive()
+    assert request.get("method") == method, (method, request)
+    return request
+
+def open_document(**capabilities):
+    respond(expect("initialize"), {"capabilities": {
+        "textDocumentSync": {"openClose": True, "change": 1},
+        **capabilities,
+    }})
+    expect("initialized")
+    return expect("textDocument/didOpen")["params"]["textDocument"]
+"#;
+    const SHUTDOWN: &str = r#"
+while True:
+    request = receive()
+    if request["method"] == "shutdown":
+        respond(request, None)
+    if request["method"] == "exit":
+        break
+"#;
+    fixture.write("Cargo.toml", "");
+    let source = fixture.write("main.rs", text);
+    fixture.write(
+        "server.py",
+        &format!("{SERVER_PROTOCOL}{PRELUDE}{scenario}{SHUTDOWN}"),
+    );
+    let config = fixture.write(
+        "init.w",
+        &format!(
+            r#"require "zess/config"
+configure
+  language rust
+    language-servers : array {servers}
+  language-server fixer
+    command "python3"
+    args : array "server.py" "fixer"
+  language-server linter
+    command "python3"
+    args : array "server.py" "linter"
+"#
+        ),
+    );
+    let mut session = Session::new(fixture.0.clone(), &[source], Some(config)).unwrap();
+    let buffer = session.snapshot().workspace.current.unwrap();
+    (session, buffer)
+}
+
+fn wait_for_server(
+    fixture: &Fixture,
+    session: &mut Session,
+    mut ready: impl FnMut(&mut Session) -> bool,
+) {
+    let error = fixture.0.join("server-error");
+    wait_until(session, |session| {
+        if let Ok(traceback) = fs::read_to_string(&error) {
+            panic!("{traceback}");
+        }
+        ready(session)
+    });
+}
 
 const DEFINITION_SERVER: &str = r#"
 try:
@@ -116,11 +197,6 @@ except AssertionError:
 "#;
 
 const DIAGNOSTIC_SERVER: &str = r#"
-def send(message):
-    body = json.dumps({"jsonrpc": "2.0", **message}).encode()
-    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
-    sys.stdout.buffer.flush()
-
 def diagnostic(row, start, end):
     return {
         "range": {
@@ -345,7 +421,8 @@ fn definitions_use_the_current_document_and_the_servers_selection_range() {
             .iter()
             .find(|summary| summary.id == buffer)
             .unwrap()
-            .definition_supported
+            .lsp
+            .definition
     );
     assert!(matches!(binding(&session), KeyResolution::Unbound));
     wait_until(&mut session, |session| {
@@ -353,7 +430,7 @@ fn definitions_use_the_current_document_and_the_servers_selection_range() {
             .snapshot()
             .buffers
             .iter()
-            .any(|summary| summary.id == buffer && summary.definition_supported)
+            .any(|summary| summary.id == buffer && summary.lsp.definition)
     });
     assert!(
         matches!(binding(&session), KeyResolution::Command(command) if command == zess_protocol::GOTO_DEFINITION_COMMAND)
@@ -459,7 +536,8 @@ fn diagnostic_keys_select_versioned_language_server_ranges_until_the_server_clea
             .iter()
             .find(|summary| summary.id == buffer)
             .unwrap()
-            .definition_supported
+            .lsp
+            .definition
     );
 
     for (keys, expected) in [
@@ -532,7 +610,7 @@ fn attaching_a_document_restores_definitions_after_the_server_exits() {
             .snapshot()
             .buffers
             .iter()
-            .any(|summary| summary.id == buffer && summary.definition_supported)
+            .any(|summary| summary.id == buffer && summary.lsp.definition)
     };
     let request = CommandAction::GotoDefinition {
         buffer_id: buffer,

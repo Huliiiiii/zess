@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -270,6 +270,22 @@ pub struct DocumentDiagnostics {
     pub ranges: Vec<std::ops::Range<usize>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LanguageServerCapabilities {
+    #[serde(
+        rename = "definition_supported",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub definition: bool,
+    #[serde(
+        rename = "inlay_hints_supported",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub inlay_hints: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BufferSummary {
     pub id: u64,
@@ -277,15 +293,44 @@ pub struct BufferSummary {
     pub modified: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub definition_supported: bool,
+    #[serde(flatten)]
+    pub lsp: LanguageServerCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DocumentDiagnostics>,
 }
 
 pub const DEFINITION_KEY_SCOPE: &str = "lsp-definition";
+pub const INLAY_HINTS_KEY_SCOPE: &str = "lsp-inlay-hints";
 pub use zess_plugin::FILTER_LIST_KEY_SCOPE;
 pub const GOTO_DEFINITION_COMMAND: &str = "goto-definition";
+pub const TOGGLE_INLAY_HINTS_COMMAND: &str = "toggle-inlay-hints";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InlayHintRequest {
+    pub id: u64,
+    pub buffer_id: u64,
+    pub version: u64,
+    /// Zero-based logical lines, excluding the end line.
+    pub lines: std::ops::Range<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InlayHintKind {
+    Type,
+    Parameter,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InlayHint {
+    /// Character offset in the requested document version.
+    pub position: usize,
+    pub label: String,
+    pub kind: InlayHintKind,
+    pub padding_left: bool,
+    pub padding_right: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -808,6 +853,11 @@ impl CommandOutcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     Document(document::DocumentRequest),
+    InlayHints {
+        view_id: u64,
+        /// None cancels the outstanding request for this view.
+        request: Option<InlayHintRequest>,
+    },
     ClaimPendingSession {
         pid: u32,
     },
@@ -892,6 +942,14 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     Bindings(bindings::BindingCatalog),
     Document(document::DocumentEvent),
+    InlayHints {
+        view_id: u64,
+        request: InlayHintRequest,
+        result: Result<Vec<InlayHint>, zess_error::ErrorReport>,
+    },
+    RefreshInlayHints {
+        buffer_id: u64,
+    },
     AttachPending,
     AttachConfirmed,
     Hello {

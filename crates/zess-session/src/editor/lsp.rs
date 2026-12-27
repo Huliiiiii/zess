@@ -1,14 +1,23 @@
+mod hints;
 mod server;
 mod transport;
 
-use helix_core::syntax::config::{LanguageConfiguration, LanguageServerFeature};
+use helix_core::syntax::config::{LanguageConfiguration, LanguageServerFeature as Feature};
 use helix_lsp_types::{Position, Url};
 use zess_platform::{FileSystem, ProcessRunner};
-use zess_protocol::{CommandOutcome, DocumentDiagnostics};
+use zess_protocol::{CommandOutcome, DocumentDiagnostics, InlayHintRequest, ServerMessage};
 use zess_text::DiagnosticDirection;
 
 use super::*;
 use server::{Encoding, Server};
+
+#[derive(Default)]
+pub(super) struct ClientRequests {
+    messages: Vec<ServerMessage>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ServerInstance(u64);
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct ServerKey {
@@ -16,10 +25,52 @@ struct ServerKey {
     root: PathBuf,
 }
 
+type Features = SmallVec<[Feature; 4]>;
+
 struct DocumentServer {
     key: ServerKey,
-    definition: bool,
-    diagnostics: bool,
+    configured: Features,
+    active: Option<ActiveProvider>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ActiveProvider {
+    instance: ServerInstance,
+    features: Features,
+}
+
+impl ActiveProvider {
+    fn instance_for(&self, feature: Feature) -> Option<ServerInstance> {
+        self.features.contains(&feature).then_some(self.instance)
+    }
+}
+
+impl DocumentServer {
+    fn synchronize(
+        &self,
+        state: &mut ServerState,
+        uri: &Url,
+        language: &str,
+        text: &TextBuffer,
+    ) -> Option<ActiveProvider> {
+        let ServerState::Running(server) = state else {
+            return None;
+        };
+        let features: Features = self
+            .configured
+            .iter()
+            .copied()
+            .filter(|&feature| server.supports(feature))
+            .collect();
+        if features.is_empty() {
+            return None;
+        }
+        server.sync(uri, language, text).ok()?;
+        Some(ActiveProvider {
+            instance: server.instance,
+            features,
+        })
+    }
 }
 
 struct Document {
@@ -31,6 +82,13 @@ struct Document {
 }
 
 impl Document {
+    fn providers(&self, feature: Feature) -> impl Iterator<Item = (&ServerKey, ServerInstance)> {
+        self.servers.iter().filter_map(move |route| {
+            let instance = route.active.as_ref()?.instance_for(feature)?;
+            Some((&route.key, instance))
+        })
+    }
+
     fn for_text(
         text: &TextBuffer,
         workspace: &Path,
@@ -42,12 +100,29 @@ impl Document {
         let id = syntax.language_for_name(language)?;
         let uri = Url::from_file_path(path).ok()?;
         let config = syntax.config(id);
-        let mut servers = Vec::new();
+        let mut servers: Vec<DocumentServer> = Vec::new();
         let mut root = None;
         for features in &config.language_servers {
-            let definition = features.has_feature(LanguageServerFeature::GotoDefinition);
-            let diagnostics = features.has_feature(LanguageServerFeature::Diagnostics);
-            if !definition && !diagnostics {
+            let enabled: Features = [
+                Feature::GotoDefinition,
+                Feature::Diagnostics,
+                Feature::InlayHints,
+            ]
+            .into_iter()
+            .filter(|&feature| features.has_feature(feature))
+            .collect();
+            if enabled.is_empty() {
+                continue;
+            }
+            if let Some(route) = servers
+                .iter_mut()
+                .find(|route| route.key.name == features.name)
+            {
+                for feature in enabled {
+                    if !route.configured.contains(&feature) {
+                        route.configured.push(feature);
+                    }
+                }
                 continue;
             }
             let Some(server) = syntax.language_server(&features.name) else {
@@ -70,8 +145,8 @@ impl Document {
             };
             servers.push(DocumentServer {
                 key,
-                definition,
-                diagnostics,
+                configured: enabled,
+                active: None,
             });
         }
         Some(Self {
@@ -96,13 +171,53 @@ enum DefinitionTarget {
     },
 }
 
-struct PendingDefinition {
-    owner: Option<String>,
+struct Source {
     buffer: BufferId,
     path: PathBuf,
     language: String,
     version: u64,
-    target: DefinitionTarget,
+}
+
+impl Source {
+    fn capture(buffer: BufferId, text: &TextBuffer, document: &Document) -> Result<Self> {
+        anyhow::ensure!(
+            text.path() == Some(&document.path) && text.language_id() == Some(&document.language),
+            "the document's language server is changing"
+        );
+        Ok(Self {
+            buffer,
+            path: document.path.clone(),
+            language: document.language.clone(),
+            version: text.document_version(),
+        })
+    }
+
+    fn current<'a>(&self, session: &'a Session) -> Result<&'a TextBuffer> {
+        let text = session
+            .document(self.buffer)
+            .context("language server source was closed")?;
+        anyhow::ensure!(
+            text.path() == Some(&self.path)
+                && text.language_id() == Some(&self.language)
+                && text.document_version() == self.version,
+            "language server source changed"
+        );
+        Ok(text)
+    }
+}
+
+struct PendingRequest {
+    owner: Option<String>,
+    target: Request,
+}
+
+enum Request {
+    Definition(Source, DefinitionTarget),
+    Hints {
+        view_id: ViewId,
+        source: Source,
+        request: InlayHintRequest,
+    },
 }
 
 struct Definition {
@@ -114,8 +229,9 @@ struct Definition {
 type DefinitionResult = Option<Definition>;
 
 struct Response {
-    pending: PendingDefinition,
-    result: Result<DefinitionResult>,
+    pending: PendingRequest,
+    result: Result<Value>,
+    encoding: Encoding,
 }
 
 fn language_root(
@@ -161,21 +277,23 @@ enum ServerState {
 pub(super) struct LanguageServers {
     documents: HashMap<BufferId, Document>,
     servers: HashMap<ServerKey, ServerState>,
-    capable: HashSet<BufferId>,
+    next_server: u64,
+    refresh_hints: HashSet<BufferId>,
     responses: Vec<Response>,
 }
 
 impl LanguageServers {
-    fn refresh(
-        &mut self,
-        buffers: &BTreeMap<BufferId, Buffer>,
-        eligible: impl Fn(BufferId) -> bool,
-        workspace: &Path,
-        syntax: &dyn SyntaxProvider,
-        filesystem: &dyn FileSystem,
-        processes: &Arc<dyn ProcessRunner>,
-    ) -> bool {
-        let now = Instant::now();
+    fn cancel(&mut self, matches: impl Fn(&PendingRequest) -> bool) {
+        for state in self.servers.values_mut() {
+            if let ServerState::Running(server) = state {
+                server.cancel(&matches);
+            }
+        }
+        self.responses
+            .retain(|response| !matches(&response.pending));
+    }
+
+    fn poll(&mut self, now: Instant) -> bool {
         let mut diagnostics_changed = false;
         self.servers.retain(|_, state| {
             let ServerState::Running(server) = state else {
@@ -191,6 +309,20 @@ impl LanguageServers {
             }
             true
         });
+        diagnostics_changed
+    }
+
+    fn refresh(
+        &mut self,
+        buffers: &BTreeMap<BufferId, Buffer>,
+        eligible: impl Fn(BufferId) -> bool,
+        workspace: &Path,
+        syntax: &dyn SyntaxProvider,
+        filesystem: &dyn FileSystem,
+        processes: &Arc<dyn ProcessRunner>,
+    ) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
         let mut released = Vec::new();
         self.documents.retain(|&buffer, document| {
             let retain = eligible(buffer)
@@ -198,7 +330,7 @@ impl LanguageServers {
                     if text.path() == Some(&document.path) && text.language_id() == Some(&document.language));
             if !retain {
                 released.push((document.uri.clone(), document.servers.iter().map(|server| server.key.clone()).collect::<Vec<_>>()));
-                diagnostics_changed = true;
+                changed = true;
             }
             retain
         });
@@ -228,28 +360,37 @@ impl LanguageServers {
         }
 
         let mut referenced = HashSet::new();
-        let mut capable = HashSet::new();
-        for (&buffer, document) in &self.documents {
+        for (&buffer, document) in &mut self.documents {
             let Buffer::Text(text) = &buffers[&buffer] else {
                 unreachable!("only editable text documents attach to language servers");
             };
-            for route in &document.servers {
+            let previous_hints = document
+                .providers(Feature::InlayHints)
+                .next()
+                .map(|(_, instance)| instance);
+            for route in &mut document.servers {
                 let key = &route.key;
-                referenced.insert(key);
                 let state = self.servers.entry(key.clone()).or_insert_with(|| {
                     let config = syntax.language_server(&key.name).unwrap();
-                    Server::start(processes.clone(), &key.root, config)
-                        .map_or(ServerState::Failed, ServerState::Running)
+                    self.next_server += 1;
+                    Server::start(
+                        processes.clone(),
+                        &key.root,
+                        config,
+                        ServerInstance(self.next_server),
+                    )
+                    .map_or(ServerState::Failed, ServerState::Running)
                 });
-                if let ServerState::Running(server) = state {
-                    let synchronized = (route.diagnostics || server.supports_definition())
-                        && server
-                            .sync(&document.uri, &document.language_id, text)
-                            .is_ok();
-                    if route.definition && server.supports_definition() && synchronized {
-                        capable.insert(buffer);
-                    }
-                }
+                let active = route.synchronize(state, &document.uri, &document.language_id, text);
+                changed |= route.active != active;
+                route.active = active;
+            }
+            referenced.extend(document.servers.iter().map(|route| &route.key));
+            if let Some((key, instance)) = document.providers(Feature::InlayHints).next()
+                && (previous_hints.is_some_and(|old| old != instance)
+                    || matches!(self.servers.get(key), Some(ServerState::Running(server)) if server.refresh_hints))
+            {
+                self.refresh_hints.insert(buffer);
             }
         }
         self.servers.retain(|key, state| {
@@ -261,13 +402,32 @@ impl LanguageServers {
                 ServerState::Failed => false,
             }
         });
-        let changed = diagnostics_changed || self.capable != capable;
-        self.capable = capable;
         changed
     }
 
+    fn supports(&self, buffer: BufferId, feature: Feature) -> bool {
+        self.documents
+            .get(&buffer)
+            .is_some_and(|document| document.providers(feature).next().is_some())
+    }
+
     pub(super) fn supports_definition(&self, buffer: BufferId) -> bool {
-        self.capable.contains(&buffer)
+        self.supports(buffer, Feature::GotoDefinition)
+    }
+
+    pub(super) fn supports_inlay_hints(&self, buffer: BufferId) -> bool {
+        self.supports(buffer, Feature::InlayHints)
+    }
+
+    pub(super) fn key_scopes(&self, buffer: BufferId) -> impl Iterator<Item = &'static str> {
+        [
+            self.supports_definition(buffer)
+                .then_some(zess_protocol::DEFINITION_KEY_SCOPE),
+            self.supports_inlay_hints(buffer)
+                .then_some(zess_protocol::INLAY_HINTS_KEY_SCOPE),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub(super) fn diagnostics(
@@ -281,16 +441,27 @@ impl LanguageServers {
         }
         let version = text.document_version();
         let mut ranges = Vec::new();
-        for route in &document.servers {
-            if route.diagnostics
-                && let Some(ServerState::Running(server)) = self.servers.get(&route.key)
-            {
+        for (key, _) in document.providers(Feature::Diagnostics) {
+            if let Some(ServerState::Running(server)) = self.servers.get(key) {
                 ranges.extend_from_slice(server.diagnostics(&document.uri, version));
             }
         }
         ranges.sort_unstable_by_key(|range| (range.start, range.end));
         ranges.dedup();
         (!ranges.is_empty()).then_some(DocumentDiagnostics { version, ranges })
+    }
+
+    fn first_provider(
+        &mut self,
+        buffer: BufferId,
+        feature: Feature,
+    ) -> Option<(&Document, &mut Server)> {
+        let document = self.documents.get(&buffer)?;
+        let (key, _) = document.providers(feature).next()?;
+        let ServerState::Running(server) = self.servers.get_mut(key)? else {
+            unreachable!("an active provider has a running server")
+        };
+        Some((document, server))
     }
 
     fn request(
@@ -301,39 +472,20 @@ impl LanguageServers {
         cursor: (usize, usize),
         target: DefinitionTarget,
     ) -> Result<()> {
-        let document = self
-            .documents
-            .get(&buffer)
-            .context("definition requires a language server")?;
-        anyhow::ensure!(
-            text.path() == Some(&document.path) && text.language_id() == Some(&document.language),
-            "the document's language server is changing"
-        );
-        let key = document
-            .servers
-            .iter()
-            .filter(|route| route.definition)
-            .map(|route| &route.key)
-            .find(|key| {
-                matches!(self.servers.get(*key), Some(ServerState::Running(server))
-                    if server.supports_definition())
-            })
+        let (document, server) = self
+            .first_provider(buffer, Feature::GotoDefinition)
             .context("no language server supports definitions for this document")?;
-        let ServerState::Running(server) = self.servers.get_mut(key).unwrap() else {
-            unreachable!("a server with definition support is running");
-        };
+        let source = Source::capture(buffer, text, document)?;
         server.sync(&document.uri, &document.language_id, text)?;
+        let position = server
+            .encoding()
+            .position(text.rope(), cursor.0, cursor.1)?;
         server.request(
-            &document.uri,
-            text,
-            cursor,
-            PendingDefinition {
+            "textDocument/definition",
+            json!({"textDocument":{"uri":document.uri}, "position":position}),
+            PendingRequest {
                 owner,
-                buffer,
-                path: document.path.clone(),
-                language: document.language.clone(),
-                version: text.document_version(),
-                target,
+                target: Request::Definition(source, target),
             },
         )
     }
@@ -347,7 +499,7 @@ impl LanguageServers {
         }
         for route in &document.servers {
             if let Some(ServerState::Running(server)) = self.servers.get_mut(&route.key)
-                && (route.diagnostics || server.supports_definition())
+                && route.active.is_some()
                 && server
                     .sync(&document.uri, &document.language_id, text)
                     .is_ok()
@@ -359,7 +511,12 @@ impl LanguageServers {
 }
 
 impl Session {
-    pub(super) fn sync_language_servers(&mut self) -> bool {
+    pub(super) fn poll_language_servers(&mut self) -> bool {
+        let changed = self.language_servers.poll(Instant::now());
+        changed | self.sync_language_servers()
+    }
+
+    fn sync_language_servers(&mut self) -> bool {
         let services = self.services.borrow();
         let client = &self.client_state;
         let parked = &self.parked_clients;
@@ -369,14 +526,25 @@ impl Session {
                     .values()
                     .any(|client| private_buffer(&client.views, &client.resources, buffer))
         };
-        self.language_servers.refresh(
+        let changed = self.language_servers.refresh(
             &self.buffers,
             eligible,
             &self.workspace,
             self.syntax_provider.as_ref(),
             services.file_system().as_ref(),
             &services.process_runner(),
-        )
+        );
+        for buffer_id in self.language_servers.refresh_hints.drain() {
+            for client in
+                std::iter::once(&mut self.client_state).chain(self.parked_clients.values_mut())
+            {
+                client
+                    .lsp
+                    .messages
+                    .push(ServerMessage::RefreshInlayHints { buffer_id });
+            }
+        }
+        changed
     }
 
     pub(super) fn language_server_saved(&mut self, buffer: BufferId) {
@@ -440,18 +608,10 @@ impl Session {
 
     fn locate_definition(
         &mut self,
-        pending: &PendingDefinition,
+        pending: &Source,
         result: Result<DefinitionResult>,
     ) -> Result<(BufferId, usize, u64)> {
-        let source = self
-            .document(pending.buffer)
-            .context("definition source was closed")?;
-        anyhow::ensure!(
-            source.path() == Some(&pending.path)
-                && source.language_id() == Some(&pending.language)
-                && source.document_version() == pending.version,
-            "definition source changed"
-        );
+        pending.current(self)?;
         let definition = result?.context("No definition found")?;
         let buffer = self.open_workspace_document(Some(&definition.path))?;
         let text = self.document(buffer).unwrap();
@@ -462,44 +622,68 @@ impl Session {
         Ok((buffer, position, text.document_version()))
     }
 
-    pub(super) fn complete_definitions(&mut self) -> bool {
+    pub(super) fn complete_language_requests(&mut self) -> bool {
         let mut changed = false;
-        for Response { pending, result } in std::mem::take(&mut self.language_servers.responses) {
-            if pending.owner != self.active_client {
-                self.language_servers
-                    .responses
-                    .push(Response { pending, result });
+        for response in std::mem::take(&mut self.language_servers.responses) {
+            if response.pending.owner != self.active_client {
+                self.language_servers.responses.push(response);
                 continue;
             }
-            match &pending.target {
-                DefinitionTarget::Client(operation) => {
-                    let outcome = match self.locate_definition(&pending, result) {
-                        Ok((buffer_id, position, version)) => CommandOutcome::DefinitionFound {
-                            source_buffer_id: pending.buffer,
-                            source_version: pending.version,
-                            buffer_id,
-                            position,
-                            version,
-                        },
-                        Err(error) => CommandOutcome::Failed {
-                            error: zess_error::ErrorReport::capture(&error),
-                        },
-                    };
-                    self.finish_operation(operation.clone(), outcome);
-                    changed = true;
+            let Response {
+                pending,
+                result,
+                encoding,
+            } = response;
+            match pending.target {
+                Request::Definition(source, target) => {
+                    let result = result.and_then(|value| Server::definition(value, encoding));
+                    changed |= self.complete_definition(&source, &target, result);
                 }
-                DefinitionTarget::View { view, cursor } => {
-                    let view = *view;
-                    let current = self.client_state.focus == view
-                        && self.client_state.views[&view].location.buffer == pending.buffer
-                        && self
-                            .document(pending.buffer)
-                            .is_some_and(|text| text.view(view).cursor() == *cursor);
-                    if !current {
-                        continue;
-                    }
-                    let result = self.locate_definition(&pending, result).and_then(
-                        |(buffer, position, _)| {
+                Request::Hints {
+                    view_id,
+                    source,
+                    request,
+                } => self.complete_hints(view_id, &source, request, result, encoding),
+            }
+        }
+        changed
+    }
+
+    fn complete_definition(
+        &mut self,
+        pending: &Source,
+        target: &DefinitionTarget,
+        result: Result<DefinitionResult>,
+    ) -> bool {
+        match target {
+            DefinitionTarget::Client(operation) => {
+                let outcome = match self.locate_definition(pending, result) {
+                    Ok((buffer_id, position, version)) => CommandOutcome::DefinitionFound {
+                        source_buffer_id: pending.buffer,
+                        source_version: pending.version,
+                        buffer_id,
+                        position,
+                        version,
+                    },
+                    Err(error) => CommandOutcome::Failed {
+                        error: zess_error::ErrorReport::capture(&error),
+                    },
+                };
+                self.finish_operation(operation.clone(), outcome);
+            }
+            DefinitionTarget::View { view, cursor } => {
+                let view = *view;
+                let current = self.client_state.focus == view
+                    && self.client_state.views[&view].location.buffer == pending.buffer
+                    && self
+                        .document(pending.buffer)
+                        .is_some_and(|text| text.view(view).cursor() == *cursor);
+                if !current {
+                    return false;
+                }
+                let result =
+                    self.locate_definition(pending, result)
+                        .and_then(|(buffer, position, _)| {
                             if buffer != pending.buffer {
                                 self.switch_buffer(buffer)?;
                             }
@@ -509,15 +693,28 @@ impl Session {
                                 .unwrap()
                                 .select_at(view, position, false);
                             Ok(())
-                        },
-                    );
-                    if let Err(error) = result {
-                        self.client_state.status = zess_protocol::SessionStatus::from_error(&error);
-                    }
-                    changed = true;
+                        });
+                if let Err(error) = result {
+                    self.client_state.status = zess_protocol::SessionStatus::from_error(&error);
                 }
             }
         }
-        changed
+        true
+    }
+}
+
+impl Session {
+    pub(crate) fn take_language_server_messages(&mut self) -> Vec<ServerMessage> {
+        std::mem::take(&mut self.client_state.lsp.messages)
+    }
+
+    fn cancel_language_requests(&mut self, predicate: impl Fn(&Request) -> bool) {
+        self.language_servers
+            .cancel(|pending| pending.owner == self.active_client && predicate(&pending.target));
+    }
+
+    pub(crate) fn detach_language_requests(&mut self) {
+        self.cancel_language_requests(|target| matches!(target, Request::Hints { .. }));
+        self.client_state.lsp.messages.clear();
     }
 }

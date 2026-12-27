@@ -34,7 +34,7 @@ fn two_file_state() -> SessionSnapshot {
         },
         modified: false,
         deleted: false,
-        definition_supported: false,
+        lsp: zess_protocol::LanguageServerCapabilities::default(),
         diagnostics: None,
     });
     state.workspace.buffers.push(8);

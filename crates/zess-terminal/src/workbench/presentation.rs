@@ -6,7 +6,9 @@ use crate::statusline::{Target, loading_text};
 use anyhow::Result;
 use serde_json::Value;
 use zess_platform::display_absolute_path;
-use zess_plugin::{PreviewArea, StatusContent, StatusContext, command_menu::render_key_hints};
+use zess_plugin::{
+    PreviewArea, StatusConfig, StatusContent, StatusContext, command_menu::render_key_hints,
+};
 use zess_protocol::{
     BufferKind, BufferSummary, SessionSnapshot, ViewSnapshot, workspace_view::DocumentPane,
 };
@@ -97,7 +99,34 @@ fn document_title<'a>(
         .unwrap_or(Cow::Borrowed("[scratch]"))
 }
 
+pub(crate) fn text_view_options<'a>(
+    state: &'a SessionSnapshot,
+    pane: DocumentPane,
+    config: Option<&'a StatusConfig>,
+) -> (Option<&'a ViewSnapshot>, &'a str, &'a Value) {
+    let view = state
+        .views
+        .iter()
+        .find(|v| v.buffer_id == pane.buffer_id && v.view_id == pane.view_id)
+        .or_else(|| state.views.iter().find(|v| v.buffer_id == pane.buffer_id));
+    let kind = view.map_or("text", |view| view.kind.as_str());
+    let options = view
+        .and_then(|view| view.options.as_ref())
+        .or_else(|| config.and_then(|config| config.view_options.get(kind)))
+        .unwrap_or(&state.text_options);
+    (view, kind, options)
+}
+
 impl Workbench {
+    pub(super) fn toggle_inlay_hints(&mut self, pane: DocumentPane, state: &SessionSnapshot) {
+        let config = self.editor.catalog().map(|catalog| &catalog.status);
+        let (_, kind, options) = text_view_options(state, pane, config);
+        self.documents.toggle_inlay_hints(
+            pane.buffer_id,
+            zess_plugin::text_inlay_hints(kind, Some(options)),
+        );
+    }
+
     fn pending_text_object(&mut self, state: &SessionSnapshot) -> Option<TextObjectPrompt> {
         if let Some(draft) = &self.draft {
             return draft.text.pending_text_object(layer::VIEW);
@@ -248,17 +277,8 @@ impl Workbench {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let view = state
-            .views
-            .iter()
-            .find(|v| v.buffer_id == buffer_id && v.view_id == view_id)
-            .or_else(|| state.views.iter().find(|v| v.buffer_id == buffer_id));
         let config = self.editor.catalog().map(|catalog| &catalog.status);
-        let kind = view.map_or("text", |view| view.kind.as_str());
-        let options = view
-            .and_then(|view| view.options.as_ref())
-            .or_else(|| config.and_then(|config| config.view_options.get(kind)))
-            .unwrap_or(&state.text_options);
+        let (view, kind, options) = text_view_options(state, document, config);
         let option = |name: &str| options.get(name);
         let status_name = option("statusline")
             .and_then(Value::as_str)
@@ -289,10 +309,24 @@ impl Workbench {
             });
         }
         let wrap_indicator = zess_plugin::text_wrap_indicator(kind, Some(options));
+        let hint_version = if kind == "text"
+            && height > 0
+            && area.width > gutter
+            && self.language_commands(document, state).inlay_hints
+        {
+            self.documents
+                .prepare_inlay_hints(document, zess_plugin::text_inlay_hints(kind, Some(options)))
+        } else {
+            self.documents.clear_inlay_hints(|view, _| view == view_id);
+            None
+        };
         if let Some(mut render) =
             self.documents
                 .render(document, area.width - gutter, height, caret, wrap_indicator)
         {
+            if let Some(version) = hint_version {
+                self.documents.request_inlay_hints(document, version);
+            }
             let position = self
                 .documents
                 .position(buffer_id, view_id)
@@ -511,7 +545,12 @@ impl Workbench {
                 let active = active == Some(pane);
                 let focused = active && !self.git_sidebar_focused();
                 let caret = focused && !self.editor.prompt_active() && !self.editor.help_focused();
-                match self.pane_surface(pane.view_id) {
+                let surface = self.pane_surface(pane.view_id);
+                if !matches!(surface, PaneSurface::Document { .. }) {
+                    self.documents
+                        .clear_inlay_hints(|view, _| view == pane.view_id);
+                }
+                match surface {
                     PaneSurface::Hidden => {}
                     PaneSurface::GitSidebar => {
                         self.render_git_sidebar(&mut frame, area, pane.view_id);
@@ -564,6 +603,11 @@ impl Workbench {
             )?;
         }
         self.statuslines.finish_frame();
+        self.documents.clear_inlay_hints(|view, request| {
+            !self.hits.regions.iter().any(|region| {
+                region.document.view_id == view && region.document.buffer_id == request.buffer_id
+            })
+        });
         self.render_layer(&mut frame);
         if let Some(notice) = self.documents.closed_notice() {
             frame.status = notice;

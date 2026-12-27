@@ -1030,7 +1030,7 @@ fn open_two_file_project_diff() -> (Workbench, SessionSnapshot) {
             kind: BufferKind::Text { path: None },
             modified: false,
             deleted: false,
-            definition_supported: false,
+            lsp: zess_protocol::LanguageServerCapabilities::default(),
             diagnostics: None,
         }],
         styles: diff_styles(),
@@ -1116,7 +1116,7 @@ fn restore_project(
         kind: BufferKind::Text { path: None },
         modified: false,
         deleted: false,
-        definition_supported: false,
+        lsp: zess_protocol::LanguageServerCapabilities::default(),
         diagnostics: None,
     });
     let saved = workbench.workspace_view(state);
@@ -1227,7 +1227,7 @@ fn workbench_with_a_modified_document() -> (Workbench, SessionSnapshot, Document
             },
             modified: false,
             deleted: false,
-            definition_supported: false,
+            lsp: zess_protocol::LanguageServerCapabilities::default(),
             diagnostics: None,
         }],
         ..Default::default()
@@ -1318,7 +1318,7 @@ fn open_commit_message(workbench: &mut Workbench, state: &mut SessionSnapshot) {
         },
         modified: false,
         deleted: false,
-        definition_supported: false,
+        lsp: zess_protocol::LanguageServerCapabilities::default(),
         diagnostics: None,
     });
     assert!(workbench.open_file_layer(9, state, VecDeque::new()));

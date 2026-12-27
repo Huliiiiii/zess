@@ -437,7 +437,7 @@ fn run_commit_input(
         },
         modified: false,
         deleted: false,
-        definition_supported: false,
+        lsp: zess_protocol::LanguageServerCapabilities::default(),
         diagnostics: None,
     });
     state.client_actions.push(zess_protocol::ClientAction {

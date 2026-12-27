@@ -144,6 +144,11 @@ impl Terminals {
             } else {
                 publish_resources(session, None)?;
             }
+            for message in session.take_language_server_messages() {
+                if let Some(connection) = connection.as_deref_mut() {
+                    connection.send(&message)?;
+                }
+            }
             let completed = session.take_operation_completions();
             if changed || !completed.is_empty() {
                 let delta = terminal.published.refresh(session);

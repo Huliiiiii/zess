@@ -76,6 +76,18 @@ configure
 
 ### 语言配置
 
+语言服务器支持相应功能时，普通模式和选择模式下可以使用以下快捷键。
+
+- 按 `Space i` 或执行 `:toggle-inlay-hints`，显示或隐藏类型、参数名等行内提示。提示不会写入文件。
+
+行内提示默认关闭。要默认开启，在 `init.w` 中加入以下设置。
+
+```wisp
+configure
+  text
+    inlay-hints #t
+```
+
 语言、语言服务器和语法配置可以直接写在 `init.w` 中，也可以放在显式加载的模块中。以下示例可放在 `languages.w`，并从 `init.w` 用 `require "languages"` 加载。
 
 ```wisp

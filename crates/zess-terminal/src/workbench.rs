@@ -34,7 +34,9 @@ use zess_ui::{MouseEvent, MouseKind};
 
 use crate::{
     documents::{CloseTarget, DocumentUpdate, Documents},
-    editor::{ClientEditor, ClientInput, KeyContext, PromptEvent, filter::FilterTarget},
+    editor::{
+        ClientEditor, ClientInput, KeyContext, PrefixTarget, PromptEvent, filter::FilterTarget,
+    },
     pages::{
         GitWorktreeChange, GitWorktreeChanges, PageMouseHit, Pages, StageWorktreePublication,
         live_diff::{BASELINE_VIEW, SnapshotSelection},
@@ -226,11 +228,23 @@ fn is_workspace_document(state: &SessionSnapshot, buffer: u64) -> bool {
         })
 }
 
-fn supports_definition(state: &SessionSnapshot, buffer: u64) -> bool {
-    state
-        .buffers
-        .iter()
-        .any(|summary| summary.id == buffer && summary.definition_supported)
+#[derive(Default)]
+struct LanguageCommands {
+    definition: bool,
+    inlay_hints: bool,
+}
+
+impl LanguageCommands {
+    fn key_scopes(&self) -> impl Iterator<Item = &'static str> {
+        [
+            self.definition
+                .then_some(zess_protocol::DEFINITION_KEY_SCOPE),
+            self.inlay_hints
+                .then_some(zess_protocol::INLAY_HINTS_KEY_SCOPE),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 fn position(view: &ViewSnapshot) -> Option<DocumentViewState> {
@@ -265,7 +279,7 @@ struct WorkbenchKeys {
     scopes: Vec<KeyScopeId>,
     mode: ModeId,
     git_operations: std::ops::Range<usize>,
-    page_scope: Option<KeyScopeId>,
+    prefix_target: Option<PrefixTarget>,
 }
 
 impl WorkbenchKeys {
@@ -276,7 +290,7 @@ impl WorkbenchKeys {
             mode: self.mode,
             command_buffer_kind,
             focused_scope: self.focused_scope,
-            page_scope: self.page_scope,
+            prefix_target: self.prefix_target,
             hint_group: (!operations.is_empty()).then_some(("Git operations", operations)),
         }
     }
@@ -320,6 +334,28 @@ impl Workbench {
                 .then_some(pane)
             }
             PaneSurface::Manager(_) | PaneSurface::GitSidebar | PaneSurface::Hidden => None,
+        }
+    }
+
+    fn language_commands(&self, pane: DocumentPane, state: &SessionSnapshot) -> LanguageCommands {
+        let Some(buffer) = state
+            .buffers
+            .iter()
+            .find(|buffer| buffer.id == pane.buffer_id)
+        else {
+            return LanguageCommands::default();
+        };
+        let editable = match self.active_surface() {
+            PaneSurface::Document { buffer_id } => buffer_id == pane.buffer_id,
+            _ => false,
+        } && self
+            .documents
+            .text(pane.buffer_id)
+            .is_some_and(|text| !text.readonly());
+
+        LanguageCommands {
+            definition: self.workspace_available() && buffer.lsp.definition,
+            inlay_hints: editable && buffer.lsp.inlay_hints,
         }
     }
 
@@ -424,7 +460,10 @@ impl Workbench {
         clippy::too_many_lines,
         reason = "The scope precedence is visible in one place, from drafts and focused Git surfaces to the active document and host fallback."
     )]
-    fn focused_key_context(&self, state: &SessionSnapshot) -> (Vec<KeyScopeId>, ModeId) {
+    fn focused_key_context(
+        &self,
+        state: &SessionSnapshot,
+    ) -> (Vec<KeyScopeId>, ModeId, Option<DocumentPane>) {
         let identities = self.pages.identities();
         let scope_id = |name: &str| identities.intern_scope(name);
         let mode_id = |name: &str| identities.intern_mode(name);
@@ -432,6 +471,7 @@ impl Workbench {
             return (
                 vec![scope_id("global"), scope_id("text")],
                 mode_id(draft.mode()),
+                None,
             );
         }
         if let Some(manager) = self.active_manager() {
@@ -442,6 +482,7 @@ impl Workbench {
                     scope_id("stack-manager"),
                 ],
                 manager.mode(),
+                None,
             );
         }
         if self.git_sidebar_focused() {
@@ -461,7 +502,7 @@ impl Workbench {
                 scope_id("multi-buffer"),
                 scope_id("git-sidebar"),
             ]);
-            return (scopes, mode);
+            return (scopes, mode, None);
         }
         if let Some((text, _)) = self.active_git_baseline() {
             let mut scopes = vec![
@@ -475,13 +516,13 @@ impl Workbench {
             let mode = self
                 .git_project_selection_mode()
                 .unwrap_or_else(|| text.view(BASELINE_VIEW).mode());
-            return (scopes, mode_id(mode));
+            return (scopes, mode_id(mode), None);
         }
-        if let Some(context) = self
+        if let Some((scopes, mode)) = self
             .pages
             .key_context(self.editor.catalog(), !self.editor.help_focused())
         {
-            return context;
+            return (scopes, mode, None);
         }
         if let Some(pane) = self.active_document(state) {
             let mut scopes = state
@@ -496,11 +537,6 @@ impl Workbench {
                 })
                 .filter(|scopes| !scopes.is_empty())
                 .unwrap_or_else(|| vec![scope_id("global"), scope_id("text")]);
-            if supports_definition(state, pane.buffer_id)
-                && let Some(index) = scopes.iter().position(|scope| *scope == scope_id("text"))
-            {
-                scopes.insert(index + 1, scope_id(zess_protocol::DEFINITION_KEY_SCOPE));
-            }
             if self.active_git_comparison() {
                 scopes.push(scope_id("git-diff-editor"));
                 if self.active_git_project() {
@@ -514,6 +550,7 @@ impl Workbench {
                 self.git_project_selection_mode()
                     .or_else(|| self.documents.mode(pane.buffer_id, pane.view_id))
                     .map_or(ModeId::NORMAL, mode_id),
+                Some(pane),
             );
         }
         if state.prompt.is_none() && self.active_git_comparison() {
@@ -529,6 +566,7 @@ impl Workbench {
                 scopes,
                 self.git_project_selection_mode()
                     .map_or(ModeId::NORMAL, mode_id),
+                None,
             );
         }
         let scopes = host_view(state).map_or_else(
@@ -545,13 +583,20 @@ impl Workbench {
         } else {
             host_view(state).map_or(ModeId::NORMAL, |view| mode_id(&view.mode))
         };
-        (scopes, mode)
+        (scopes, mode, None)
     }
 
     fn key_context(&self, state: &SessionSnapshot) -> WorkbenchKeys {
-        let (mut scopes, mode) = self.focused_key_context(state);
+        let (mut scopes, mode, document) = self.focused_key_context(state);
         let focused_scope = scopes.last().copied();
         let scope_id = |name: &str| self.pages.identities().intern_scope(name);
+        if let Some(pane) = document
+            && let Some(index) = scopes.iter().position(|scope| *scope == scope_id("text"))
+        {
+            let commands = self.language_commands(pane, state);
+            let after_text = index + 1;
+            scopes.splice(after_text..after_text, commands.key_scopes().map(scope_id));
+        }
         let can_change_layout = (scopes.contains(&scope_id("git-sidebar"))
             && self.git_project_visible())
             || (scopes.contains(&scope_id("git-diff-editor")) && self.active_git_comparison())
@@ -570,13 +615,16 @@ impl Workbench {
         }
         let git_operations = git_operations_start..scopes.len();
         scopes.extend(project_scope);
+        let prefix_target = project_scope
+            .or_else(|| focused_scope.filter(|id| *id == scope_id("git-sidebar")))
+            .map(PrefixTarget::Page)
+            .or_else(|| document.map(PrefixTarget::Document));
         WorkbenchKeys {
             focused_scope,
             scopes,
             mode,
             git_operations,
-            page_scope: project_scope
-                .or_else(|| focused_scope.filter(|id| *id == scope_id("git-sidebar"))),
+            prefix_target,
         }
     }
 
@@ -2529,11 +2577,22 @@ impl Workbench {
                     },
                 });
             }
+            zess_protocol::TOGGLE_INLAY_HINTS_COMMAND => {
+                ensure!(arg.is_empty(), "{name} takes no argument");
+                let pane = doc.context("an editable file is required")?;
+                let commands = self.language_commands(pane, state);
+                self.cancel_active_command(state);
+                ensure!(
+                    commands.inlay_hints,
+                    "no language server supports inlay hints for this document"
+                );
+                self.toggle_inlay_hints(pane, state);
+            }
             zess_protocol::GOTO_DEFINITION_COMMAND => {
                 self.require_workspace()?;
                 let pane = doc.context("definitions require an editable file buffer")?;
                 ensure!(
-                    supports_definition(state, pane.buffer_id),
+                    self.language_commands(pane, state).definition,
                     "no language server supports definitions for this document"
                 );
                 let (row, column) = self

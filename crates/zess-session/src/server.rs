@@ -165,6 +165,7 @@ impl Connection {
         awaiting_delivery: impl Fn(u64) -> bool,
     ) {
         if self.role.client().is_some() {
+            session.detach_language_requests();
             session.detach_resources(workspace_view, |id| {
                 self.owns_page_document(id, workspace_view) || awaiting_delivery(id)
             });
@@ -1030,6 +1031,9 @@ impl SessionServer {
                     .request(&mut self.session, connection, request)?;
                 terminal.published.publish(&mut self.session, connection)?;
                 *refresh_documents = true;
+            }
+            ClientMessage::InlayHints { view_id, request } => {
+                self.session.request_inlay_hints(view_id, request);
             }
             ClientMessage::FormatStatusline { id, name, context } => {
                 let result = self

@@ -24,6 +24,8 @@ use zess_text::{
 
 use crate::pages::live_diff::ComparisonLines;
 
+mod inlay_hints;
+
 #[cfg(test)]
 mod tests;
 
@@ -112,6 +114,10 @@ enum Reload {
 
 struct Replica {
     text: TextBuffer,
+    inlay_hints: Option<bool>,
+    // The workspace language can be unavailable to the local syntax provider.
+    workspace_language: Option<String>,
+    metadata_revision: u64,
     views: BTreeSet<u64>,
     version: u64,
     modified: bool,
@@ -127,6 +133,9 @@ impl Replica {
         text.restore_history(&snapshot.history)?;
         Ok(Self {
             text,
+            inlay_hints: None,
+            workspace_language: None,
+            metadata_revision: 0,
             views: BTreeSet::new(),
             version: snapshot.version,
             modified: snapshot.modified,
@@ -184,11 +193,17 @@ impl Replica {
     }
 
     fn metadata(&mut self, snapshot: &DocumentSnapshot) -> Option<String> {
+        let language = snapshot.language.as_deref();
+        if self.text.path() != snapshot.path.as_deref().map(Path::new)
+            || self.workspace_language != snapshot.language
+        {
+            self.metadata_revision += 1;
+            self.workspace_language.clone_from(&snapshot.language);
+        }
         self.text.set_replica_path(snapshot.path.as_deref());
         if self.text.readonly() != snapshot.readonly {
             self.text.set_readonly(snapshot.readonly);
         }
-        let language = snapshot.language.as_deref();
         if self.text.language_id() != language
             && let Err(error) = self.text.set_language(language)
         {
@@ -392,6 +407,7 @@ pub(super) struct CommitReservation {
 
 #[derive(Default)]
 pub(crate) struct Documents {
+    inlay_hints: inlay_hints::InlayHints,
     index: Rc<()>,
     copies: BTreeMap<u64, Replica>,
     closed: BTreeMap<u64, ClosedEdits>,
@@ -454,23 +470,30 @@ impl Documents {
     }
 
     pub(crate) fn move_view(&mut self, buffer: u64, from: u64, to: u64) {
-        let Some(doc) = self.copies.get_mut(&buffer) else {
-            return;
-        };
-        if from == to || !doc.views.remove(&from) {
+        if from == to || self.view(buffer, from).is_none() {
             return;
         }
+        self.clear_inlay_hints(|view, request| {
+            request.buffer_id == buffer && (view == from || view == to)
+        });
+        let doc = self
+            .copies
+            .get_mut(&buffer)
+            .expect("the source view belongs to a loaded document");
+        doc.views.remove(&from);
         doc.views.insert(to);
         doc.edit(|text| text.move_view(from, to));
     }
 
     pub(crate) fn remove_view(&mut self, view: u64) {
+        self.clear_inlay_hints(|id, _| id == view);
         for doc in self.copies.values_mut() {
             doc.remove_view(view);
         }
     }
 
     pub(crate) fn retain(&mut self, buffers: &[u64]) -> Vec<u64> {
+        self.clear_inlay_hints(|_, request| !buffers.contains(&request.buffer_id));
         let mut removed = Vec::new();
         self.subscriptions.retain(|id, _| {
             let keep = buffers.contains(id);
@@ -552,6 +575,7 @@ impl Documents {
     }
 
     pub(crate) fn reconnect(&mut self) {
+        self.reset_inlay_hints();
         self.stack_documents.clear();
         self.stream = DocumentStream::default();
         for read in self.subscriptions.values_mut() {
@@ -621,7 +645,12 @@ impl Documents {
             *read = SubscriptionRead::Settled;
         }
         if let Some(doc) = self.copies.get_mut(&id) {
-            doc.receive_snapshot(snapshot)
+            let previous = doc.metadata_revision;
+            let result = doc.receive_snapshot(snapshot);
+            if previous != doc.metadata_revision {
+                self.refresh_inlay_hints(id);
+            }
+            result
         } else {
             let mut doc = Replica::new(&snapshot, self.draft(&snapshot.text))?;
             let notice = doc.metadata(&snapshot);

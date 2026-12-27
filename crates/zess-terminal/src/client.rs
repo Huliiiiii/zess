@@ -81,6 +81,13 @@ pub(super) fn run_client<C: Clipboard>(
             ui.dirty |= session.workbench.poll_git_jump(&remote.state)?;
         }
         screen.render(terminal, &connection, &mut session, &mut ui, editing)?;
+        if !connection.draining()
+            && let Some(active) = connection.synchronized_mut()
+        {
+            for message in session.workbench.documents.inlay_hint_requests() {
+                active.send(&message)?;
+            }
+        }
 
         let poll_timeout = session
             .workbench
@@ -296,7 +303,7 @@ impl<C: Clipboard> ClientSession<C> {
                             launcher,
                             connection,
                             remote,
-                            &self.workbench,
+                            &mut self.workbench,
                             wake,
                             ui,
                         );

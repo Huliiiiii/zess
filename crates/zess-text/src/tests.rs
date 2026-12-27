@@ -3,6 +3,7 @@ use std::fs;
 
 mod editing;
 mod history;
+mod inlay;
 mod language;
 mod navigation;
 mod preview;

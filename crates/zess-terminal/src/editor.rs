@@ -18,6 +18,7 @@ use zess_protocol::bindings::{
     BindingCatalog, BindingCommand, CommandContext, CommandInfo, CommandSurface, HostRequest,
     KeyResolution, KeyState, Keymap,
 };
+use zess_protocol::workspace_view::DocumentPane;
 use zess_ui::{CursorShape, Frame, MouseEvent, MouseKind};
 
 use crate::terminal_frame::{clip_to_width, sanitize};
@@ -440,23 +441,66 @@ pub(super) struct KeyContext<'a> {
     pub mode: ModeId,
     pub command_buffer_kind: Option<&'a str>,
     pub focused_scope: Option<KeyScopeId>,
-    pub page_scope: Option<KeyScopeId>,
+    pub prefix_target: Option<PrefixTarget>,
     pub hint_group: Option<(&'static str, &'a [KeyScopeId])>,
 }
 
-impl KeyContext<'_> {
-    // A refresh can change the file or hunk under a pending prefix. Continue matching the
-    // original sequence, but only offer and execute bindings still in effect.
-    fn previous_scopes<'a>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefixTarget {
+    Document(DocumentPane),
+    Page(KeyScopeId),
+}
+
+#[derive(Default)]
+struct KeyPrefix {
+    keys: Vec<String>,
+    target: Option<PrefixTarget>,
+    from_group: bool,
+}
+
+impl KeyPrefix {
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.target = None;
+        self.from_group = false;
+    }
+
+    const fn contextual(&self) -> bool {
+        self.target.is_some() || self.from_group
+    }
+
+    fn push(&mut self, key: &str, context: &KeyContext<'_>, keymap: &Keymap) {
+        if self.keys.is_empty() {
+            self.target = context.prefix_target;
+        }
+        self.keys.push(key.to_owned());
+        self.from_group = self.target.is_none()
+            && context.hint_group.is_some_and(|(_, group)| {
+                keymap
+                    .effective_bindings_ids(context.scopes, context.mode)
+                    .iter()
+                    .any(|binding| {
+                        binding.keys.starts_with(&self.keys) && group.contains(&binding.scope)
+                    })
+            });
+    }
+
+    // A capability update can change the effective bindings of the same target.
+    // Match the original sequence and check its result against the current bindings.
+    fn matching_scopes<'a>(
         &self,
         matching: &'a KeyState,
-        scopes: &[KeyScopeId],
+        target: Option<PrefixTarget>,
+        scopes: &'a [KeyScopeId],
         mode: ModeId,
     ) -> Option<&'a [KeyScopeId]> {
-        let page = self.page_scope?;
-        let previous = matching.scopes_for_mode(mode)?;
-        (previous != scopes && previous.contains(&page) && scopes.contains(&page))
-            .then_some(previous)
+        if self.target.is_none() {
+            return Some(scopes);
+        }
+        if self.target != target {
+            return None;
+        }
+        matching.scopes_for_mode(mode)
     }
 }
 
@@ -468,8 +512,7 @@ pub(super) struct ClientEditor {
     prompt: Option<Prompt>,
     pending_theme: Option<(u64, String)>,
     help: Option<OpenHelp>,
-    prefix: Vec<String>,
-    contextual_prefix: bool,
+    prefix: KeyPrefix,
     matching: KeyState,
 }
 
@@ -534,7 +577,7 @@ impl ClientEditor {
     }
 
     pub(super) fn command_key(&self, context: &KeyContext<'_>, command: &str) -> Option<String> {
-        if self.prompt_active() || self.help_focused() || !self.prefix.is_empty() {
+        if self.prompt_active() || self.help_focused() || !self.prefix.keys.is_empty() {
             return None;
         }
         let Bindings {
@@ -758,7 +801,7 @@ impl ClientEditor {
     pub(super) fn handle_key(
         &mut self,
         key: &str,
-        context: KeyContext<'_>,
+        mut context: KeyContext<'_>,
         width: u16,
         height: u16,
     ) -> Result<ClientInput> {
@@ -780,16 +823,24 @@ impl ClientEditor {
             context.mode,
         );
         let key = if key == " " { "space" } else { key };
-        let previous = (!self.prefix.is_empty()).then(|| self.matching.clone());
-        let original = previous
-            .as_ref()
-            .and_then(|state| context.previous_scopes(state, &key_scopes, key_mode));
-        let matching_scopes = original.unwrap_or(&key_scopes);
+        if self.prompt_active() || self.help_focused() {
+            context.prefix_target = None;
+            context.hint_group = None;
+        }
+        let previous = self.matching.clone();
+        let Some(matching_scopes) =
+            self.prefix
+                .matching_scopes(&previous, context.prefix_target, &key_scopes, key_mode)
+        else {
+            self.matching.reset();
+            self.prefix.clear();
+            return Ok(ClientInput::CancelledKeySequence);
+        };
         if bindings
             .keymap
             .synchronize_ids(&mut self.matching, matching_scopes, key_mode)
         {
-            let cancelled = !self.prefix.is_empty() && self.contextual_prefix;
+            let cancelled = self.prefix.contextual();
             self.prefix.clear();
             if cancelled {
                 return Ok(ClientInput::CancelledKeySequence);
@@ -802,24 +853,11 @@ impl ClientEditor {
             key,
         ) {
             KeyResolution::Prefix => {
-                self.prefix.push(key.to_owned());
-                self.contextual_prefix = context
-                    .page_scope
-                    .is_some_and(|page| key_scopes.contains(&page))
-                    || context.hint_group.is_some_and(|(_, group)| {
-                        bindings
-                            .keymap
-                            .effective_bindings_ids(&key_scopes, key_mode)
-                            .iter()
-                            .any(|binding| {
-                                binding.keys.starts_with(&self.prefix)
-                                    && group.contains(&binding.scope)
-                            })
-                    });
+                self.prefix.push(key, &context, &bindings.keymap);
                 return Ok(ClientInput::Consumed);
             }
             KeyResolution::Unbound => {
-                if !self.prefix.is_empty() {
+                if !self.prefix.keys.is_empty() {
                     self.prefix.clear();
                     return Ok(ClientInput::CancelledKeySequence);
                 }
@@ -828,7 +866,7 @@ impl ClientEditor {
             KeyResolution::Command(binding) => binding,
         };
         self.prefix.clear();
-        if original.is_some()
+        if matching_scopes != key_scopes.as_ref()
             && !bindings
                 .keymap
                 .effective_bindings_ids(&key_scopes, key_mode)
@@ -1052,7 +1090,7 @@ impl ClientEditor {
         }
         if let Some(prompt) = &self.prompt {
             prompt.render(catalog, frame);
-        } else if !self.prefix.is_empty() {
+        } else if !self.prefix.keys.is_empty() {
             let (scopes, mode) = key_context(
                 &self.identities,
                 self.prompt.as_ref(),
@@ -1060,29 +1098,37 @@ impl ClientEditor {
                 context.scopes,
                 context.mode,
             );
-            let original = context.previous_scopes(&self.matching, &scopes, mode);
-            if original.is_none()
-                && keymap.synchronize_ids(&mut self.matching.clone(), &scopes, mode)
-            {
+            let target = if self.help_focused() {
+                None
+            } else {
+                context.prefix_target
+            };
+            let Some(original) = self
+                .prefix
+                .matching_scopes(&self.matching, target, &scopes, mode)
+            else {
+                return;
+            };
+            if keymap.synchronize_ids(&mut self.matching.clone(), original, mode) {
                 return;
             }
             let mut bindings = keymap.effective_bindings_ids(&scopes, mode);
-            if let Some(original) = original {
+            if original != scopes.as_ref() {
                 let previous = keymap.effective_bindings_ids(original, mode);
                 bindings.retain(|binding| {
-                    binding.keys.starts_with(&self.prefix) && previous.contains(binding)
+                    binding.keys.starts_with(&self.prefix.keys) && previous.contains(binding)
                 });
             }
             let title = context
                 .hint_group
                 .filter(|(_, group)| {
-                    self.contextual_prefix
+                    self.prefix.contextual()
                         && bindings
                             .iter()
-                            .filter(|binding| binding.keys.starts_with(&self.prefix))
+                            .filter(|binding| binding.keys.starts_with(&self.prefix.keys))
                             .all(|binding| group.contains(&binding.scope))
                 })
-                .map_or_else(|| self.prefix.join(" "), |(title, _)| title.to_owned());
+                .map_or_else(|| self.prefix.keys.join(" "), |(title, _)| title.to_owned());
             let entries = binding_entries(
                 &catalog.commands,
                 bindings,
@@ -1095,10 +1141,10 @@ impl ClientEditor {
                         context.command_buffer_kind
                     },
                 },
-                &self.prefix,
+                &self.prefix.keys,
             );
             if render_key_hints(&mut frame.rows, frame.width.into(), &title, &entries)
-                || !self.contextual_prefix
+                || !self.prefix.contextual()
             {
                 frame.cursor = None;
             }

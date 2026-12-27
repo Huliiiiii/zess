@@ -90,7 +90,7 @@ fn pasting_reports_only_the_resulting_selection_change() {
             kind: BufferKind::Text { path: None },
             modified: false,
             deleted: false,
-            definition_supported: false,
+            lsp: zess_protocol::LanguageServerCapabilities::default(),
             diagnostics: None,
         }],
         editor_hooks: EditorHooks {

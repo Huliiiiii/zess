@@ -18,7 +18,7 @@ use zess_platform::{ProcessRunner, ProcessSpec};
 use zess_text::TextBuffer;
 
 use super::{
-    Definition, DefinitionResult, PendingDefinition, Response,
+    Definition, DefinitionResult, Feature, PendingRequest, Response, ServerInstance,
     transport::{DocumentText, Event, Transport},
 };
 
@@ -46,7 +46,7 @@ impl Encoding {
         }
     }
 
-    fn position(self, rope: &Rope, row: usize, column: usize) -> Result<Position> {
+    pub(super) fn position(self, rope: &Rope, row: usize, column: usize) -> Result<Position> {
         anyhow::ensure!(row < rope.len_lines(), "source line no longer exists");
         let line = rope.line(row);
         anyhow::ensure!(column <= line.len_chars(), "source column no longer exists");
@@ -56,6 +56,33 @@ impl Encoding {
             .map(|ch| self.width(ch))
             .sum::<usize>();
         Ok(Position::new(row.try_into()?, character.try_into()?))
+    }
+
+    pub(super) fn at(self, rope: &Rope, offset: usize) -> Result<Position> {
+        anyhow::ensure!(
+            offset <= rope.len_chars(),
+            "source position no longer exists"
+        );
+        let row = rope.char_to_line(offset);
+        let end = line_end_char_index(&rope.slice(..), row);
+        self.position(rope, row, offset.min(end) - rope.line_to_char(row))
+    }
+
+    pub(super) fn strict_offset(self, rope: &Rope, position: Position) -> Option<usize> {
+        let row = position.line as usize;
+        if row >= rope.len_lines() {
+            return None;
+        }
+        let start = rope.line_to_char(row);
+        let end = line_end_char_index(&rope.slice(..), row);
+        let mut units = position.character as usize;
+        for (index, character) in rope.slice(start..end).chars().enumerate() {
+            if units == 0 {
+                return Some(start + index);
+            }
+            units = units.checked_sub(self.width(character))?;
+        }
+        (units == 0).then_some(end)
     }
 
     pub(super) fn offset(self, rope: &Rope, position: Position) -> Option<usize> {
@@ -101,7 +128,9 @@ pub(super) struct Server {
     timeout: Duration,
     documents: HashMap<Url, OpenDocument>,
     diagnostics_changed: bool,
-    requests: HashMap<u64, (PendingDefinition, Instant)>,
+    requests: HashMap<u64, (PendingRequest, Instant)>,
+    pub(super) instance: ServerInstance,
+    pub(super) refresh_hints: bool,
     next_id: u64,
 }
 
@@ -110,6 +139,7 @@ impl Server {
         runner: Arc<dyn ProcessRunner>,
         root: &Path,
         config: &helix_core::syntax::config::LanguageServerConfiguration,
+        instance: ServerInstance,
     ) -> Result<Self> {
         let uri = Url::from_file_path(root)
             .ok()
@@ -137,8 +167,12 @@ impl Server {
                         "textDocument": {
                             "definition": { "linkSupport": true },
                             "publishDiagnostics": { "versionSupport": true },
+                            "inlayHint": {},
                         },
-                        "workspace": { "configuration": true, "workspaceFolders": true },
+                        "workspace": {
+                            "configuration": true, "workspaceFolders": true,
+                            "inlayHint": { "refreshSupport": true }
+                        },
                     },
                 },
             }),
@@ -155,6 +189,8 @@ impl Server {
             diagnostics_changed: false,
             requests: HashMap::new(),
             next_id: 2,
+            instance,
+            refresh_hints: false,
         })
     }
 
@@ -174,12 +210,25 @@ impl Server {
         }
     }
 
-    pub(super) fn supports_definition(&self) -> bool {
-        self.capabilities().is_some_and(|caps| {
-            matches!(
+    pub(super) fn encoding(&self) -> Encoding {
+        Encoding::negotiated(
+            self.capabilities()
+                .expect("only initialized servers handle document requests"),
+        )
+    }
+
+    pub(super) fn supports(&self, feature: Feature) -> bool {
+        self.capabilities().is_some_and(|caps| match feature {
+            Feature::GotoDefinition => matches!(
                 caps.definition_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
-            )
+            ),
+            Feature::InlayHints => matches!(
+                caps.inlay_hint_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            Feature::Diagnostics => true,
+            _ => false,
         })
     }
 
@@ -292,33 +341,45 @@ impl Server {
         }
     }
 
-    pub(super) fn request(
-        &mut self,
-        uri: &Url,
-        text: &TextBuffer,
-        cursor: (usize, usize),
-        pending: PendingDefinition,
-    ) -> Result<()> {
-        let capabilities = self
-            .capabilities()
-            .context("language server is unavailable")?;
-        let encoding = Encoding::negotiated(capabilities);
-        let position = encoding.position(text.rope(), cursor.0, cursor.1)?;
+    fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
-        self.transport.send(
-            json!({
-                "jsonrpc": "2.0", "id": id, "method": "textDocument/definition",
-                "params": {
-                    "textDocument": { "uri": uri },
-                    "position": position,
-                },
-            }),
-            None,
-        )?;
+        let mut request = json!({"jsonrpc":"2.0", "id":id, "method":method});
+        request["params"] = params;
+        self.transport.send(request, None)?;
+        Ok(id)
+    }
+
+    pub(super) fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        pending: PendingRequest,
+    ) -> Result<()> {
+        let id = self.send_request(method, params)?;
         self.requests
             .insert(id, (pending, Instant::now() + self.timeout));
         Ok(())
+    }
+
+    pub(super) fn cancel(&mut self, matches: impl Fn(&PendingRequest) -> bool) {
+        let ids = self
+            .requests
+            .iter()
+            .filter_map(|(&id, (pending, _))| matches(pending).then_some(id))
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.cancel_request(id);
+        }
+    }
+
+    fn cancel_request(&mut self, id: u64) -> PendingRequest {
+        let (pending, _) = self
+            .requests
+            .remove(&id)
+            .expect("only outstanding requests can be cancelled");
+        let _ = self.notify("$/cancelRequest", &json!({"id":id}), None);
+        pending
     }
 
     fn settings_at(&self, section: Option<&str>) -> Value {
@@ -331,8 +392,12 @@ impl Server {
         settings.clone()
     }
 
-    fn server_request(&self, id: &Value, method: &str, params: &Value) -> Result<()> {
+    fn server_request(&mut self, id: &Value, method: &str, params: &Value) -> Result<()> {
         let reply = match method {
+            "workspace/inlayHint/refresh" => {
+                self.refresh_hints = true;
+                json!({"result":null})
+            }
             "workspace/configuration" => json!({
                 "result": params["items"].as_array().into_iter().flatten()
                     .map(|item| self.settings_at(item["section"].as_str()))
@@ -352,17 +417,8 @@ impl Server {
         self.transport.send(reply, None)
     }
 
-    fn response(message: &Value, encoding: Encoding) -> Result<DefinitionResult> {
-        if let Some(error) = message.get("error") {
-            bail!(
-                "{}",
-                error["message"]
-                    .as_str()
-                    .unwrap_or("definition request failed")
-            );
-        }
-        let response =
-            serde_json::from_value::<Option<GotoDefinitionResponse>>(message["result"].clone())?;
+    pub(super) fn definition(value: Value, encoding: Encoding) -> Result<DefinitionResult> {
+        let response = serde_json::from_value::<Option<GotoDefinitionResponse>>(value)?;
         let locations = match response {
             Some(GotoDefinitionResponse::Scalar(location)) => {
                 vec![(location.uri, location.range.start)]
@@ -424,6 +480,21 @@ impl Server {
         }
     }
 
+    fn response_result(message: &Value) -> Result<Value> {
+        if let Some(error) = message.get("error") {
+            bail!(
+                "{}",
+                error["message"]
+                    .as_str()
+                    .unwrap_or("language server request failed")
+            );
+        }
+        message
+            .get("result")
+            .cloned()
+            .context("language server response has no result")
+    }
+
     fn message(&mut self, message: &Value, responses: &mut Vec<Response>) -> Result<()> {
         let Some(id) = message.get("id") else {
             if message["method"] == "textDocument/publishDiagnostics"
@@ -456,10 +527,10 @@ impl Server {
             }
             Some(id) => {
                 if let Some((pending, _)) = self.requests.remove(&id) {
-                    let encoding = Encoding::negotiated(self.capabilities().unwrap());
                     responses.push(Response {
                         pending,
-                        result: Self::response(message, encoding),
+                        encoding: self.encoding(),
+                        result: Self::response_result(message),
                     });
                 }
             }
@@ -487,12 +558,17 @@ impl Server {
     }
 
     pub(super) fn poll(&mut self, now: Instant, responses: &mut Vec<Response>) -> Result<bool> {
+        self.refresh_hints = false;
         if let Err(error) = self.receive(now, responses) {
             let error = zess_error::SharedError::from(error);
+            let encoding = self
+                .capabilities()
+                .map_or(Encoding::Utf16, Encoding::negotiated);
             for (_, (pending, _)) in self.requests.drain() {
                 responses.push(Response {
                     pending,
                     result: Err(error.clone().into()),
+                    encoding,
                 });
             }
             return Err(error.into());
@@ -503,14 +579,12 @@ impl Server {
             .filter_map(|(&id, (_, deadline))| (now >= *deadline).then_some(id))
             .collect::<Vec<_>>();
         for id in expired {
-            let (pending, _) = self.requests.remove(&id).unwrap();
+            let pending = self.cancel_request(id);
             responses.push(Response {
                 pending,
-                result: Err(anyhow::anyhow!(
-                    "language server definition request timed out"
-                )),
+                encoding: self.encoding(),
+                result: Err(anyhow::anyhow!("language server request timed out")),
             });
-            let _ = self.notify("$/cancelRequest", &json!({ "id": id }), None);
         }
         Ok(std::mem::take(&mut self.diagnostics_changed))
     }

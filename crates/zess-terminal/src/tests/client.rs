@@ -343,7 +343,7 @@ fn view_state(kind: BufferKind, content: ViewContent, scopes: &[&str]) -> Sessio
             kind,
             modified: false,
             deleted: false,
-            definition_supported: false,
+            lsp: zess_protocol::LanguageServerCapabilities::default(),
             diagnostics: None,
         }],
         layout: vec![ViewArea {
@@ -958,7 +958,7 @@ fn quitting_the_last_pane_exits_with_a_clean_hidden_buffer() {
         },
         modified: false,
         deleted: false,
-        definition_supported: false,
+        lsp: zess_protocol::LanguageServerCapabilities::default(),
         diagnostics: None,
     });
     state.client_actions = vec![

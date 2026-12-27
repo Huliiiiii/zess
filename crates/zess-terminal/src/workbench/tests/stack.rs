@@ -36,7 +36,7 @@ fn documents(buffers: &[u64]) -> (Workbench, SessionSnapshot) {
                 },
                 modified: false,
                 deleted: false,
-                definition_supported: false,
+                lsp: zess_protocol::LanguageServerCapabilities::default(),
                 diagnostics: None,
             })
             .collect(),
@@ -601,7 +601,7 @@ fn a_refused_exit_keeps_the_previous_yank_when_deleting_the_entire_stack() {
         kind: BufferKind::Text { path: None },
         modified: true,
         deleted: false,
-        definition_supported: false,
+        lsp: zess_protocol::LanguageServerCapabilities::default(),
         diagnostics: None,
     });
 

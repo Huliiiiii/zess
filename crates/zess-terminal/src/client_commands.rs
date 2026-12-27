@@ -933,7 +933,10 @@ impl ClientCommands {
             zess_protocol::CommandOutcome::ClientRequest { request }
                 if interaction == self.interaction =>
             {
-                effects.extend(workbench.apply_request(request, state)?);
+                match workbench.apply_request(request, state) {
+                    Ok(request_effects) => effects.extend(request_effects),
+                    Err(error) => ui.show_error(zess_error::ErrorReport::capture(&error)),
+                }
                 ui.dirty = true;
             }
             _ => {}

@@ -85,6 +85,7 @@ fn default_yank_register_requires_one_writable_character() {
 fn invalid_layout_options_are_rejected_at_startup_and_on_view_updates() {
     for (kind, options) in [
         ("text", serde_json::json!({"soft-wrap": "false"})),
+        ("text", serde_json::json!({"inlay-hints": "true"})),
         ("diff", serde_json::json!({"filler-char": false})),
         ("diff", serde_json::json!({"filler-char": ""})),
         ("diff", serde_json::json!({"filler-char": "ab"})),

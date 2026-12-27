@@ -100,7 +100,7 @@ impl ClientScreen {
         launcher: Option<&dyn SessionMenuLauncher>,
         connection: &ClientConnection,
         remote: &RemoteStateCache,
-        workbench: &workbench::Workbench,
+        workbench: &mut workbench::Workbench,
         wake: &Arc<WakeSignal>,
         ui: &mut ClientUiState,
     ) {
@@ -117,6 +117,7 @@ impl ClientScreen {
                 )
             }) {
             Ok(menu) => {
+                workbench.documents.clear_inlay_hints(|_, _| true);
                 let catalog = workbench.editor.catalog().cloned().unwrap_or_default();
                 self.menu = Some(EmbeddedSessionMenu::new(menu, catalog));
                 self.clicks = ClickTracker::default();

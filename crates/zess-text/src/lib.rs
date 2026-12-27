@@ -21,7 +21,6 @@ use helix_core::{
     syntax::{Highlight, HighlightEvent, OverlayHighlighter, OverlayHighlights},
     text_annotations::TextAnnotations,
     textobject::TextObject,
-    unicode::segmentation::UnicodeSegmentation,
 };
 use helix_stdx::rope::RopeSliceExt;
 use unicode_width::UnicodeWidthStr;
@@ -32,6 +31,8 @@ use zess_ui::{FrameRow, JUMP_LABEL_STYLE, SELECTION_STYLE, ScrollMode, Span};
 mod commands;
 mod diagnostics;
 pub mod diff;
+mod inlay;
+use inlay::DisplayLayout;
 mod jump;
 mod source;
 mod wrap;
@@ -385,6 +386,7 @@ struct HorizontalLayout {
     version: u64,
     tab_width: usize,
     width: usize,
+    hints_version: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -400,7 +402,10 @@ pub struct TextView {
     viewport_height: usize,
     projection: Option<Projection>,
     highlights: VisibleHighlights,
+    inlay_hints: Vec<zess_protocol::InlayHint>,
+    hints_version: u64,
     horizontal_layout: Option<HorizontalLayout>,
+    visible_lines: ops::Range<usize>,
     count: CommandCount,
     pending: PendingInput,
     clipboard_read: Option<u64>,
@@ -423,7 +428,10 @@ impl Default for TextView {
             viewport_height: 1,
             projection: None,
             highlights: VisibleHighlights::default(),
+            inlay_hints: Vec::new(),
+            hints_version: 0,
             horizontal_layout: None,
+            visible_lines: 0..0,
             count: CommandCount::default(),
             pending: PendingInput::None,
             clipboard_read: None,
@@ -1291,6 +1299,7 @@ impl TextBuffer {
         for view in self.views.values_mut() {
             view.cancel_pending_input(self.rope.slice(..));
             view.highlights.clear();
+            view.inlay_hints.clear();
             view.selection = remap(&view.selection);
             view.scroll = view.scroll.min(new_slice.len_lines().saturating_sub(1));
         }
@@ -1589,6 +1598,9 @@ impl TextBuffer {
                     .selection
                     .clone()
                     .ensure_invariants(self.rope.slice(..)),
+                inlay_hints: Vec::new(),
+                hints_version: view.hints_version + 1,
+                visible_lines: 0..0,
                 ..view
             },
         );
@@ -1916,6 +1928,7 @@ impl TextBuffer {
             let syntax_failed = self.syntax_error().is_some();
             for view in self.views.values_mut() {
                 view.cancel_pending_input(self.rope.slice(..));
+                view.inlay_hints.clear();
                 view.selection = view.selection.clone().map(changes);
                 if syntax_failed {
                     view.highlights.clear();
@@ -2876,7 +2889,7 @@ impl TextBuffer {
         let maximum_column = if horizontal == 0 {
             None
         } else {
-            Some(self.maximum_line_width())
+            Some(self.maximum_view_width(id, view.viewport_width))
         };
 
         let view = self.views.get_mut(&id).unwrap();
@@ -2893,6 +2906,31 @@ impl TextBuffer {
         view.scroll_mode = ScrollMode::UserControlled;
     }
 
+    fn maximum_view_width(&mut self, id: u64, width: usize) -> usize {
+        let mut maximum = self.maximum_line_width();
+        let hints = &self.views[&id].inlay_hints;
+        let display = DisplayLayout {
+            width,
+            tab_width: self.tab_width(),
+            hints,
+            indicator_width: None,
+        };
+        let mut remaining = hints.as_slice();
+        while let Some(hint) = remaining.first() {
+            let line = self.rope.char_to_line(hint.position);
+            let start = self.rope.line_to_char(line);
+            let text = self.rope.line(line);
+            let last = display
+                .cells(text, start, false)
+                .find(|cell| cell.line_end)
+                .expect("each line should end with a newline or EOF cell");
+            maximum = maximum.max(last.line_width());
+            remaining =
+                &remaining[remaining.partition_point(|hint| hint.position <= last.position)..];
+        }
+        maximum
+    }
+
     fn maximum_line_width(&mut self) -> usize {
         let tab_width = self.indentation().1;
         if let Some((version, tabs, width)) = self.line_width
@@ -2901,10 +2939,16 @@ impl TextBuffer {
         {
             return width;
         }
-        let width = self
-            .rope
-            .lines()
-            .map(|line| visual_width(line.to_string().trim_end_matches(['\r', '\n']), tab_width))
+        let display = DisplayLayout {
+            width: 0,
+            tab_width,
+            hints: &[],
+            indicator_width: None,
+        };
+        let width = display
+            .cells(self.rope.slice(..), 0, false)
+            .filter(|cell| cell.line_end)
+            .map(|cell| cell.column)
             .max()
             .unwrap_or(0);
         self.line_width = Some((self.version, tab_width, width));
@@ -2948,8 +2992,13 @@ impl TextBuffer {
             &mut self.language,
             None,
             self.readonly,
-            tab_width,
             TextPaint {
+                display: DisplayLayout {
+                    hints: &[],
+                    width,
+                    tab_width,
+                    indicator_width: None,
+                },
                 wrapped_rows: None,
                 viewport: PreviewViewport {
                     scroll: viewport.scroll,
@@ -3152,21 +3201,41 @@ impl TextBuffer {
     }
 
     pub fn layout_text_view(&mut self, id: u64, width: usize, height: usize) -> (usize, usize) {
+        self.layout_unwrapped_view(id, width, height, false)
+    }
+
+    fn layout_unwrapped_view(
+        &mut self,
+        id: u64,
+        width: usize,
+        height: usize,
+        projected: bool,
+    ) -> (usize, usize) {
         self.ensure_view(id);
         self.refresh_cursors();
         let tab_width = self.indentation().1;
 
         let view = &self.views[&id];
+        let hints_version = if projected || view.inlay_hints.is_empty() {
+            None
+        } else {
+            Some(view.hints_version)
+        };
         let layout = HorizontalLayout {
             version: self.version,
             tab_width,
             width,
+            hints_version,
         };
         let maximum_column = if view.scroll_mode == ScrollMode::UserControlled
             && view.horizontal_scroll > 0
             && view.horizontal_layout != Some(layout)
         {
-            Some(self.maximum_line_width())
+            Some(if projected {
+                self.maximum_line_width()
+            } else {
+                self.maximum_view_width(id, width)
+            })
         } else {
             None
         };
@@ -3183,16 +3252,36 @@ impl TextBuffer {
         }
         let (row, _) = view.cursor;
         let cursor_char = view.cursor_char(slice);
+        let display = DisplayLayout {
+            width,
+            tab_width,
+            hints: if projected { &[] } else { &view.inlay_hints },
+            indicator_width: None,
+        };
         let line_start = slice.line_to_char(row);
-        let cursor_column =
-            visual_width(&slice.slice(line_start..cursor_char).to_string(), tab_width);
-
-        let cursor_end = cursor_column + 1;
+        let mut cells = display.cells(slice.line(row), line_start, false);
+        let cursor = cells
+            .find(|cell| cell.position >= cursor_char)
+            .expect("the cursor should fall within the line or its EOF cell");
+        let cursor_column = cursor.column;
+        let cursor_end = cursor_column + cursor.cursor_width(width);
         if let Some(maximum) = maximum_column {
             // A cursor at a newline or EOF can occupy one cell beyond the text.
             view.horizontal_scroll = view
                 .horizontal_scroll
                 .min(maximum.max(cursor_end).saturating_sub(width));
+        }
+
+        if view.scroll_mode == ScrollMode::FollowSelection
+            && view.horizontal_scroll > 0
+            && let Some(end) = std::iter::once(cursor)
+                .chain(cells)
+                .take_while(|cell| cell.column < view.horizontal_scroll + width)
+                .find(|cell| cell.line_end)
+        {
+            view.horizontal_scroll = view
+                .horizontal_scroll
+                .min(end.line_width().max(cursor_end).saturating_sub(width));
         }
 
         if view.scroll_mode == ScrollMode::FollowSelection && row < view.scroll {
@@ -3224,12 +3313,18 @@ impl TextBuffer {
         focused: bool,
         selection_override: Option<&[ops::Range<usize>]>,
     ) -> RenderResult {
-        let (row, cursor_column) = self.layout_text_view(id, width, height);
+        let (row, cursor_column) =
+            self.layout_unwrapped_view(id, width, height, projected.is_some());
         let tab_width = self.tab_width();
         let slice = self.rope.slice(..);
         let view = self.views.get_mut(&id).unwrap();
         let scroll = view.scroll.min(slice.len_lines());
         let default_lines = scroll..(scroll + height).min(slice.len_lines());
+        view.visible_lines = if projected.is_some() || width == 0 {
+            0..0
+        } else {
+            default_lines.clone()
+        };
         let lines = projected
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(&default_lines));
@@ -3257,8 +3352,17 @@ impl TextBuffer {
                 &mut self.language,
                 Some(&mut view.highlights),
                 self.readonly,
-                tab_width,
                 TextPaint {
+                    display: DisplayLayout {
+                        hints: if projected.is_some() {
+                            &[]
+                        } else {
+                            &view.inlay_hints
+                        },
+                        width,
+                        tab_width,
+                        indicator_width: None,
+                    },
                     wrapped_rows: None,
                     viewport: PreviewViewport {
                         scroll: lines.start,
@@ -3424,6 +3528,7 @@ struct WrappedRows<'a> {
 }
 
 struct TextPaint<'a> {
+    display: DisplayLayout<'a>,
     wrapped_rows: Option<WrappedRows<'a>>,
     viewport: PreviewViewport,
     selection: Option<&'a Selection>,
@@ -3441,8 +3546,8 @@ fn paint_text(
     language: &mut Option<LanguageAttachment>,
     visible: Option<&mut VisibleHighlights>,
     readonly: bool,
-    tab_width: usize,
     TextPaint {
+        display,
         wrapped_rows: wrapped,
         viewport,
         selection,
@@ -3534,10 +3639,7 @@ fn paint_text(
             let line = lines.start + index;
             (slice.line_to_char(line), slice.line(line))
         };
-        let text = line.to_string();
-        let text = text.lines().next().unwrap_or_default();
-        let start_byte = slice.char_to_byte(start_char);
-        let mut char_offset = 0;
+        let mut position = slice.char_to_byte(start_char);
         let mut column = 0;
         let mut spans: Vec<Span> = Vec::new();
         let mut hits = Vec::with_capacity(width);
@@ -3553,17 +3655,27 @@ fn paint_text(
                 base_style: None,
             });
             hits.resize(rows.indicator_width, start_char);
-            column = rows.indicator_width;
         }
 
-        for (byte, grapheme) in text.grapheme_indices(true) {
-            let display_width = if grapheme == "\t" {
-                tab_width - column % tab_width
-            } else {
-                UnicodeWidthStr::width(grapheme)
-            };
-            let grapheme_width = display_width.max(1);
-            let pos = start_char + char_offset;
+        let continuation = wrapped
+            .as_ref()
+            .is_some_and(|rows| rows.source_lines[index].is_none());
+        let visible = viewport.horizontal_scroll..viewport.horizontal_scroll + width;
+        let mut continues = false;
+        for cell in display.cells(line, start_char, continuation) {
+            let pos = cell.position;
+            if (cell.starts_row && pos != start_char)
+                || (cell.grapheme.len_chars() == 0 && pos != slice.len_chars())
+            {
+                continues = true;
+                break;
+            }
+            cell.paint_hints(&mut spans, &mut hits, &visible);
+            column = cell.column;
+            if cell.line_end {
+                break;
+            }
+            let grapheme_width = cell.width;
             while overlays.next_event_offset() <= pos {
                 let (event, highlights) = overlays.advance();
                 if matches!(event, HighlightEvent::Refresh) {
@@ -3573,11 +3685,12 @@ fn paint_text(
                     overlay_style = overlay_styles[highlight.idx()];
                 }
             }
-            let visible_start = column.max(viewport.horizontal_scroll);
-            let visible_end = (column + grapheme_width).min(viewport.horizontal_scroll + width);
+            let visible_start = column.max(visible.start);
+            let visible_end = (column + grapheme_width).min(visible.end);
 
             if visible_start < visible_end {
-                let position = start_byte + byte;
+                let grapheme = std::borrow::Cow::<str>::from(cell.grapheme);
+                let grapheme = grapheme.as_ref();
                 painted.get_or_insert(position..position).end = position + grapheme.len();
                 let label = jump_labels.get(&pos);
                 let (style, base_style) = if label.is_some() {
@@ -3599,7 +3712,7 @@ fn paint_text(
                     || visible_end != column + grapheme_width
                 {
                     " ".repeat(visible_end - visible_start)
-                } else if display_width == 0 {
+                } else if UnicodeWidthStr::width(grapheme) == 0 {
                     " ".into()
                 } else if grapheme.chars().any(char::is_control) {
                     grapheme.chars().map(printable_character).collect()
@@ -3622,9 +3735,9 @@ fn paint_text(
             }
 
             column += grapheme_width;
-            char_offset += grapheme.chars().count();
+            position += cell.grapheme.len_bytes();
 
-            if column >= viewport.horizontal_scroll + width {
+            if column >= visible.end {
                 break;
             }
         }
@@ -3633,7 +3746,7 @@ fn paint_text(
             visible.record(&highlights, bytes);
         }
 
-        let end_char = start_char + text.chars().count();
+        let end_char = start_char + helix_core::line_ending::rope_end_without_line_ending(&line);
         if hits.len() < width
             && column >= viewport.horizontal_scroll
             && end_char < start_char + line.len_chars()
@@ -3650,10 +3763,7 @@ fn paint_text(
                 base_style: None,
             });
         }
-        let fill = if wrapped_rows.is_some()
-            && end_char < slice.len_chars()
-            && end_char == start_char + line.len_chars()
-        {
+        let fill = if continues {
             hits.last().copied().unwrap_or(end_char)
         } else {
             end_char
@@ -3664,15 +3774,4 @@ fn paint_text(
     }
 
     (rows, hit_positions)
-}
-
-fn visual_width(text: &str, tab_width: usize) -> usize {
-    text.graphemes(true).fold(0, |column, grapheme| {
-        column
-            + if grapheme == "\t" {
-                tab_width - column % tab_width
-            } else {
-                UnicodeWidthStr::width(grapheme).max(1)
-            }
-    })
 }

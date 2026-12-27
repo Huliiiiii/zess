@@ -114,6 +114,9 @@ pub(super) fn resolve(role: &str) -> TextStyle {
     });
     let (foreground, background, bold) = match role {
         "ui.heading" => (Some(15), None, true),
+        "ui.virtual.inlay-hint"
+        | "ui.virtual.inlay-hint.type"
+        | "ui.virtual.inlay-hint.parameter" => (Some(8), None, false),
         MATCH_STYLE => (Some(11), None, true),
         JUMP_LABEL_STYLE => (Some(0), Some(StyleColor::Indexed(11)), true),
         "status.normal" => (Some(0), Some(StyleColor::Indexed(14)), true),

@@ -2,10 +2,11 @@ use super::*;
 use zess_plugin::{
     CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion, PaneCommand, StackCommand,
 };
+use zess_protocol::{GOTO_DEFINITION_COMMAND, TOGGLE_INLAY_HINTS_COMMAND};
 use zess_text::{DiagnosticDirection, SourceCopyCommand};
 
 macro_rules! native_commands {
-    ($kind:ident, $table:ident, { $( $variant:ident => ($id:literal, $description:literal) ),+ $(,)? }) => {
+    ($kind:ident, $table:ident, { $( $variant:ident => ($id:tt, $description:literal) ),+ $(,)? }) => {
         #[derive(Clone, Copy, PartialEq)]
         pub(super) enum $kind {
             $( $variant, )+
@@ -47,7 +48,8 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     Theme => ("theme", "Set or list session themes"),
     Git => ("git", "Run a Git subcommand"),
     GotoFile => ("goto-file", "Open files referenced by the selection or cursor"),
-    GotoDefinition => ("goto-definition", "Go to definition"),
+    GotoDefinition => (GOTO_DEFINITION_COMMAND, "Go to definition"),
+    ToggleInlayHints => (TOGGLE_INLAY_HINTS_COMMAND, "Toggle inlay hints"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
     CommandPrompt => ("command-prompt", "Enter a command"),
     SessionManager => ("session.manager.open", "Open Session Manager"),
@@ -311,6 +313,9 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
         | NativeAction::Diagnostic(_) => &["text"],
         NativeAction::Editor(EditorCommand::GotoDefinition) => {
             &[zess_protocol::DEFINITION_KEY_SCOPE]
+        }
+        NativeAction::Editor(EditorCommand::ToggleInlayHints) => {
+            &[zess_protocol::INLAY_HINTS_KEY_SCOPE]
         }
         NativeAction::Editor(EditorCommand::Write | EditorCommand::WriteQuit) => {
             return CommandScope::Focused {
@@ -657,6 +662,9 @@ impl Session {
             }
             EditorCommand::GotoFile => self.goto_file(origin)?,
             EditorCommand::GotoDefinition => self.goto_definition(origin)?,
+            EditorCommand::ToggleInlayHints => {
+                bail!("this language server command requires a terminal client")
+            }
             EditorCommand::Reload => {
                 let buffer = self.client_state.views[&origin].location.buffer;
                 let Some(Buffer::Text(text)) = self.buffers.get_mut(&buffer) else {

@@ -435,12 +435,12 @@ impl<H> Registry<H> {
         {
             return Err(anyhow!("gutter must be a boolean"));
         }
-        if matches!(kind, Some("text") | None)
-            && options
-                .get("soft-wrap")
-                .is_some_and(|value| !value.is_boolean())
-        {
-            return Err(anyhow!("soft-wrap must be a boolean"));
+        if matches!(kind, Some("text") | None) {
+            for key in ["soft-wrap", "inlay-hints"] {
+                if options.get(key).is_some_and(|value| !value.is_boolean()) {
+                    return Err(anyhow!("{key} must be a boolean"));
+                }
+            }
         }
         if matches!(kind, Some("text") | None)
             && let Some(value) = options.get("wrap-indicator")

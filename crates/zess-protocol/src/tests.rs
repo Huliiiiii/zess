@@ -225,18 +225,27 @@ fn applying_a_delta_updates_text_and_selection_together() {
 }
 
 #[test]
-fn buffer_summaries_from_older_servers_do_not_advertise_definitions() {
-    let summary: BufferSummary = serde_json::from_value(serde_json::json!({
-        "id": 1,
-        "kind": { "kind": "text", "path": "main.rs" },
-        "modified": false,
-    }))
-    .unwrap();
-    assert!(!summary.definition_supported);
-    assert!(
-        serde_json::to_value(summary)
-            .unwrap()
-            .get("definition_supported")
-            .is_none()
-    );
+fn buffer_summary_advertises_only_supported_language_server_capabilities() {
+    for (field, expected) in [
+        (None, (false, false)),
+        (Some("definition_supported"), (true, false)),
+        (Some("inlay_hints_supported"), (false, true)),
+    ] {
+        let wire = {
+            let mut wire = serde_json::json!({
+                "id": 1,
+                "kind": { "kind": "text", "path": "main.rs" },
+                "modified": false,
+            });
+            if let Some(field) = field {
+                wire[field] = true.into();
+            }
+            wire
+        };
+
+        let summary: BufferSummary = serde_json::from_value(wire.clone()).unwrap();
+        let lsp = &summary.lsp;
+        assert_eq!((lsp.definition, lsp.inlay_hints), expected);
+        assert_eq!(serde_json::to_value(summary).unwrap(), wire);
+    }
 }

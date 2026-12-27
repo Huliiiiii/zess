@@ -351,10 +351,13 @@ impl Session {
             .view_key_context(id)
             .0
             .into_iter()
-            .filter(|scope| {
-                Some(*scope) != self.identities.scope(zess_protocol::DEFINITION_KEY_SCOPE)
-            })
             .map(|scope| self.identities.scope_name(scope).to_string())
+            .filter(|scope| {
+                !matches!(
+                    scope.as_str(),
+                    zess_protocol::DEFINITION_KEY_SCOPE | zess_protocol::INLAY_HINTS_KEY_SCOPE
+                )
+            })
             .collect();
         let command_buffer_kind = self.command_buffer_kind(id).map(str::to_owned);
         let view = self.client_state.views.get_mut(&id).unwrap();
@@ -768,7 +771,10 @@ impl Session {
             kind,
             modified,
             deleted: self.file_deleted(id),
-            definition_supported: self.language_servers.supports_definition(id),
+            lsp: zess_protocol::LanguageServerCapabilities {
+                definition: self.language_servers.supports_definition(id),
+                inlay_hints: self.language_servers.supports_inlay_hints(id),
+            },
             diagnostics: match buffer {
                 Buffer::Text(text) => self.language_servers.diagnostics(id, text),
                 _ => None,

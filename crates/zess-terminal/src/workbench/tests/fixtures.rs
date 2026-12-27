@@ -60,7 +60,7 @@ impl Terminal {
                 kind: BufferKind::Text { path: None },
                 modified: false,
                 deleted: false,
-                definition_supported: false,
+                lsp: zess_protocol::LanguageServerCapabilities::default(),
                 diagnostics: None,
             }],
             ..Default::default()

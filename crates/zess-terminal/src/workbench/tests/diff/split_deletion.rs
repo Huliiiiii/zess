@@ -280,7 +280,7 @@ fn a_split_and_a_restored_view_follow_the_current_side_between_two_deletions() {
         kind: BufferKind::Text { path: None },
         modified: false,
         deleted: false,
-        definition_supported: false,
+        lsp: zess_protocol::LanguageServerCapabilities::default(),
         diagnostics: None,
     });
     let saved = serde_json::to_vec(&ClientMessage::SaveWorkspaceView {

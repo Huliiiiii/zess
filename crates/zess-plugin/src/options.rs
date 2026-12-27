@@ -6,6 +6,11 @@ use serde_json::Value;
 pub const DEFAULT_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 pub const DEFAULT_WRAP_INDICATOR: &str = "↪ ";
 
+pub fn text_inlay_hints(kind: &str, options: Option<&Value>) -> bool {
+    kind == "text"
+        && options.and_then(|options| options.get("inlay-hints")) == Some(&Value::Bool(true))
+}
+
 pub fn text_soft_wrap(kind: &str, options: Option<&Value>) -> bool {
     kind == "text"
         && options.and_then(|options| options.get("soft-wrap")) != Some(&Value::Bool(false))
