@@ -403,25 +403,20 @@ impl SectionViewport {
         self.body.y + offset
     }
 
-    fn project_rows(
-        self,
-        editor: &Editor,
-        documents: &Documents,
-        current_lines: usize,
-    ) -> Vec<Result<SectionRow, usize>> {
-        let changes = editor.section_changes(documents, self.layout);
+    fn project_rows(self, editor: &Editor, current_lines: usize) -> Vec<Result<SectionRow, usize>> {
+        let changes = editor.section_changes(self.layout);
         let wrapping = editor.wrapping(self.layout);
         self.display_rows()
             .map(|display_row| {
-                let raw = editor.section_raw_row(documents, self.layout, display_row)?;
+                let raw = editor.section_raw_row(self.layout, display_row)?;
                 let mut row = SectionRow::at(changes, raw, self.layout);
                 row.original = row
                     .original
-                    .filter(|&line| line < editor.index.line_count());
+                    .filter(|&line| line < editor.published.index.line_count());
                 row.current = row.current.filter(|&line| line < current_lines);
                 // Realigning a replacement can pair identical lines inside a hunk.
                 // Use the source ranges for color, keeping the paired row for selection.
-                if editor.can_render_comparison(current_lines) {
+                if editor.has_comparison() {
                     let (source, line) = if let Some(line) = row.original {
                         (SectionSource::Baseline, line)
                     } else if let Some(line) = row.current {
@@ -617,12 +612,13 @@ impl CombinedSection {
     }
 
     pub(crate) fn matches_sources(&self, staged: &Editor, unstaged: &Editor) -> bool {
-        matches!(&self.staged, StagedComparison::Published(changes) if Rc::ptr_eq(changes, &staged.changes))
+        matches!(&self.staged, StagedComparison::Published(changes) if Rc::ptr_eq(changes, &staged.published.changes))
             && self
                 .editor
+                .published
                 .unstaged_changes
                 .as_ref()
-                .is_some_and(|changes| Rc::ptr_eq(changes, &unstaged.changes))
+                .is_some_and(|changes| Rc::ptr_eq(changes, &unstaged.published.changes))
             && unstaged.pending_baseline.is_none()
             && unstaged.optimistic_index().is_none()
     }
@@ -642,13 +638,16 @@ impl CombinedSection {
             unstaged.pane,
             unstaged.target.clone(),
             Source::Worktree(identity.clone()),
-            &unstaged.index.text(),
+            &unstaged.published.index.text(),
         );
-        replacement.changes = unstaged.changes.clone();
-        replacement.compared_document = unstaged.compared_document;
+        replacement.published.publish(
+            documents.text(unstaged.pane.buffer_id)?,
+            unstaged.pane.view_id,
+            unstaged.published.changes.clone(),
+        );
         replacement.comparison_lines = unstaged.comparison_lines.clone();
         replacement.section_folds = unstaged.section_folds.clone();
-        replacement.section_diff = unstaged.section_diff.clone();
+        replacement.published.section_diff = unstaged.published.section_diff.clone();
         let editor = std::mem::replace(unstaged, replacement);
         Some(Self {
             staged: StagedComparison::Confirmed,
@@ -669,9 +668,10 @@ impl CombinedSection {
             if unstaged.optimistic_index().is_some_and(|index| index.sequence == sequence))
             && self
                 .editor
+                .published
                 .unstaged_changes
                 .as_ref()
-                .is_some_and(|changes| Rc::ptr_eq(changes, &unstaged.changes))
+                .is_some_and(|changes| Rc::ptr_eq(changes, &unstaged.published.changes))
     }
 
     pub(crate) fn update(
@@ -707,16 +707,19 @@ impl CombinedSection {
         } else {
             let staged = staged?;
             // Only compose snapshots that share the exact same Index text.
-            if documents.text(staged.pane.buffer_id)?.rope() != unstaged.index.rope() {
+            if documents.text(staged.pane.buffer_id)?.rope() != unstaged.published.index.rope() {
                 return None;
             }
             if comparison
                 .as_ref()
-                .is_none_or(|(previous, _)| staged.index.rope() != previous.as_str())
+                .is_none_or(|(previous, _)| staged.published.index.rope() != previous.as_str())
             {
-                *comparison = Some((Arc::new(staged.index.text()), ComparisonLines::default()));
+                *comparison = Some((
+                    Arc::new(staged.published.index.text()),
+                    ComparisonLines::default(),
+                ));
             }
-            StagedComparison::Published(staged.changes.clone())
+            StagedComparison::Published(staged.published.changes.clone())
         };
         let (baseline, lines) = comparison.as_ref()?;
         let head = baseline.clone();
@@ -732,17 +735,18 @@ impl CombinedSection {
                 editor.focus = DiffFocus::Baseline;
             }
             editor.source = source;
-            if editor.index.rope() != baseline {
-                editor.index.replace_readonly(baseline).ok()?;
+            if editor.published.index.rope() != baseline {
+                editor.published.index.replace_readonly(baseline).ok()?;
             }
             editor
         } else {
             Editor::new_comparison(unstaged.pane, unstaged.target.clone(), source, baseline)
         };
         editor.pane = unstaged.pane;
-        editor.compared_document = unstaged.compared_document;
-        editor.changes = changes;
-        editor.unstaged_changes = Some(unstaged.changes.clone());
+        editor
+            .published
+            .publish(document, editor.pane.view_id, changes);
+        editor.published.unstaged_changes = Some(unstaged.published.changes.clone());
         editor.sync_section_fold_default(folds_open);
         editor.rebuild_section(document, true);
         Some(Self { editor, staged })
@@ -751,24 +755,26 @@ impl CombinedSection {
 
 impl Editor {
     fn rebuild_section(&mut self, document: &TextBuffer, combined: bool) {
-        self.section_diff = self
+        self.published.section_diff = self
+            .published
             .changes
             .iter()
             .any(|change| section_diff::is_replacement(&change.lines))
             .then(|| {
                 Rc::new(section_diff::SectionDiff::new(
-                    &self.index,
+                    &self.published.index,
                     document,
-                    &self.changes,
+                    &self.published.changes,
                     combined,
                 ))
             });
         self.section_folds.rebuild(
-            &self.changes,
-            self.section_diff
+            &self.published.changes,
+            self.published
+                .section_diff
                 .as_ref()
-                .map_or(&self.changes, |diff| &diff.split),
-            self.index.line_count(),
+                .map_or(&self.published.changes, |diff| &diff.split),
+            self.published.index.line_count(),
             document.line_count(),
             self.visible_edit_cursors(document).as_ref(),
         );
@@ -779,7 +785,11 @@ impl Editor {
             return None;
         }
         let (source, text, view) = if self.focus.is_baseline() {
-            (SectionSource::Baseline, &self.index, BASELINE_VIEW)
+            (
+                SectionSource::Baseline,
+                &self.published.index,
+                BASELINE_VIEW,
+            )
         } else {
             (SectionSource::Current, document, self.pane.view_id)
         };
@@ -802,16 +812,16 @@ impl Editor {
     }
 
     pub(crate) fn poll_section(&mut self, documents: &Documents) -> bool {
-        let previous = self.changes.clone();
+        let previous = self.published.changes.clone();
         let changed = self.poll_comparison(documents);
-        if !Rc::ptr_eq(&previous, &self.changes) {
+        if !Rc::ptr_eq(&previous, &self.published.changes) {
             self.rebuild_section(documents.text(self.pane.buffer_id).unwrap(), false);
         }
         changed
     }
 
     pub(crate) fn poll_section_syntax(&mut self) -> bool {
-        self.index.poll_syntax()
+        self.published.index.poll_syntax()
     }
 
     pub(crate) fn map_section_line(
@@ -824,7 +834,7 @@ impl Editor {
         if !self.section_layout_ready(documents) {
             return line;
         }
-        for change in self.section_changes(documents, Layout::Split) {
+        for change in self.section_changes(Layout::Split) {
             let (before, after) = match source {
                 SectionSource::Baseline => (&change.lines.original, &change.lines.modified),
                 SectionSource::Current => (&change.lines.modified, &change.lines.original),
@@ -842,13 +852,13 @@ impl Editor {
     }
 
     pub(crate) fn baseline_text(&self) -> String {
-        self.index.text()
+        self.published.index.text()
     }
 
     pub(super) fn comparison_matches_document(&self, documents: &Documents) -> bool {
         documents
             .text(self.pane.buffer_id)
-            .is_some_and(|document| self.compared_document == Some(ComparedDocument::new(document)))
+            .is_some_and(|document| self.published.matches(document))
     }
 
     pub(crate) fn section_layout_ready(&self, documents: &Documents) -> bool {
@@ -856,14 +866,12 @@ impl Editor {
     }
 
     pub(crate) fn section_geometry_available(&self, documents: &Documents) -> bool {
-        documents
-            .line_count(self.pane.buffer_id)
-            .is_some_and(|lines| self.can_render_comparison(lines))
+        self.has_comparison() && !self.awaiting_geometry(documents)
     }
 
     fn section_mode<'a>(&'a self, documents: &'a Documents) -> &'a str {
         if self.focus.is_baseline() {
-            self.index.view(BASELINE_VIEW).mode()
+            self.published.index.view(BASELINE_VIEW).mode()
         } else {
             documents
                 .mode(self.pane.buffer_id, self.pane.view_id)
@@ -871,8 +879,8 @@ impl Editor {
         }
     }
 
-    fn section_changes(&self, documents: &Documents, layout: Layout) -> &[AlignedChange] {
-        if self.section_geometry_available(documents) {
+    fn section_changes(&self, layout: Layout) -> &[AlignedChange] {
+        if self.has_comparison() {
             self.projected_changes(layout)
         } else {
             &[]
@@ -895,20 +903,19 @@ impl Editor {
 
     fn section_logical_len(&self, documents: &Documents, layout: Layout) -> usize {
         if matches!(layout, Layout::Unified) && self.is_worktree_deleted() {
-            return self.index.line_count();
+            return self.published.index.line_count();
         }
-        let current = documents.line_count(self.pane.buffer_id).unwrap_or(1);
-        let offset = self
-            .section_changes(documents, layout)
-            .last()
-            .map_or(0, |change| {
-                let end = match layout {
-                    Layout::Split => change.split.end,
-                    Layout::Unified => change.display.end,
-                };
-                end - change.lines.modified.end
-            });
-        let hidden = if self.section_geometry_available(documents) {
+        let current = self
+            .displayed_text(documents)
+            .map_or(1, TextBuffer::line_count);
+        let offset = self.section_changes(layout).last().map_or(0, |change| {
+            let end = match layout {
+                Layout::Split => change.split.end,
+                Layout::Unified => change.display.end,
+            };
+            end - change.lines.modified.end
+        });
+        let hidden = if self.has_comparison() {
             self.section_folds.hidden_rows()
         } else {
             0
@@ -919,7 +926,7 @@ impl Editor {
     pub(crate) fn section_position(&self, documents: &Documents) -> SectionPosition {
         let folds = &self.section_folds;
         SectionPosition {
-            baseline: self.index.view(BASELINE_VIEW).workspace_state(),
+            baseline: self.published.index.view(BASELINE_VIEW).workspace_state(),
             focus: self.focus,
             current: if matches!(self.source, Source::Staged { .. }) {
                 documents.view_state(self.pane.buffer_id, self.pane.view_id)
@@ -968,12 +975,13 @@ impl Editor {
         documents: &mut Documents,
     ) {
         let state = &mut position.baseline;
-        let length = self.index.rope().len_chars();
+        let length = self.published.index.rope().len_chars();
         for range in &mut state.ranges {
             range.anchor = range.anchor.min(length);
             range.head = range.head.min(length);
         }
-        self.index
+        self.published
+            .index
             .restore_view(
                 BASELINE_VIEW,
                 &state.ranges,
@@ -1008,32 +1016,21 @@ impl Editor {
     }
 
     fn section_source_cursor(&self, documents: &Documents) -> usize {
-        if self.focus.is_baseline() {
-            self.index.view(BASELINE_VIEW).cursor().0
-        } else {
-            documents
-                .position(self.pane.buffer_id, self.pane.view_id)
-                .unwrap_or_default()
-                .0
-        }
+        self.cursor_source_line(documents)
+            .map_or(0, |(_, line)| line)
     }
 
     fn section_cursor_raw(&self, documents: &Documents, layout: Layout) -> usize {
         section_source_row(
-            self.section_changes(documents, layout),
+            self.section_changes(layout),
             layout,
             self.section_source_cursor(documents),
             self.focus.is_baseline(),
         )
     }
 
-    pub(crate) fn section_display_row(
-        &self,
-        documents: &Documents,
-        layout: Layout,
-        raw: usize,
-    ) -> usize {
-        let line = if self.section_geometry_available(documents) {
+    pub(crate) fn section_display_row(&self, layout: Layout, raw: usize) -> usize {
+        let line = if self.has_comparison() {
             self.section_folds.display_row(layout, raw)
         } else {
             raw
@@ -1044,9 +1041,10 @@ impl Editor {
 
     fn section_hunk_index(&self, source: SectionSource, line: usize) -> Option<usize> {
         let index = self
+            .published
             .changes
             .partition_point(|change| source.comparison_ranges(&change.lines).0.end <= line);
-        let (lines, _) = source.comparison_ranges(&self.changes.get(index)?.lines);
+        let (lines, _) = source.comparison_ranges(&self.published.changes.get(index)?.lines);
         lines.contains(&line).then_some(index)
     }
 
@@ -1057,12 +1055,12 @@ impl Editor {
     ) -> Option<Range<usize>> {
         let (source, line) = self.cursor_source_line(documents).ok()?;
         let index = self.section_hunk_index(source, line)?;
-        let hunk = &self.changes[index].lines;
+        let hunk = &self.published.changes[index].lines;
         let (lines, other) = source.comparison_ranges(hunk);
 
         // Alignment can split a Git hunk into several edits. Project both
         // sources so leading deletions and trailing padding count as well.
-        let changes = self.section_changes(documents, layout);
+        let changes = self.section_changes(layout);
         let project = |lines: &Range<usize>, baseline| {
             let first = section_source_row(changes, layout, lines.start, baseline);
             let last = section_source_row(changes, layout, lines.end - 1, baseline);
@@ -1076,8 +1074,8 @@ impl Editor {
             rows.end = rows.end.max(other.end);
         }
 
-        let start = self.section_display_row(documents, layout, rows.start);
-        let end = self.section_display_row(documents, layout, rows.end);
+        let start = self.section_display_row(layout, rows.start);
+        let end = self.section_display_row(layout, rows.end);
         Some(start..end)
     }
 
@@ -1085,11 +1083,17 @@ impl Editor {
         let Some(wrap) = self.wrapping(layout) else {
             return 0;
         };
-        let row = self.section_display_row(
-            documents,
-            layout,
-            self.section_cursor_raw(documents, layout),
-        );
+        let row = self.section_display_row(layout, self.section_cursor_raw(documents, layout));
+        if !self.focus.is_baseline()
+            && let Some(text) = self.retained_text(documents)
+        {
+            let pos = text
+                .view(self.pane.view_id)
+                .selection()
+                .primary()
+                .cursor(text.rope().slice(..));
+            return wrap.cursor_offset(row, SectionSource::Current, pos);
+        }
         self.section_point(documents)
             .map_or(0, |(source, position)| {
                 wrap.cursor_offset(row, source, position)
@@ -1097,34 +1101,21 @@ impl Editor {
     }
 
     pub(crate) fn section_cursor(&self, documents: &Documents, layout: Layout) -> usize {
-        self.section_display_row(
-            documents,
-            layout,
-            self.section_cursor_raw(documents, layout),
-        ) + self.cursor_continuation(documents, layout)
+        self.section_display_row(layout, self.section_cursor_raw(documents, layout))
+            + self.cursor_continuation(documents, layout)
     }
 
-    fn section_raw_row(
-        &self,
-        documents: &Documents,
-        layout: Layout,
-        row: usize,
-    ) -> Result<usize, usize> {
+    fn section_raw_row(&self, layout: Layout, row: usize) -> Result<usize, usize> {
         let row = self.wrapping(layout).map_or(row, |wrap| wrap.line(row));
-        if self.section_geometry_available(documents) {
+        if self.has_comparison() {
             self.section_folds.raw_row(layout, row)
         } else {
             Ok(row)
         }
     }
 
-    pub(crate) fn section_unfolded_row(
-        &self,
-        documents: &Documents,
-        layout: Layout,
-        row: usize,
-    ) -> usize {
-        self.section_raw_row(documents, layout, row)
+    pub(crate) fn section_unfolded_row(&self, layout: Layout, row: usize) -> usize {
+        self.section_raw_row(layout, row)
             .unwrap_or_else(|index| self.section_folds.folds[index].start(layout))
     }
 
@@ -1137,15 +1128,15 @@ impl Editor {
         let part = self
             .wrapping(layout)
             .map_or(0, |wrap| wrap.continuation(row));
-        let row = self.section_unfolded_row(documents, layout, row);
-        let entry = SectionRow::at(self.section_changes(documents, layout), row, layout);
+        let row = self.section_unfolded_row(layout, row);
+        let entry = SectionRow::at(self.section_changes(layout), row, layout);
         if let Some(line) = entry
             .original
-            .filter(|&line| line < self.index.line_count())
+            .filter(|&line| line < self.published.index.line_count())
         {
             return Some((SectionSource::Baseline, line, part));
         }
-        let lines = documents.line_count(self.pane.buffer_id)?;
+        let lines = self.displayed_text(documents)?.line_count();
         entry
             .current
             .filter(|&line| line < lines)
@@ -1160,18 +1151,14 @@ impl Editor {
     ) -> usize {
         let baseline = source == SectionSource::Baseline;
         let lines = if baseline {
-            self.index.line_count()
+            self.published.index.line_count()
         } else {
-            documents.line_count(self.pane.buffer_id).unwrap_or(1)
+            self.displayed_text(documents)
+                .map_or(1, TextBuffer::line_count)
         };
         let line = line.min(lines.saturating_sub(1));
-        let raw = section_source_row(
-            self.section_changes(documents, layout),
-            layout,
-            line,
-            baseline,
-        );
-        let row = self.section_display_row(documents, layout, raw);
+        let raw = section_source_row(self.section_changes(layout), layout, line, baseline);
+        let row = self.section_display_row(layout, raw);
         let next = row.saturating_add(part);
         if self
             .wrapping(layout)
@@ -1183,13 +1170,8 @@ impl Editor {
         }
     }
 
-    pub(crate) fn expand_section_row(
-        &mut self,
-        documents: &Documents,
-        layout: Layout,
-        row: usize,
-    ) -> bool {
-        let Err(index) = self.section_raw_row(documents, layout, row) else {
+    pub(crate) fn expand_section_row(&mut self, layout: Layout, row: usize) -> bool {
+        let Err(index) = self.section_raw_row(layout, row) else {
             return false;
         };
         self.section_folds.set_open(index, true);
@@ -1209,7 +1191,7 @@ impl Editor {
     pub(crate) fn keep_section_cursor_on_fold(&mut self, documents: &Documents, layout: Layout) {
         let row = self.section_cursor(documents, layout);
         self.section_folds.cursor_on_closed_fold =
-            self.section_raw_row(documents, layout, row).err().map(|_| {
+            self.section_raw_row(layout, row).err().map(|_| {
                 (
                     self.focus.is_baseline(),
                     self.section_source_cursor(documents),
@@ -1230,13 +1212,14 @@ impl Editor {
         self.section_folds.cursor_on_closed_fold = None;
 
         let row = self.section_cursor(documents, layout);
-        self.expand_section_row(documents, layout, row);
+        self.expand_section_row(layout, row);
     }
 
     fn split_motion_changes(&self) -> &[AlignedChange] {
-        self.section_diff
+        self.published
+            .section_diff
             .as_ref()
-            .map_or(&self.changes, |diff| &diff.split_deletions)
+            .map_or(&self.published.changes, |diff| &diff.split_deletions)
     }
 
     fn is_split_deletion(&self, line: usize) -> bool {
@@ -1252,7 +1235,7 @@ impl Editor {
             DiffFocus::Current => true,
             DiffFocus::Baseline => false,
             DiffFocus::SplitDeletion => {
-                self.is_split_deletion(self.index.view(BASELINE_VIEW).cursor().0)
+                self.is_split_deletion(self.published.index.view(BASELINE_VIEW).cursor().0)
             }
         }
     }
@@ -1277,7 +1260,7 @@ impl Editor {
         if layout == Layout::Split && self.section_geometry_available(documents) {
             return self.split_motion_changes();
         }
-        self.section_changes(documents, layout)
+        self.section_changes(layout)
     }
 
     pub(crate) fn section_line(
@@ -1290,10 +1273,10 @@ impl Editor {
         if self.is_worktree_deleted() {
             return (
                 SectionSource::Baseline,
-                raw.min(self.index.line_count() - 1),
+                raw.min(self.published.index.line_count() - 1),
             );
         }
-        let changes = self.section_changes(documents, layout);
+        let changes = self.section_changes(layout);
         let entry = SectionRow::at(changes, raw, layout);
         if let Some(line) = entry.current {
             return (SectionSource::Current, line);
@@ -1330,7 +1313,7 @@ impl Editor {
             self.focus.is_baseline(),
         );
         let lines = if self.is_worktree_deleted() {
-            self.index.line_count()
+            self.published.index.line_count()
         } else {
             documents.line_count(self.pane.buffer_id)?
                 + changes
@@ -1365,8 +1348,8 @@ impl Editor {
 
     pub(crate) fn at_section_source_edge(&self, documents: &Documents, down: bool) -> bool {
         let (row, text) = if self.focus.is_baseline() {
-            let view = self.index.view(BASELINE_VIEW);
-            (view.cursor().0, &self.index)
+            let view = self.published.index.view(BASELINE_VIEW);
+            (view.cursor().0, &self.published.index)
         } else {
             let pane = self.pane;
             let Some((row, _)) = documents.position(pane.buffer_id, pane.view_id) else {
@@ -1414,14 +1397,18 @@ impl Editor {
         let baseline = self.focus.is_baseline();
         let folds = &self.section_folds;
         if baseline {
-            if !matches!(self.index.view(BASELINE_VIEW).mode(), "normal" | "select") {
+            if !matches!(
+                self.published.index.view(BASELINE_VIEW).mode(),
+                "normal" | "select"
+            ) {
                 return Ok(false);
             }
-            let lines = self.index.line_count();
-            self.index
-                .execute_with_vertical_distance(BASELINE_VIEW, command, &|row, count| {
-                    folds.source_distance(baseline, row, count, lines, down)
-                })?;
+            let lines = self.published.index.line_count();
+            self.published.index.execute_with_vertical_distance(
+                BASELINE_VIEW,
+                command,
+                &|row, count| folds.source_distance(baseline, row, count, lines, down),
+            )?;
         } else {
             let pane = self.pane;
             if !matches!(
@@ -1444,15 +1431,14 @@ impl Editor {
 
     fn section_target_row(&self, documents: &Documents, layout: Layout, row: usize) -> usize {
         let row = row.min(self.section_len(documents, layout).saturating_sub(1));
-        self.section_raw_row(documents, layout, row)
-            .unwrap_or_else(|index| {
-                let fold = &self.section_folds.folds[index];
-                if row + 1 < self.section_len(documents, layout) {
-                    fold.start(layout) + fold.original.len()
-                } else {
-                    fold.start(layout).saturating_sub(1)
-                }
-            })
+        self.section_raw_row(layout, row).unwrap_or_else(|index| {
+            let fold = &self.section_folds.folds[index];
+            if row + 1 < self.section_len(documents, layout) {
+                fold.start(layout) + fold.original.len()
+            } else {
+                fold.start(layout).saturating_sub(1)
+            }
+        })
     }
 
     pub(crate) fn goto_section_row(
@@ -1474,7 +1460,7 @@ impl Editor {
         baseline: bool,
     ) {
         let baseline = baseline || self.is_worktree_deleted();
-        let changes = self.section_changes(documents, layout);
+        let changes = self.section_changes(layout);
         let entry = SectionRow::at(changes, row, layout);
         let deletion = !baseline
             && layout == Layout::Split
@@ -1504,8 +1490,10 @@ impl Editor {
             }
         });
         if baseline {
-            if !self.focus.is_baseline() || self.index.view(BASELINE_VIEW).cursor().0 != line {
-                self.index.goto_line(BASELINE_VIEW, line);
+            if !self.focus.is_baseline()
+                || self.published.index.view(BASELINE_VIEW).cursor().0 != line
+            {
+                self.published.index.goto_line(BASELINE_VIEW, line);
             }
             self.focus = if deletion {
                 DiffFocus::SplitDeletion
@@ -1516,7 +1504,7 @@ impl Editor {
         }
         let pane = self.pane;
         if self.focus.is_baseline() {
-            self.index.cancel_pending_command(BASELINE_VIEW);
+            self.published.index.cancel_pending_command(BASELINE_VIEW);
             self.focus = DiffFocus::Current;
         } else if documents
             .position(pane.buffer_id, pane.view_id)
@@ -1591,16 +1579,11 @@ impl Editor {
         line: usize,
     ) {
         let baseline = source == SectionSource::Baseline;
-        let row = section_source_row(
-            self.section_changes(documents, layout),
-            layout,
-            line,
-            baseline,
-        );
+        let row = section_source_row(self.section_changes(layout), layout, line, baseline);
         let display = if self.section_geometry_available(documents) {
-            let display = self.section_display_row(documents, layout, row);
-            self.expand_section_row(documents, layout, display);
-            self.section_display_row(documents, layout, row)
+            let display = self.section_display_row(layout, row);
+            self.expand_section_row(layout, display);
+            self.section_display_row(layout, row)
         } else {
             row
         };
@@ -1613,7 +1596,7 @@ impl Editor {
         source: SectionSource,
     ) -> Option<&'a TextBuffer> {
         match source {
-            SectionSource::Baseline => Some(&self.index),
+            SectionSource::Baseline => Some(&self.published.index),
             SectionSource::Current if self.is_worktree_deleted() => None,
             SectionSource::Current => documents.text(self.pane.buffer_id),
         }
@@ -1675,7 +1658,9 @@ impl Editor {
             SectionSource::Current => {
                 let next = changes.partition_point(|change| change.lines.modified.start <= line);
                 let old = next.checked_sub(1).map_or(0, |i| {
-                    self.index.line_to_char(changes[i].lines.original.end)
+                    self.published
+                        .index
+                        .line_to_char(changes[i].lines.original.end)
                 });
                 (edge, old)
             }
@@ -1709,20 +1694,25 @@ impl Editor {
             .expect("the selected comparison has a document");
         let changes = self.motion_changes(documents, layout);
         let start = changes.partition_point(|change| {
-            self.index.line_to_char(change.lines.original.end) <= original.start
+            self.published.index.line_to_char(change.lines.original.end) <= original.start
         });
         changes[start..]
             .iter()
             .take_while(move |change| {
-                self.index.line_to_char(change.lines.original.start) < original.end
+                self.published
+                    .index
+                    .line_to_char(change.lines.original.start)
+                    < original.end
             })
             .filter_map(move |change| {
                 let lines = &change.lines;
                 let start = self
+                    .published
                     .index
                     .line_to_char(lines.original.start)
                     .max(original.start);
                 let end = self
+                    .published
                     .index
                     .line_to_char(lines.original.end)
                     .min(original.end);
@@ -1740,7 +1730,12 @@ impl Editor {
             return None;
         }
         let old = self.baseline_hit.positions.get(row)?.as_ref()?;
-        let line = self.index.rope().try_char_to_line(*old.first()?).ok()?;
+        let line = self
+            .published
+            .index
+            .rope()
+            .try_char_to_line(*old.first()?)
+            .ok()?;
         if !self.is_split_deletion(line) {
             return None;
         }
@@ -1758,7 +1753,9 @@ impl Editor {
             let extend = event.kind == MouseKind::Drag;
             if !extend || self.baseline_hit.dragging {
                 self.focus_side(SectionSource::Baseline, documents);
-                self.index.select_at(BASELINE_VIEW, position, extend);
+                self.published
+                    .index
+                    .select_at(BASELINE_VIEW, position, extend);
                 self.baseline_hit.dragging = true;
                 self.follow_split_deletion();
             }
@@ -1843,7 +1840,7 @@ impl Editor {
         side: SectionSource,
         documents: &mut Documents,
     ) -> bool {
-        if let Some(diff) = &self.section_diff
+        if let Some(diff) = &self.published.section_diff
             && self.comparison_matches_document(documents)
             && let Some((source, position)) = self.section_point(documents)
             && source != side
@@ -1950,7 +1947,7 @@ impl Editor {
     ) {
         match source {
             SectionSource::Baseline => {
-                move_cursor(&mut self.index, BASELINE_VIEW);
+                move_cursor(&mut self.published.index, BASELINE_VIEW);
                 if !self.focus.is_baseline() {
                     self.focus = DiffFocus::Baseline;
                 }
@@ -1962,7 +1959,7 @@ impl Editor {
                     Ok(TextEffect::default())
                 });
                 if self.focus.is_baseline() {
-                    self.index.cancel_pending_command(BASELINE_VIEW);
+                    self.published.index.cancel_pending_command(BASELINE_VIEW);
                     self.focus = DiffFocus::Current;
                 }
             }
@@ -1998,9 +1995,10 @@ impl Editor {
         selection: Option<&SectionSelection>,
     ) {
         let pane = self.pane;
-        let Some(current_lines) = documents.line_count(pane.buffer_id) else {
+        let Some(displayed) = self.displayed_text(documents) else {
             return;
         };
+        let current_lines = displayed.line_count();
         let Columns {
             old_area,
             current_area,
@@ -2009,12 +2007,13 @@ impl Editor {
         } = Columns::new(
             viewport.body,
             viewport.layout,
-            self.index.line_count(),
+            self.published.index.line_count(),
             current_lines,
         );
         let split = matches!(viewport.layout, Layout::Split);
-        let comparison_ready = self.comparison_matches_document(documents);
-        let rows = viewport.project_rows(self, documents, current_lines);
+        let stale = self.awaiting_geometry(documents);
+        let comparison_ready = self.published.matches(displayed);
+        let rows = viewport.project_rows(self, current_lines);
         let unified_rows = (!split).then(|| {
             rows.iter()
                 .map(|row| {
@@ -2039,10 +2038,10 @@ impl Editor {
                     && selected_baseline != self.focus.is_baseline()
                     && comparison_ready
                 {
-                    let text = documents
-                        .text(pane.buffer_id)
+                    let text = self
+                        .displayed_text(documents)
                         .expect("the project section has a document");
-                    context_selection(*source, range, &self.index, text, &rows)
+                    context_selection(*source, range, &self.published.index, text, &rows)
                 } else {
                     Vec::new()
                 };
@@ -2076,16 +2075,15 @@ impl Editor {
             .clone()
             .filter(|wrap| wrap.layout() == viewport.layout);
         let pane_focused = section_focused && !self.focus.is_baseline();
+        let DisplaySources { index, current, .. } = self.published.display_sources(pane, documents);
+        let text = current.expect("the project section has a document");
         let (old, current) = if let Some(wrap) = wrapping {
             let old_rows = wrap.fragments(
-                &self.index,
+                index,
                 SectionSource::Baseline,
                 viewport.first_display_row,
                 &rows,
             );
-            let text = documents
-                .text_mut(pane.buffer_id)
-                .expect("the project section has a document");
             let new_rows = wrap.fragments(
                 text,
                 SectionSource::Current,
@@ -2093,7 +2091,7 @@ impl Editor {
                 &rows,
             );
             (
-                self.index.render_wrapped_projected(
+                index.render_wrapped_projected(
                     BASELINE_VIEW,
                     old_area.width - old_gutter,
                     old_rows,
@@ -2116,30 +2114,29 @@ impl Editor {
             let modified =
                 visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.current));
             (
-                self.index.render_projected(
+                index.render_projected(
                     BASELINE_VIEW,
                     old_area.width - old_gutter,
                     original,
                     section_focused && self.focus.is_baseline(),
                     old_selection,
                 ),
-                documents
-                    .render_projected(
-                        pane,
-                        current_area.width - current_gutter,
-                        modified,
-                        pane_focused,
-                        current_selection,
-                    )
-                    .expect("the project section has a document"),
+                text.render_projected(
+                    pane.view_id,
+                    current_area.width - current_gutter,
+                    modified,
+                    pane_focused,
+                    current_selection,
+                ),
             )
         };
+        self.published.remember_view(pane, documents);
         if section_focused {
             let (text, view_id) = if self.focus.is_baseline() {
                 frame.cursor =
                     viewport
                         .source_cursor(&old, old_area.x + old_gutter, &rows, |row| row.original);
-                (&self.index, BASELINE_VIEW)
+                (&self.published.index, BASELINE_VIEW)
             } else {
                 frame.cursor = viewport.source_cursor(
                     &current,
@@ -2147,7 +2144,7 @@ impl Editor {
                     &rows,
                     |row| row.current,
                 );
-                (documents.text(pane.buffer_id).unwrap(), pane.view_id)
+                (self.displayed_text(documents).unwrap(), pane.view_id)
             };
             frame.cursor = frame.cursor.or_else(|| {
                 viewport.folded_cursor(self.section_cursor(documents, viewport.layout), &rows)
@@ -2155,8 +2152,11 @@ impl Editor {
             frame.cursor_shape = CursorShape::for_mode(text.view(view_id).mode());
             frame.prompt = text.pending_input(view_id);
             if frame.cursor.is_some() && self.section_folds.cursor_on_closed_fold.is_none() {
-                self.section_folds.visible_cursor_version =
-                    self.compared_document.map(|document| document.version);
+                self.section_folds.visible_cursor_version = self
+                    .published
+                    .current
+                    .as_ref()
+                    .map(|current| current.compared.version);
             }
         }
         self.baseline_hit.area = Some(old_area);
@@ -2168,11 +2168,7 @@ impl Editor {
         self.worktree.header_rows = 0;
         self.worktree.positions.clear();
         self.unified = unified_rows.map(|rows| UnifiedViewport {
-            scroll: self.section_unfolded_row(
-                documents,
-                viewport.layout,
-                viewport.first_display_row,
-            ),
+            scroll: self.section_unfolded_row(viewport.layout, viewport.first_display_row),
             cursor: Some((
                 self.focus.is_baseline(),
                 self.section_cursor_raw(documents, viewport.layout),
@@ -2229,17 +2225,18 @@ impl Editor {
             let (current_line, mut current_hit) = row.current.and_then(|_| current.next()).unzip();
             let mut before = old_line.unwrap_or_default();
             let mut after = current_line.unwrap_or_default();
-            let hunk = row.hunk.map(|index| &self.changes[index].lines);
+            let hunk = row.hunk.map(|index| &self.published.changes[index].lines);
             let marker = hunk.and_then(|hunk| {
                 file_marker.or_else(|| {
-                    self.unstaged_changes
+                    self.published
+                        .unstaged_changes
                         .as_ref()
                         .map_or(staged_marker, |unstaged| {
                             Some(project_hunks::marker(hunk, unstaged))
                         })
                 })
             });
-            let diff = self.section_diff.as_ref().filter(|_| row.changed);
+            let diff = self.published.section_diff.as_ref().filter(|_| row.changed);
             for (line, output, hit, width, gutter, change) in [
                 (
                     row.original,
@@ -2287,9 +2284,9 @@ impl Editor {
                 && let (Some(original), Some(modified), Some(old_hit), Some(current_hit)) =
                     (row.original, row.current, &mut old_hit, &mut current_hit)
             {
-                let from = self.index.line_to_char(original);
-                let to = documents
-                    .text(pane.buffer_id)
+                let from = self.published.index.line_to_char(original);
+                let to = self
+                    .displayed_text(documents)
                     .unwrap()
                     .line_to_char(modified);
                 let (target, source, from, to) = if show_original_context {
@@ -2302,7 +2299,8 @@ impl Editor {
             }
             // A shorter wrapped side still belongs to its source line. Map clicks
             // in its padding to the line end without inserting selectable text.
-            if let Some((source, line)) = row.padding
+            if !stale
+                && let Some((source, line)) = row.padding
                 && let Some(text) = self.section_source(documents, source)
             {
                 let end = if line + 1 < text.line_count() {

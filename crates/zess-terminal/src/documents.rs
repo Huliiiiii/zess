@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, mpsc},
@@ -1328,36 +1327,10 @@ impl Documents {
         })
     }
 
-    pub(crate) fn render_at(
-        &mut self,
-        pane: DocumentPane,
-        width: usize,
-        height: usize,
-        first_line: usize,
-        focused: bool,
-    ) -> Option<RenderResult> {
+    pub(crate) fn text_for_view(&mut self, pane: DocumentPane) -> Option<&mut TextBuffer> {
         let doc = self.copies.get_mut(&pane.buffer_id)?;
         doc.ensure_view(pane.view_id);
-        Some(
-            doc.text
-                .render_at(pane.view_id, width, height, first_line, focused),
-        )
-    }
-
-    pub(crate) fn render_projected(
-        &mut self,
-        pane: DocumentPane,
-        width: usize,
-        lines: Vec<Range<usize>>,
-        focused: bool,
-        selection_override: Option<&[Range<usize>]>,
-    ) -> Option<RenderResult> {
-        let doc = self.copies.get_mut(&pane.buffer_id)?;
-        doc.ensure_view(pane.view_id);
-        Some(
-            doc.text
-                .render_projected(pane.view_id, width, lines, focused, selection_override),
-        )
+        Some(&mut doc.text)
     }
 
     pub(crate) fn line_count(&self, buffer: u64) -> Option<usize> {

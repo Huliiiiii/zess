@@ -131,7 +131,6 @@ impl ProjectHunks {
         ensure!(self.can_stage(), "select an unstaged hunk");
         ensure!(
             matches!(unstaged.source, Source::Worktree(_))
-                && !unstaged.awaiting_baseline
                 && unstaged.section_layout_ready(documents)
                 && unstaged.worktree_action_ready(),
             "wait for the Git comparison to finish"
@@ -223,7 +222,7 @@ impl Editor {
                 return;
             }
             let (text, lines) = match source {
-                SectionSource::Baseline => (&self.index, &mut original_lines),
+                SectionSource::Baseline => (&self.published.index, &mut original_lines),
                 SectionSource::Current => (current, &mut current_lines),
             };
             lines.push(
@@ -244,7 +243,7 @@ impl Editor {
             }
             None => {
                 if self.focus.is_baseline() {
-                    original_lines = selected_source_lines(&self.index, BASELINE_VIEW);
+                    original_lines = selected_source_lines(&self.published.index, BASELINE_VIEW);
                 } else {
                     current_lines = selected_source_lines(current, self.pane.view_id);
                 }
@@ -256,7 +255,7 @@ impl Editor {
                 || (!change.modified.is_empty()
                     && intersects_selection(&change.modified, &current_lines))
         });
-        if let Some(unstaged) = &self.unstaged_changes {
+        if let Some(unstaged) = &self.published.unstaged_changes {
             Ok(ProjectHunks::selected(selected, unstaged))
         } else if matches!(self.source, Source::Staged { .. }) {
             Ok(ProjectHunks {

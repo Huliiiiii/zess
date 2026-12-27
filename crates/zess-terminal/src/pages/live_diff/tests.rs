@@ -70,7 +70,7 @@ fn unstaged_diff_with_matching_context() -> (Editor, Documents) {
 #[test]
 fn replacing_the_index_keeps_the_previous_layout_but_blocks_restore_until_the_diff_is_ready() {
     let (mut editor, mut documents) = unstaged_diff_with_matching_context();
-    let original = editor.index.text();
+    let original = editor.published.index.text();
     let previous_rows = editor.section_len(&documents, Layout::Unified);
     let current = documents.text(editor.pane.buffer_id).unwrap().text();
     let Source::Worktree(index) = &editor.source else {
@@ -81,7 +81,7 @@ fn replacing_the_index_keeps_the_previous_layout_but_blocks_restore_until_the_di
         text: current.clone(),
     });
 
-    assert_eq!(editor.index.text(), original);
+    assert_eq!(editor.published.index.text(), original);
     assert_eq!(
         editor.section_len(&documents, Layout::Unified),
         previous_rows
@@ -98,7 +98,7 @@ fn replacing_the_index_keeps_the_previous_layout_but_blocks_restore_until_the_di
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while !editor.section_layout_ready(&documents) {
-        assert_eq!(editor.index.text(), original);
+        assert_eq!(editor.published.index.text(), original);
         assert_eq!(
             editor.section_len(&documents, Layout::Unified),
             previous_rows
@@ -107,7 +107,7 @@ fn replacing_the_index_keeps_the_previous_layout_but_blocks_restore_until_the_di
         editor.poll_comparison(&documents);
         std::thread::yield_now();
     }
-    assert_eq!(editor.index.text(), current);
+    assert_eq!(editor.published.index.text(), current);
     let current_rows = documents.line_count(editor.pane.buffer_id).unwrap();
     assert_ne!(previous_rows, current_rows);
     assert_eq!(
@@ -663,8 +663,11 @@ fn staged_comparison(baseline: &str, current: &str) -> (Editor, Documents) {
         text: current.into(),
         history: zess_protocol::document::DocumentHistory::default(),
     }));
-    editor.compared_document = documents.text(pane.buffer_id).map(ComparedDocument::new);
-    editor.changes = AlignedChange::project(compare_lines(baseline, current)).into();
+    editor.published.publish(
+        documents.text(pane.buffer_id).unwrap(),
+        pane.view_id,
+        AlignedChange::project(compare_lines(baseline, current)).into(),
+    );
     (editor, documents)
 }
 
@@ -750,7 +753,7 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
             layout,
         };
         // Scrolling the section leaves the original-side cursor below the visible rows.
-        editor.index.goto_line(BASELINE_VIEW, 3);
+        editor.published.index.goto_line(BASELINE_VIEW, 3);
         let mut frame = Frame {
             width: u16::try_from(area.width).expect("the fixture area fits the terminal width"),
             height: u16::try_from(area.height).expect("the fixture area fits the terminal height"),
@@ -759,6 +762,7 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
         };
         editor.render_section(&mut frame, &mut documents, viewport, true, None);
         editor
+            .published
             .index
             .execute_command(BASELINE_VIEW, "goto-word")
             .unwrap();
@@ -771,9 +775,22 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
                 .iter()
                 .any(|span| span.text == "aa" && span.style == "ui.virtual.jump-label")
         );
-        editor.index.input_text(BASELINE_VIEW, "a").unwrap();
-        editor.index.input_text(BASELINE_VIEW, "a").unwrap();
-        let selection = editor.index.view(BASELINE_VIEW).selection().primary();
+        editor
+            .published
+            .index
+            .input_text(BASELINE_VIEW, "a")
+            .unwrap();
+        editor
+            .published
+            .index
+            .input_text(BASELINE_VIEW, "a")
+            .unwrap();
+        let selection = editor
+            .published
+            .index
+            .view(BASELINE_VIEW)
+            .selection()
+            .primary();
         let start = baseline.find("visible").unwrap();
         assert_eq!(
             (selection.from(), selection.to()),
@@ -799,7 +816,12 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
         rows: vec![FrameRow::default(); area.height],
         ..Frame::default()
     };
-    let local = editor.index.view(BASELINE_VIEW).selection().primary();
+    let local = editor
+        .published
+        .index
+        .view(BASELINE_VIEW)
+        .selection()
+        .primary();
     for (selection, baseline_focused, expected) in [
         (
             SectionSelection::Source {
@@ -844,7 +866,12 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
     }
     assert_eq!(frame.cursor, None);
     assert_eq!(
-        editor.index.view(BASELINE_VIEW).selection().primary(),
+        editor
+            .published
+            .index
+            .view(BASELINE_VIEW)
+            .selection()
+            .primary(),
         local
     );
 
@@ -949,7 +976,7 @@ fn unstaging_a_cursor_hunk_uses_the_whole_hunk_even_with_a_partial_selection() {
     );
 
     editor.focus = DiffFocus::Baseline;
-    editor.index.goto_line(BASELINE_VIEW, 1);
+    editor.published.index.goto_line(BASELINE_VIEW, 1);
     assert_eq!(editor.staged_hunk_patch(&documents).unwrap().rows, [rows]);
 }
 
@@ -999,7 +1026,7 @@ fn a_staged_deletion_of_repeated_text_is_rendered_at_its_patch_position() {
         assert!(editor.poll_comparison(&documents));
         editor.layout = Layout::Unified;
         editor.focus = DiffFocus::Baseline;
-        editor.index.goto_line(BASELINE_VIEW, deleted);
+        editor.published.index.goto_line(BASELINE_VIEW, deleted);
         let area = PreviewArea {
             x: 0,
             y: 0,
@@ -1204,4 +1231,57 @@ fn a_single_file_diff_keeps_the_last_complete_view_while_a_line_is_removed() {
         assert!(editor.move_hunk(HunkMotion::First, &mut documents).is_err());
         assert!(editor.stage_hunk(&mut documents).is_err());
     }
+}
+
+#[test]
+fn scrolling_a_retained_split_comparison_survives_publication() {
+    let (mut editor, mut documents) = unstaged_diff_with_matching_context();
+    let area = PreviewArea {
+        x: 0,
+        y: 0,
+        width: 82,
+        height: 25,
+    };
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 06",
+        SectionSource::Current,
+    );
+    let pane = editor.pane;
+    documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            text.replace_line_range(pane.view_id, 27..28, String::new())
+        })
+        .unwrap();
+    let area = PreviewArea { height: 12, ..area };
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 19",
+        SectionSource::Current,
+    );
+    scroll_over_split_pane(&mut editor, &mut documents, area.split_preview().1);
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 20",
+        SectionSource::Current,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !editor.section_layout_ready(&documents) {
+        assert!(std::time::Instant::now() < deadline);
+        editor.poll_comparison(&documents);
+        std::thread::yield_now();
+    }
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 20",
+        SectionSource::Current,
+    );
 }

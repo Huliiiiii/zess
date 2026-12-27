@@ -563,7 +563,7 @@ impl Workbench {
         };
         let git = self.git.as_mut().unwrap();
         if let Some(editor) = &mut git.comparison {
-            editor.pane.view_id = view;
+            editor.move_to_view(view);
         }
         if let ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request) =
             &mut git.query

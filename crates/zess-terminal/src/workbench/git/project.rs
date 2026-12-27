@@ -16,8 +16,8 @@ use zess_ui::{FrameRow, ScrollDirection, Span, fit};
 use super::*;
 use crate::{
     pages::live_diff::{
-        CombinedSection, Layout, ProjectHunks, PublishedDiff, SectionSelection, SectionSource,
-        SectionViewport, header, hunk_cursor_offset, hunk_source,
+        CombinedSection, Layout, ProjectHunks, SectionSelection, SectionSource, SectionViewport,
+        header, hunk_cursor_offset, hunk_source,
     },
     statusline::{LOADING_DELAY, Statuslines, Target},
     workbench::presentation::add_rows,
@@ -455,7 +455,6 @@ pub(super) struct ProjectDiff {
     layout: Layout,
     folds_open: bool,
     area: Option<PreviewArea>,
-    published: Option<(SectionPosition, PublishedDiff)>,
     // The cursor can stay away from the viewport while reading with the mouse wheel.
     cursor: ViewportCursor,
     enter_row: Option<SectionEntry>,
@@ -501,7 +500,6 @@ impl ProjectDiff {
             layout: Layout::default(),
             folds_open: false,
             area: None,
-            published: None,
             cursor: ViewportCursor::Last(None),
             enter_row: None,
             pending_symbol: None,
@@ -712,7 +710,7 @@ impl ProjectDiff {
             )
         {
             documents.move_view(editor.pane.buffer_id, self.view_id, view);
-            editor.pane.view_id = view;
+            editor.move_to_view(view);
         }
         self.view_id = view;
     }
@@ -1686,7 +1684,7 @@ impl ProjectDiff {
         self.drag = None;
     }
 
-    fn retain_sections(&mut self, files: &[ProjectFile], documents: &Documents) {
+    fn retain_sections(&mut self, files: &[ProjectFile]) {
         let by_path: HashMap<_, _> = files
             .iter()
             .map(|file| (file.path.as_str(), file))
@@ -1714,10 +1712,10 @@ impl ProjectDiff {
                 && next.unstaged.is_some()
                 && (previous.staged.is_none() || previous.unstaged.is_none());
             if (!included || combining)
-                && self.editors.get(&key).is_some_and(|editor| {
-                    editor.section_geometry_available(documents)
-                        || editor.awaiting_geometry(documents)
-                })
+                && self
+                    .editors
+                    .get(&key)
+                    .is_some_and(DiffEditor::has_comparison)
                 && let Some(editor) = self.editors.remove(&key)
             {
                 self.retained.insert(previous.path.clone(), editor);
@@ -1773,7 +1771,7 @@ impl ProjectDiff {
         let previous_active = self.files.get(self.active).map(|file| file.path.clone());
         let previous_top = self.files.get(self.top.file).map(|file| file.path.clone());
         let offset = self.cursor_offset(documents);
-        self.retain_sections(&files, documents);
+        self.retain_sections(&files);
         self.files = files;
         let active = primary
             .and_then(|id| self.find(id))
@@ -1893,7 +1891,7 @@ impl ProjectDiff {
                 .contains_key(&self.key(file)?)
                 .then_some(2);
         };
-        if !editor.section_geometry_available(documents) {
+        if !editor.has_comparison() {
             return None;
         }
         if let Some(path) = self.combined_path(file)
@@ -1985,7 +1983,7 @@ impl ProjectDiff {
         let layout = self.effective_layout();
         let top = self.top.row.checked_sub(1).and_then(|row| {
             self.editor(self.top.file)
-                .map(|editor| editor.section_unfolded_row(documents, layout, row))
+                .map(|editor| editor.section_unfolded_row(layout, row))
         });
         if matches!(command, OpenAll | CloseAll) {
             let open = matches!(command, OpenAll);
@@ -2008,21 +2006,13 @@ impl ProjectDiff {
         if let Some(top) = top
             && let Some(editor) = self.editor(self.top.file)
         {
-            self.top.row = 1 + editor.section_display_row(documents, layout, top);
+            self.top.row = 1 + editor.section_display_row(layout, top);
             self.top_line = None;
         }
         self.cursor = ViewportCursor::Last(None);
     }
 
-    fn awaiting_geometry(&self, documents: &Documents) -> bool {
-        self.active_editor()
-            .is_some_and(|editor| editor.awaiting_geometry(documents))
-    }
-
     fn cursor_offset(&self, documents: &Documents) -> Option<isize> {
-        if self.awaiting_geometry(documents) {
-            return None;
-        }
         if let ViewportCursor::Restore { cursor, offset } = self.cursor
             && self.source_cursor(documents) == Some(cursor)
         {
@@ -2945,33 +2935,15 @@ impl ProjectDiff {
             &mut Statuslines,
         ),
     ) {
-        let body = PreviewArea {
-            height: area.height.saturating_sub(1),
-            ..area
-        };
-        let previous = self.published.take().filter(|(top, _)| *top == self.top);
-        let viewport = self
-            .active_editor()
-            .and_then(|editor| editor.diff_viewport(body, self.layout));
-        let published = PublishedDiff::render(
-            previous.map(|(_, diff)| diff),
+        self.layout_sections(documents, area, state);
+        self.render_sections(
             frame,
-            viewport,
+            area,
+            documents,
             focused,
-            self.awaiting_geometry(documents),
-            |frame| {
-                self.layout_sections(documents, area, state);
-                self.render_sections(
-                    frame,
-                    area,
-                    documents,
-                    focused,
-                    pages,
-                    (config, statuslines),
-                );
-            },
+            pages,
+            (config, statuslines),
         );
-        self.published = published.map(|diff| (self.top, diff));
     }
 
     #[expect(
@@ -3149,7 +3121,16 @@ impl ProjectDiff {
         let area = self
             .area
             .filter(|area| area.contains(event.column.into(), event.row.into()));
-        if area.is_some() && event.kind != MouseKind::Release && self.awaiting_geometry(documents) {
+        let position = match event.kind {
+            MouseKind::Press | MouseKind::DoubleClick | MouseKind::Drag => {
+                area.and_then(|area| self.section_at_screen_row(area, event.row, documents))
+            }
+            _ => None,
+        };
+        if position
+            .and_then(|position| self.editor(position.file))
+            .is_some_and(|editor| editor.awaiting_geometry(documents))
+        {
             return Ok(true);
         }
         if matches!(event.kind, MouseKind::Drag | MouseKind::Release)
@@ -3162,9 +3143,7 @@ impl ProjectDiff {
                 }
                 return Ok(true);
             }
-            if let Some(position) =
-                area.and_then(|area| self.section_at_screen_row(area, event.row, documents))
-            {
+            if let Some(position) = position {
                 let file = position.file;
                 let hit = self
                     .editor(file)
@@ -3242,14 +3221,14 @@ impl ProjectDiff {
                 self.cancel_hunk_jump();
                 self.clear_text_selection(documents)?;
                 self.drag = None;
-                if let Some(position) = self.section_at_screen_row(area, event.row, documents) {
+                if let Some(position) = position {
                     let changed_file = self.active != position.file;
                     self.active = position.file;
                     let layout = self.effective_layout();
                     if let Some(row) = position.row.checked_sub(1)
                         && let Some(editor) = self.active_editor_mut()
                         && editor.fold_gutter_contains(event)
-                        && editor.expand_section_row(documents, layout, row)
+                        && editor.expand_section_row(layout, row)
                     {
                         if changed_file {
                             editor.goto_section_row(documents, layout, row, false);

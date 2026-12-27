@@ -150,11 +150,7 @@ impl Editor {
             return row;
         };
         let raw = self.section_target_row(documents, Layout::Split, row);
-        let mut entry = SectionRow::at(
-            self.section_changes(documents, Layout::Split),
-            raw,
-            Layout::Split,
-        );
+        let mut entry = SectionRow::at(self.section_changes(Layout::Split), raw, Layout::Split);
         wrap.project(row, &mut entry);
         let Some((source, _)) = entry.padding else {
             return row;
@@ -179,11 +175,7 @@ impl Editor {
         let Some((source, position)) = self.section_point(documents) else {
             return;
         };
-        let first = self.section_display_row(
-            documents,
-            layout,
-            self.section_cursor_raw(documents, layout),
-        );
+        let first = self.section_display_row(layout, self.section_cursor_raw(documents, layout));
         if first != pair.rows.start {
             return;
         }
@@ -207,18 +199,18 @@ impl Editor {
         layout: Layout,
         indicator: Option<&str>,
     ) {
-        let Some((current, indicator)) = documents.text(self.pane.buffer_id).zip(indicator) else {
+        let Some((current, indicator)) = self.displayed_text(documents).zip(indicator) else {
             self.section_folds.wrapping = None;
             return;
         };
-        let original = &self.index;
+        let original = &self.published.index;
         let columns = Columns::new(area, layout, original.line_count(), current.line_count());
         let key = WrapKey {
             layout,
             widths: columns.widths(),
             versions: [original.version(), current.version()],
             tab_widths: [original.tab_width(), current.tab_width()],
-            compared: self.section_geometry_available(documents),
+            compared: self.has_comparison(),
         };
         if self
             .section_folds
@@ -229,7 +221,7 @@ impl Editor {
             return;
         }
 
-        let changes = self.section_changes(documents, layout);
+        let changes = self.section_changes(layout);
         let mut wrap = Wrapping {
             key,
             indicator: indicator.to_owned(),

@@ -287,7 +287,7 @@ impl Workbench {
         git.diff_layer = Some(id);
         if !git.project_requested {
             if let Some(editor) = &mut git.comparison {
-                editor.pane.view_id = projects[&id];
+                editor.move_to_view(projects[&id]);
             }
             return;
         }

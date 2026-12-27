@@ -755,73 +755,84 @@ enum HunkNavigation {
     Reveal(SectionSource, usize),
 }
 
-#[derive(PartialEq)]
-pub(crate) struct DiffViewport {
-    area: PreviewArea,
-    pane: DocumentPane,
-    focus: DiffFocus,
-    layout: Layout,
-    combined: bool,
+struct DisplaySources<'a> {
+    index: &'a mut TextBuffer,
+    current: Option<&'a mut TextBuffer>,
+    changes: &'a [AlignedChange],
 }
 
-// Keep only the spans belonging to this pane. Other panes, prompts and the
-// status line continue to render while a changed line count invalidates the diff.
-pub(crate) struct PublishedDiff {
-    viewport: DiffViewport,
-    rows: Vec<FrameRow>,
-    cursor: Option<(u16, u16)>,
-    shape: CursorShape,
+struct PublishedDocument {
+    compared: ComparedDocument,
+    displayed: TextBuffer,
+}
+
+struct PublishedDiff {
+    index: TextBuffer,
+    current: Option<Box<PublishedDocument>>,
+    changes: Rc<[AlignedChange]>,
+    unstaged_changes: Option<Rc<[AlignedChange]>>,
+    section_diff: Option<Rc<section_diff::SectionDiff>>,
 }
 
 impl PublishedDiff {
-    pub(crate) fn render(
-        previous: Option<Self>,
-        frame: &mut Frame,
-        viewport: Option<DiffViewport>,
-        focused: bool,
-        awaiting_geometry: bool,
-        draw: impl FnOnce(&mut Frame),
-    ) -> Option<Self> {
-        let Some(viewport) = viewport else {
-            draw(frame);
-            return None;
-        };
-        let area = viewport.area;
-        if awaiting_geometry {
-            let Some(old) = previous.filter(|old| old.viewport == viewport) else {
-                draw(frame);
-                return None;
-            };
-            put_rows(frame, area, old.rows.clone());
-            if focused {
-                frame.cursor = old.cursor;
-                frame.cursor_shape = old.shape.clone();
-            }
-            return Some(old);
-        }
+    fn matches(&self, text: &TextBuffer) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.compared == ComparedDocument::new(text))
+    }
 
-        let rows = area.y.min(frame.rows.len())..(area.y + area.height).min(frame.rows.len());
-        // put_row inserts a separator if the pane on the left ends before x.
-        let starts: Vec<_> = frame.rows[rows.clone()]
-            .iter()
-            .map(|row| row.spans.len() + usize::from(zess_ui::spans_width(&row.spans) < area.x))
-            .collect();
-        draw(frame);
-        let mut saved = previous.map_or_else(Vec::new, |old| old.rows);
-        saved.resize_with(rows.len(), FrameRow::default);
-        for ((row, start), saved) in frame.rows[rows].iter().zip(starts).zip(&mut saved) {
-            let spans = row.spans.get(start..).unwrap_or_default();
-            if saved.spans != spans {
-                saved.spans.clear();
-                saved.spans.extend_from_slice(spans);
-            }
+    fn publish(&mut self, document: &TextBuffer, view: u64, changes: Rc<[AlignedChange]>) {
+        self.current = Some(Box::new(PublishedDocument {
+            compared: ComparedDocument::new(document),
+            displayed: document.readonly_snapshot(view),
+        }));
+        self.changes = changes;
+        self.section_diff = None;
+    }
+
+    fn retained_text(&self, pane: DocumentPane, documents: &Documents) -> Option<&TextBuffer> {
+        let current = self.current.as_ref()?;
+        if documents
+            .text(pane.buffer_id)
+            .is_some_and(|live| live.preserves_lines_since(current.compared.version))
+        {
+            None
+        } else {
+            Some(&current.displayed)
         }
-        Some(Self {
-            viewport,
-            rows: saved,
-            cursor: frame.cursor.filter(|_| focused),
-            shape: frame.cursor_shape.clone(),
-        })
+    }
+
+    fn display_sources<'a>(
+        &'a mut self,
+        pane: DocumentPane,
+        documents: &'a mut Documents,
+    ) -> DisplaySources<'a> {
+        let changes = if self.current.is_some() {
+            &self.changes[..]
+        } else {
+            &[]
+        };
+        let current = if self.retained_text(pane, documents).is_some() {
+            self.current.as_mut().map(|current| &mut current.displayed)
+        } else {
+            documents.text_for_view(pane)
+        };
+        DisplaySources {
+            index: &mut self.index,
+            current,
+            changes,
+        }
+    }
+
+    fn remember_view(&mut self, pane: DocumentPane, documents: &Documents) {
+        if let Some(snapshot) = self.current.as_mut()
+            && let Some(live) = documents.text(pane.buffer_id)
+            && live.preserves_lines_since(snapshot.compared.version)
+        {
+            snapshot
+                .displayed
+                .refresh_render_snapshot(live, pane.view_id);
+        }
     }
 }
 
@@ -830,20 +841,15 @@ pub(crate) struct Editor {
     target: DiffTarget,
     source: Source,
     layout: Layout,
-    index: TextBuffer,
+    published: PublishedDiff,
     focus: DiffFocus,
     baseline_hit: TextHit,
     worktree: TextHit,
     unified: Option<UnifiedViewport>,
     split_scroll: SplitScroll,
     navigation: Option<HunkNavigation>,
-    changes: Rc<[AlignedChange]>,
     head_comparison: RefCell<Option<(Arc<String>, ComparisonLines)>>,
-    unstaged_changes: Option<Rc<[AlignedChange]>>,
     section_folds: project::SectionFolds,
-    section_diff: Option<Rc<section_diff::SectionDiff>>,
-    compared_document: Option<ComparedDocument>,
-    published: Option<PublishedDiff>,
     comparison_lines: ComparisonLines,
     pending_baseline: Option<(Arc<String>, ComparisonLines)>,
     pub(super) awaiting_baseline: bool,
@@ -944,11 +950,7 @@ fn visible_source_lines(mut lines: impl DoubleEndedIterator<Item = usize>) -> Ra
     first..lines.next_back().unwrap_or(first) + 1
 }
 
-fn rendered_row(
-    render: &mut Option<RenderResult>,
-    line: Option<usize>,
-) -> Option<(FrameRow, Vec<usize>)> {
-    let render = render.as_mut()?;
+fn rendered_row(render: &mut RenderResult, line: Option<usize>) -> Option<(FrameRow, Vec<usize>)> {
     let row = line?.checked_sub(render.scroll)?;
     Some((
         std::mem::take(render.rows.get_mut(row)?),
@@ -957,13 +959,12 @@ fn rendered_row(
 }
 
 fn projected_cursor(
-    render: Option<&RenderResult>,
+    render: &RenderResult,
     area: PreviewArea,
     gutter: usize,
     rows: &[Option<UnifiedRow>],
     source: fn(&UnifiedRow) -> Option<usize>,
 ) -> Option<(u16, u16)> {
-    let render = render?;
     let (x, y) = render.cursor?;
     let line = render.scroll + usize::from(y);
     let row = rows
@@ -995,20 +996,21 @@ impl Editor {
             target,
             source,
             layout: Layout::default(),
-            index,
+            published: PublishedDiff {
+                index,
+                current: None,
+                changes: Rc::default(),
+                unstaged_changes: None,
+                section_diff: None,
+            },
             focus: DiffFocus::from_baseline(baseline_focused),
             baseline_hit: TextHit::default(),
             worktree: TextHit::default(),
             unified: None,
             split_scroll: SplitScroll::default(),
             navigation: None,
-            changes: Rc::default(),
             head_comparison: RefCell::default(),
-            unstaged_changes: None,
             section_folds: project::SectionFolds::default(),
-            section_diff: None,
-            compared_document: None,
-            published: None,
             comparison_lines: ComparisonLines::default(),
             pending_baseline: None,
             awaiting_baseline: false,
@@ -1070,11 +1072,11 @@ impl Editor {
                 hunks,
             } if self.pane == pane
                 && self.target() == (DiffSide::Staged, &target)
-                && self.index.text() == baseline =>
+                && self.published.index.text() == baseline =>
             {
                 if !matches!(&self.source, Source::Staged { hunks: previous, .. } if *previous == hunks)
                 {
-                    self.compared_document = None;
+                    self.published.current = None;
                 }
                 self.source = Source::Staged {
                     patch_revision,
@@ -1092,15 +1094,15 @@ impl Editor {
             }
             editor.unified = self.unified.take();
             editor.split_scroll = self.split_scroll;
-            let baseline = editor.index.text();
-            std::mem::swap(&mut editor.index, &mut self.index);
-            editor.index.replace_readonly(&baseline).unwrap();
+            let baseline = editor.published.index.text();
+            std::mem::swap(&mut editor.published.index, &mut self.published.index);
+            editor.published.index.replace_readonly(&baseline).unwrap();
         }
         *self = editor;
     }
 
     pub(crate) fn active_baseline(&self) -> Option<&TextBuffer> {
-        self.focus.is_baseline().then_some(&self.index)
+        self.focus.is_baseline().then_some(&self.published.index)
     }
 
     pub(crate) const fn is_worktree_deleted(&self) -> bool {
@@ -1108,9 +1110,10 @@ impl Editor {
     }
 
     fn projected_changes(&self, layout: Layout) -> &[AlignedChange] {
-        self.section_diff
+        self.published
+            .section_diff
             .as_ref()
-            .map_or(&self.changes, |diff| match layout {
+            .map_or(&self.published.changes, |diff| match layout {
                 Layout::Split => &diff.split,
                 Layout::Unified => &diff.changes,
             })
@@ -1123,10 +1126,10 @@ impl Editor {
             .context("wait for the Git comparison to finish")?;
         if self.focus.is_baseline() {
             ensure!(
-                self.compared_document == Some(ComparedDocument::new(document)),
+                self.published.matches(document),
                 "wait for the Git comparison to finish"
             );
-            let line = self.index.view(BASELINE_VIEW).cursor().0;
+            let line = self.published.index.view(BASELINE_VIEW).cursor().0;
             return Ok(LineChange::map_old_line(
                 self.projected_changes(Layout::Split)
                     .iter()
@@ -1141,7 +1144,9 @@ impl Editor {
     }
 
     pub(crate) fn active_baseline_mut(&mut self) -> Option<&mut TextBuffer> {
-        self.focus.is_baseline().then_some(&mut self.index)
+        self.focus
+            .is_baseline()
+            .then_some(&mut self.published.index)
     }
 
     pub(crate) fn focus_side(&mut self, side: SectionSource, documents: &mut Documents) -> bool {
@@ -1155,7 +1160,7 @@ impl Editor {
         }
         self.cancel_hunk_navigation();
         if self.focus.is_baseline() {
-            self.index.cancel_pending_command(BASELINE_VIEW);
+            self.published.index.cancel_pending_command(BASELINE_VIEW);
             self.focus = DiffFocus::Current;
             if self.unified.is_none()
                 && let Some(area) = self.worktree.area.filter(|area| area.height > 1)
@@ -1176,6 +1181,7 @@ impl Editor {
             let projected = self.projected_changes(Layout::Unified);
             let aligned = UnifiedRow::at(projected, display_cursor).original();
             let Some(line) = self
+                .published
                 .changes
                 .iter()
                 .filter(|change| !change.lines.original.is_empty())
@@ -1188,7 +1194,7 @@ impl Editor {
             else {
                 return false;
             };
-            self.index.goto_line(BASELINE_VIEW, line);
+            self.published.index.goto_line(BASELINE_VIEW, line);
             self.focus = DiffFocus::Baseline;
         } else {
             if self
@@ -1200,10 +1206,11 @@ impl Editor {
             }
             let first = self.split_scroll.baseline;
             let rows = self.baseline_hit.positions.len();
-            if !(first..first + rows).contains(&self.index.view(BASELINE_VIEW).cursor().0) {
-                self.index.goto_line(BASELINE_VIEW, first);
+            if !(first..first + rows).contains(&self.published.index.view(BASELINE_VIEW).cursor().0)
+            {
+                self.published.index.goto_line(BASELINE_VIEW, first);
             }
-            self.index.set_view_top_line(BASELINE_VIEW, first);
+            self.published.index.set_view_top_line(BASELINE_VIEW, first);
             self.focus = DiffFocus::Baseline;
         }
         true
@@ -1218,7 +1225,7 @@ impl Editor {
     }
 
     const fn worktree_action_ready(&self) -> bool {
-        self.pending_baseline.is_none() && self.optimistic.is_none()
+        !self.awaiting_baseline && self.pending_baseline.is_none() && self.optimistic.is_none()
     }
 
     pub(crate) fn set_baseline(&mut self, baseline: IndexSnapshot) {
@@ -1232,7 +1239,7 @@ impl Editor {
             return;
         }
         self.optimistic = None;
-        if self.index.rope() == baseline.text.as_str() {
+        if self.published.index.rope() == baseline.text.as_str() {
             self.pending_baseline = None;
         } else if self
             .pending_baseline
@@ -1277,7 +1284,7 @@ impl Editor {
         }
         if let Some(stage) = predicted
             && self.pending_baseline.is_none()
-            && self.index.rope() == stage.baseline.as_str()
+            && self.published.index.rope() == stage.baseline.as_str()
         {
             let text = stage.text.clone();
             stage.lines.poll(document, move || (*text).clone());
@@ -1289,22 +1296,21 @@ impl Editor {
     }
 
     pub(crate) fn poll_comparison(&mut self, documents: &Documents) -> bool {
-        let syntax_changed = self.index.poll_syntax();
+        let syntax_changed = self.published.index.poll_syntax();
         let Some(document) = documents.text(self.pane.buffer_id) else {
             return syntax_changed;
         };
         self.sync_optimistic_index(documents, document);
-        let compared = ComparedDocument::new(document);
         let changes = if let Some((baseline, lines)) = &self.pending_baseline {
             let baseline = baseline.clone();
             lines.poll(document, move || (*baseline).clone());
             lines
-                .completed(compared.version)
+                .completed(document.version())
                 .map(|changes| Rc::clone(&changes))
         } else if let Source::Staged { hunks, .. } = &self.source
             && !hunks.is_empty()
         {
-            if self.compared_document == Some(compared) {
+            if self.published.matches(document) {
                 return syntax_changed;
             }
             Some(
@@ -1312,32 +1318,31 @@ impl Editor {
                     .into(),
             )
         } else {
-            let index = self.index.rope().clone();
+            let index = self.published.index.rope().clone();
             self.comparison_lines
                 .poll(document, move || index.to_string());
-            if self.compared_document == Some(compared) {
+            if self.published.matches(document) {
                 return syntax_changed;
             }
             self.comparison_lines
-                .completed(compared.version)
+                .completed(document.version())
                 .map(|changes| Rc::clone(&changes))
         };
         let Some(changes) = changes else {
             return syntax_changed;
         };
         if let Some((baseline, lines)) = self.pending_baseline.take() {
-            self.index.replace_readonly(&baseline).unwrap();
+            self.published.index.replace_readonly(&baseline).unwrap();
             self.comparison_lines = lines;
         }
-        self.compared_document = Some(compared);
-        self.changes = changes;
+        self.published.publish(document, self.pane.view_id, changes);
         self.split_scroll.aligned_on_hunk = false;
         true
     }
 
     pub(crate) fn has_selection(&self, documents: &Documents) -> bool {
         if self.focus.is_baseline() {
-            return has_explicit_selection(&self.index, BASELINE_VIEW);
+            return has_explicit_selection(&self.published.index, BASELINE_VIEW);
         }
         documents
             .text(self.pane.buffer_id)
@@ -1388,14 +1393,14 @@ impl Editor {
             anyhow::bail!("use the unstage-hunk command in a staged comparison");
         };
         ensure!(
-            self.worktree_action_ready(),
+            self.worktree_action_ready() && self.section_layout_ready(documents),
             "wait for the Git comparison to finish"
         );
         stage_worktree_lines(
             self.pane,
             self.worktree_path(),
             index,
-            self.index.text(),
+            self.published.index.text(),
             documents,
             lines,
         )
@@ -1406,8 +1411,14 @@ impl Editor {
         documents: &Documents,
     ) -> Result<(SectionSource, usize)> {
         if self.focus.is_baseline() {
-            let line = self.index.view(BASELINE_VIEW).cursor().0;
+            let line = self.published.index.view(BASELINE_VIEW).cursor().0;
             return Ok((SectionSource::Baseline, line));
+        }
+        if let Some(snapshot) = self.retained_text(documents) {
+            return Ok((
+                SectionSource::Current,
+                snapshot.view(self.pane.view_id).cursor().0,
+            ));
         }
         let (line, _) = documents
             .position(self.pane.buffer_id, self.pane.view_id)
@@ -1436,7 +1447,7 @@ impl Editor {
             self.pane,
             self.worktree_path(),
             index,
-            self.index.text(),
+            self.published.index.text(),
             documents,
             &change,
         )
@@ -1458,9 +1469,7 @@ impl Editor {
             "open an unstaged comparison to restore a hunk"
         );
         ensure!(
-            !self.awaiting_baseline
-                && self.section_layout_ready(documents)
-                && self.worktree_action_ready(),
+            self.section_layout_ready(documents) && self.worktree_action_ready(),
             "wait for the Git comparison to finish"
         );
         let change = self
@@ -1471,9 +1480,9 @@ impl Editor {
     }
 
     fn restore_change(&self, change: &LineChange, documents: &mut Documents) -> Result<()> {
-        let start = self.index.line_to_char(change.original.start);
-        let end = self.index.line_to_char(change.original.end);
-        let replacement = self.index.rope().slice(start..end).to_string();
+        let start = self.published.index.line_to_char(change.original.start);
+        let end = self.published.index.line_to_char(change.original.end);
+        let replacement = self.published.index.rope().slice(start..end).to_string();
         restore_worktree_change(self.pane, documents, change.modified.clone(), replacement)
     }
 
@@ -1489,9 +1498,10 @@ impl Editor {
             anyhow::bail!("open a deletion comparison to stage a deleted file");
         };
         ensure!(
-            self.index
-                .line_to_char(self.index.view(BASELINE_VIEW).cursor().0)
-                < self.index.rope().len_chars(),
+            self.published
+                .index
+                .line_to_char(self.published.index.view(BASELINE_VIEW).cursor().0)
+                < self.published.index.rope().len_chars(),
             "move the cursor onto the deleted file"
         );
         Ok((&self.target.path, index))
@@ -1501,14 +1511,16 @@ impl Editor {
         let Source::WorktreeDeletion(index) = &self.source else {
             anyhow::bail!("open a deletion comparison to stage a deleted file");
         };
-        if has_explicit_selection(&self.index, BASELINE_VIEW) {
-            let last = self.index.line_count().saturating_sub(1);
-            let last = if self.index.line_to_char(last) == self.index.rope().len_chars() {
+        if has_explicit_selection(&self.published.index, BASELINE_VIEW) {
+            let last = self.published.index.line_count().saturating_sub(1);
+            let last = if self.published.index.line_to_char(last)
+                == self.published.index.rope().len_chars()
+            {
                 last.saturating_sub(1)
             } else {
                 last
             };
-            let ranges = self.index.selections(BASELINE_VIEW);
+            let ranges = self.published.index.selections(BASELINE_VIEW);
             ensure!(
                 (0..=last).all(|line| ranges.iter().any(|range| {
                     (range.row.min(range.anchor_row)..=range.row.max(range.anchor_row))
@@ -1661,7 +1673,7 @@ impl Editor {
 
     pub(crate) fn take_hunk_count(&mut self, documents: &mut Documents) -> usize {
         if self.focus.is_baseline() {
-            take_hunk_count(&mut self.index, BASELINE_VIEW)
+            take_hunk_count(&mut self.published.index, BASELINE_VIEW)
         } else {
             let pane = self.pane;
             documents
@@ -1673,7 +1685,7 @@ impl Editor {
     }
 
     pub(crate) fn project_hunks(&self) -> impl DoubleEndedIterator<Item = &LineChange> {
-        self.changes.iter().map(|change| &change.lines)
+        self.published.changes.iter().map(|change| &change.lines)
     }
 
     pub(crate) fn patch_selection_end(
@@ -1681,7 +1693,11 @@ impl Editor {
         documents: &Documents,
     ) -> Option<(SectionSource, usize)> {
         let (source, text, view) = if self.focus.is_baseline() {
-            (SectionSource::Baseline, &self.index, BASELINE_VIEW)
+            (
+                SectionSource::Baseline,
+                &self.published.index,
+                BASELINE_VIEW,
+            )
         } else {
             (
                 SectionSource::Current,
@@ -1700,12 +1716,15 @@ impl Editor {
     fn patch_hunk(&self, documents: &Documents, side: DiffSide) -> Option<&LineChange> {
         let document = documents.text(self.pane.buffer_id)?;
         let (source, selection) = if self.focus.is_baseline() {
-            (SectionSource::Baseline, (&self.index, BASELINE_VIEW))
+            (
+                SectionSource::Baseline,
+                (&self.published.index, BASELINE_VIEW),
+            )
         } else {
             (SectionSource::Current, (document, self.pane.view_id))
         };
         patch_hunk(
-            self.changes.iter(),
+            self.published.changes.iter(),
             side,
             source,
             selection,
@@ -1757,10 +1776,10 @@ impl Editor {
         stable: SectionSource,
         target: &Range<usize>,
     ) {
-        let index = self.changes.partition_point(|change| {
+        let index = self.published.changes.partition_point(|change| {
             stable.comparison_ranges(&change.lines).0.start < target.start
         });
-        if let Some(change) = self.changes.get(index)
+        if let Some(change) = self.published.changes.get(index)
             && stable.comparison_ranges(&change.lines).0 == target
         {
             let source = hunk_source(&change.lines, false);
@@ -1785,7 +1804,7 @@ impl Editor {
     ) {
         if baseline {
             self.focus = DiffFocus::Baseline;
-            select_hunk_line(&mut self.index, BASELINE_VIEW, line);
+            select_hunk_line(&mut self.published.index, BASELINE_VIEW, line);
         } else {
             self.focus = DiffFocus::Current;
             select_patch_hunk(self.pane, line, documents);
@@ -1801,7 +1820,7 @@ impl Editor {
         let baseline = baseline || self.is_worktree_deleted();
         self.focus = DiffFocus::from_baseline(baseline);
         if baseline {
-            select_hunk_line(&mut self.index, BASELINE_VIEW, line);
+            select_hunk_line(&mut self.published.index, BASELINE_VIEW, line);
         } else {
             let DocumentPane { buffer_id, view_id } = self.pane;
             documents.edit(buffer_id, view_id, |text| {
@@ -1852,9 +1871,10 @@ impl Editor {
             return None;
         }
         let index = self
+            .published
             .changes
             .partition_point(|change| source.comparison_ranges(&change.lines).0.start < line);
-        let change = self.changes.get(index)?;
+        let change = self.published.changes.get(index)?;
         (source.comparison_ranges(&change.lines).0.start == line).then_some(change)
     }
 
@@ -1878,7 +1898,8 @@ impl Editor {
             };
         }
         if baseline {
-            self.index
+            self.published
+                .index
                 .set_view_top_line(BASELINE_VIEW, self.split_scroll.baseline);
         } else {
             let DocumentPane { buffer_id, view_id } = self.pane;
@@ -1888,28 +1909,28 @@ impl Editor {
         }
     }
 
-    pub(crate) fn diff_viewport(&self, area: PreviewArea, layout: Layout) -> Option<DiffViewport> {
-        self.compared_document?;
-        Some(DiffViewport {
-            area,
-            pane: self.pane,
-            focus: self.focus,
-            layout: layout.at_width(area.width),
-            combined: self.unstaged_changes.is_some(),
-        })
+    pub(crate) fn move_to_view(&mut self, view: u64) {
+        if let Some(current) = &mut self.published.current {
+            current.displayed.move_view(self.pane.view_id, view);
+        }
+        self.pane.view_id = view;
+    }
+
+    pub(crate) const fn has_comparison(&self) -> bool {
+        self.published.current.is_some()
+    }
+
+    fn retained_text(&self, documents: &Documents) -> Option<&TextBuffer> {
+        self.published.retained_text(self.pane, documents)
     }
 
     pub(crate) fn awaiting_geometry(&self, documents: &Documents) -> bool {
-        self.worktree.area.is_some_and(|area| area.height > 0)
-            && self.compared_document.is_some()
-            && documents
-                .line_count(self.pane.buffer_id)
-                .is_some_and(|lines| !self.can_render_comparison(lines))
+        self.retained_text(documents).is_some()
     }
 
-    fn can_render_comparison(&self, lines: usize) -> bool {
-        self.compared_document
-            .is_some_and(|compared| compared.lines == lines)
+    fn displayed_text<'a>(&'a self, documents: &'a Documents) -> Option<&'a TextBuffer> {
+        self.retained_text(documents)
+            .or_else(|| documents.text(self.pane.buffer_id))
     }
 
     #[expect(
@@ -1926,7 +1947,20 @@ impl Editor {
     ) {
         let pane = self.pane;
         let heading = header(&self.target.path, area.width);
-        let Some(document) = documents.text(pane.buffer_id) else {
+        let reveal = self
+            .take_hunk_reveal(documents)
+            .map(|change| change.display.clone());
+        let geometry_available = self.has_comparison();
+        let staged_marker = self.staged_marker();
+        let comparison_ready = self
+            .displayed_text(documents)
+            .is_some_and(|text| self.published.matches(text));
+        let DisplaySources {
+            index: original_text,
+            current: document,
+            changes,
+        } = self.published.display_sources(pane, documents);
+        let Some(document) = document else {
             let mut rows = vec![heading];
             if !loading.is_empty() {
                 rows.push(status_row(loading, area.width));
@@ -1934,32 +1968,18 @@ impl Editor {
             put_rows(frame, area, rows);
             return;
         };
-        let reveal = self
-            .take_hunk_reveal(documents)
-            .map(|change| change.display.clone());
-        let comparison_ready = self.compared_document == Some(ComparedDocument::new(document));
         let current_lines = document.line_count();
-        let geometry_available = self.can_render_comparison(current_lines);
-        let changes = if geometry_available {
-            &self.changes[..]
-        } else {
-            &[]
-        };
-        let baseline_lines = self.index.line_count();
+        let baseline_lines = original_text.line_count();
         let height = area.height.saturating_sub(1);
         let gutter = gutter_width(baseline_lines.max(current_lines), area.width);
         let width = area.width - gutter;
-        let baseline_view = self.index.view(BASELINE_VIEW);
+        let baseline_view = original_text.view(BASELINE_VIEW);
         let baseline = self.focus.is_baseline();
         let cursor_line = if baseline {
             baseline_view.cursor().0
         } else {
-            documents
-                .position(pane.buffer_id, pane.view_id)
-                .unwrap_or_default()
-                .0
+            document.view(pane.view_id).cursor().0
         };
-        let staged_marker = self.staged_marker();
         let split_scroll = if baseline {
             self.split_scroll.baseline
         } else {
@@ -1992,35 +2012,33 @@ impl Editor {
                 .flatten()
                 .filter_map(UnifiedRow::current),
         );
-        let mut index = Some(self.index.render_at(
+        let mut index = original_text.render_at(
             BASELINE_VIEW,
             width,
             old_lines.len(),
             old_lines.start,
             focused && baseline,
-        ));
-        let mut current = documents.render_at(
-            pane,
+        );
+        let mut current = document.render_at(
+            pane.view_id,
             width,
             live_lines.len(),
             live_lines.start,
             focused && !baseline,
         );
-        let document = documents.text(pane.buffer_id).unwrap();
         if focused {
             let (render, source): (_, fn(&UnifiedRow) -> Option<usize>) = if baseline {
-                frame.cursor_shape = CursorShape::for_mode(self.index.view(BASELINE_VIEW).mode());
-                frame.prompt = self.index.pending_input(BASELINE_VIEW);
+                frame.cursor_shape =
+                    CursorShape::for_mode(original_text.view(BASELINE_VIEW).mode());
+                frame.prompt = original_text.pending_input(BASELINE_VIEW);
                 (&index, UnifiedRow::original)
             } else {
-                let mode = documents
-                    .mode(pane.buffer_id, pane.view_id)
-                    .unwrap_or("normal");
+                let mode = document.view(pane.view_id).mode();
                 frame.cursor_shape = CursorShape::for_mode(mode);
                 frame.prompt = document.pending_input(pane.view_id);
                 (&current, UnifiedRow::current)
             };
-            frame.cursor = projected_cursor(render.as_ref(), area, gutter, &viewport.rows, source);
+            frame.cursor = projected_cursor(render, area, gutter, &viewport.rows, source);
         }
         self.baseline_hit.area = Some(area);
         self.baseline_hit.gutter = gutter;
@@ -2052,7 +2070,7 @@ impl Editor {
                         && let (Some(original_hit), Some(current_hit)) =
                             (&mut original_hit, &mut current_hit)
                     {
-                        let original_start = self.index.line_to_char(*original);
+                        let original_start = original_text.line_to_char(*original);
                         let current_start = document.line_to_char(*line);
                         let (source, target, from, to) = if show_baseline {
                             (original_hit, current_hit, original_start, current_start)
@@ -2108,43 +2126,36 @@ impl Editor {
         let baseline_focused = focused && self.focus.is_baseline();
         let worktree_focused = focused && !self.focus.is_baseline();
         let staged_marker = self.staged_marker();
-        let DocumentPane { buffer_id, view_id } = self.pane;
-        let cursor_shape =
-            CursorShape::for_mode(documents.mode(buffer_id, view_id).unwrap_or("normal"));
-        let lines = documents.line_count(buffer_id).unwrap_or(1);
-        let changes = if self.can_render_comparison(lines) {
-            &self.changes[..]
-        } else {
-            &[]
-        };
+        let view_id = self.pane.view_id;
+        let DisplaySources {
+            index: original_text,
+            current: document,
+            changes,
+        } = self.published.display_sources(self.pane, documents);
+        let lines = document.as_ref().map_or(1, |text| text.line_count());
         let gutter = gutter_width(lines, worktree_area.width);
         let height = worktree_area.height - 1;
-        let index_gutter = gutter_width(self.index.line_count(), index_area.width);
+        let index_gutter = gutter_width(original_text.line_count(), index_area.width);
         let index_width = index_area.width - index_gutter;
-        let baseline = self.focus.is_baseline().then(|| {
-            self.index
-                .render(BASELINE_VIEW, index_width, height, baseline_focused)
+        let baseline = self
+            .focus
+            .is_baseline()
+            .then(|| original_text.render(BASELINE_VIEW, index_width, height, baseline_focused));
+        let worktree = document.map(|text| {
+            if worktree_focused {
+                frame.cursor_shape = CursorShape::for_mode(text.view(view_id).mode());
+                frame.prompt = text.pending_input(view_id);
+            }
+            let width = worktree_area.width - gutter;
+            if let Some(baseline) = &baseline {
+                let first =
+                    self.split_scroll
+                        .other_top(changes, SectionSource::Baseline, baseline.scroll);
+                text.render_at(view_id, width, height, first, false)
+            } else {
+                text.render(view_id, width, height, worktree_focused)
+            }
         });
-        let worktree = if let Some(baseline) = &baseline {
-            let first =
-                self.split_scroll
-                    .other_top(changes, SectionSource::Baseline, baseline.scroll);
-            documents.render_at(
-                self.pane,
-                worktree_area.width - gutter,
-                height,
-                first,
-                false,
-            )
-        } else {
-            documents.render(
-                self.pane,
-                worktree_area.width - gutter,
-                height,
-                worktree_focused,
-                None,
-            )
-        };
         let mut rows = vec![header(&self.target.path, worktree_area.width)];
         let scroll = worktree.as_ref().map_or(0, |render| render.scroll);
         if let Some(render) = worktree {
@@ -2193,10 +2204,6 @@ impl Editor {
                         u16::try_from(worktree_area.y + 1 + usize::from(y)).ok()?,
                     ))
                 });
-                frame.cursor_shape = cursor_shape;
-                if let Some(text) = documents.text(buffer_id) {
-                    frame.prompt = text.pending_input(view_id);
-                }
             }
         } else if height > 0 && !loading.is_empty() {
             rows.push(status_row(loading, worktree_area.width));
@@ -2209,8 +2216,7 @@ impl Editor {
                 let first = self
                     .split_scroll
                     .other_top(changes, SectionSource::Current, scroll);
-                self.index
-                    .render_at(BASELINE_VIEW, index_width, height, first, false)
+                original_text.render_at(BASELINE_VIEW, index_width, height, first, false)
             });
             self.baseline_hit.gutter = index_gutter;
             self.baseline_hit.positions = render.hit_positions.into_iter().map(Some).collect();
@@ -2221,8 +2227,9 @@ impl Editor {
                         u16::try_from(index_area.y + 1 + usize::from(y)).ok()?,
                     ))
                 });
-                frame.cursor_shape = CursorShape::for_mode(self.index.view(BASELINE_VIEW).mode());
-                frame.prompt = self.index.pending_input(BASELINE_VIEW);
+                frame.cursor_shape =
+                    CursorShape::for_mode(original_text.view(BASELINE_VIEW).mode());
+                frame.prompt = original_text.pending_input(BASELINE_VIEW);
             }
             self.split_scroll.baseline = render.scroll;
             for (offset, mut row) in render.rows.into_iter().enumerate() {
@@ -2265,35 +2272,27 @@ impl Editor {
         if area.height >= 3 {
             body.height -= 1;
         }
-        self.published = PublishedDiff::render(
-            self.published.take(),
-            frame,
-            self.diff_viewport(body, self.layout),
-            focused,
-            self.awaiting_geometry(documents),
-            |frame| {
-                self.clear_section_hit();
-                if let Some(HunkNavigation::AppliedStage(ref target)) = self.navigation
-                    && !self.awaiting_baseline
-                    && self.section_layout_ready(documents)
-                {
-                    let target = target.clone();
-                    self.navigation = None;
-                    self.jump_to_patch_target(documents, SectionSource::Current, &target);
-                }
-                if self.layout.at_width(body.width) == Layout::Unified {
-                    self.render_unified(frame, body, focused, documents, loading);
-                } else {
-                    self.unified = None;
-                    self.reveal_split_hunk(documents, body.height.saturating_sub(1));
-                    self.render_split(frame, body, focused, documents, loading);
-                }
-            },
-        );
+        self.clear_section_hit();
+        if let Some(HunkNavigation::AppliedStage(ref target)) = self.navigation
+            && !self.awaiting_baseline
+            && self.section_layout_ready(documents)
+        {
+            let target = target.clone();
+            self.navigation = None;
+            self.jump_to_patch_target(documents, SectionSource::Current, &target);
+        }
+        if self.layout.at_width(body.width) == Layout::Unified {
+            self.render_unified(frame, body, focused, documents, loading);
+        } else {
+            self.unified = None;
+            self.reveal_split_hunk(documents, body.height.saturating_sub(1));
+            self.render_split(frame, body, focused, documents, loading);
+        }
+        self.published.remember_view(self.pane, documents);
         let DocumentPane { buffer_id, view_id } = self.pane;
         if body.height < area.height {
             let (mode, (row, column)) = if self.focus.is_baseline() {
-                let view = self.index.view(BASELINE_VIEW);
+                let view = self.published.index.view(BASELINE_VIEW);
                 (view.mode(), view.cursor())
             } else {
                 (
@@ -2325,14 +2324,14 @@ impl Editor {
             return Ok(std::mem::take(&mut self.baseline_hit.dragging)
                 | std::mem::take(&mut self.worktree.dragging));
         }
+        let scrolling = matches!(event.kind, MouseKind::ScrollUp | MouseKind::ScrollDown);
         if self.worktree.contains(event) || self.baseline_hit.contains(event) {
-            if self.awaiting_geometry(documents) {
+            if !scrolling && self.awaiting_geometry(documents) {
                 return Ok(true);
             }
             self.cancel_hunk_navigation();
         }
         let extend = event.kind == MouseKind::Drag;
-        let scrolling = matches!(event.kind, MouseKind::ScrollUp | MouseKind::ScrollDown);
         let distance = isize::try_from(scroll_lines).unwrap_or(isize::MAX);
         let delta = match event.kind {
             MouseKind::ScrollUp => -distance,
@@ -2376,11 +2375,13 @@ impl Editor {
         if to_baseline {
             if scrolling {
                 self.baseline_hit.dragging = false;
-                self.index.scroll_view(BASELINE_VIEW, 0, delta);
+                self.published.index.scroll_view(BASELINE_VIEW, 0, delta);
             } else if !extend || self.baseline_hit.dragging {
                 self.focus_side(SectionSource::Baseline, documents);
                 if let Some(position) = self.baseline_hit.position(event) {
-                    self.index.select_at(BASELINE_VIEW, position, extend);
+                    self.published
+                        .index
+                        .select_at(BASELINE_VIEW, position, extend);
                     self.baseline_hit.dragging = true;
                 }
             }
@@ -2393,10 +2394,16 @@ impl Editor {
         let DocumentPane { buffer_id, view_id } = self.pane;
         if scrolling {
             self.worktree.dragging = false;
-            documents.edit(buffer_id, view_id, |text| {
-                text.scroll_view(view_id, 0, delta);
-                Ok(TextEffect::default())
-            })?;
+            if self.awaiting_geometry(documents)
+                && let Some(snapshot) = self.published.current.as_mut()
+            {
+                snapshot.displayed.scroll_view(view_id, 0, delta);
+                if let Some(live) = documents.text_for_view(self.pane) {
+                    live.scroll_view_to_line(view_id, snapshot.displayed.view(view_id).scroll());
+                }
+            } else if let Some(live) = documents.text_for_view(self.pane) {
+                live.scroll_view(view_id, 0, delta);
+            }
         } else if worktree
             && (!extend || self.worktree.dragging)
             && !documents.is_reloading(buffer_id)

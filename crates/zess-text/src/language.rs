@@ -171,6 +171,10 @@ pub(super) struct VisibleHighlights {
 }
 
 impl VisibleHighlights {
+    pub(super) fn copy_from(&mut self, source: &Self) {
+        self.spans.clone_from(&source.spans);
+    }
+
     pub(super) fn clear(&mut self) {
         self.spans.clear();
     }
@@ -252,6 +256,10 @@ impl LanguageAttachment {
             syntax: SyntaxState::Dormant,
             outline: None,
         }
+    }
+
+    pub(crate) fn without_syntax(&self) -> Self {
+        Self::new(self.language, self.provider.clone())
     }
 
     pub(crate) fn id(&self) -> &str {

@@ -790,3 +790,132 @@ fn jumping_to_another_file_while_a_deletion_is_pending_updates_the_visible_stage
         .collect();
     assert_eq!(staged, [8]);
 }
+
+#[test]
+fn resizing_a_pending_section_keeps_the_next_file_interactive() {
+    let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    let long = format!("start {} last\ncontext\n", "a".repeat(106));
+    publish_project_file(&mut workbench, &state, &alpha, 7, "base\ncontext\n", &long);
+    project_frame_with_deletion(&mut workbench, &state, "base");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &beta, 8, "old beta", "new beta");
+    let before = project_frame_with_deletion(&mut workbench, &state, "old beta");
+    assert!(hit(&before, "last").1 > hit(&before, "start").1);
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &before, kind, "start");
+    }
+    command(&mut workbench, &state, "select-lines");
+    command(&mut workbench, &state, "delete");
+    assert_eq!(workbench.documents.text(7).unwrap().text(), "context\n");
+    assert!(workbench.git_cursor_hunk(&state).is_none());
+    assert!(
+        workbench
+            .native("git.diff.stage-hunk", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+
+    let wide = workbench.render(&state, 400, 12).unwrap();
+    assert_eq!(hit(&wide, "last").1, hit(&wide, "base").1);
+    assert!(hit(&wide, "new beta").1 < hit(&before, "new beta").1);
+    state.editor_options.scroll_lines = 1;
+    mouse(
+        &mut workbench,
+        &state,
+        &wide,
+        MouseKind::ScrollDown,
+        "start",
+    );
+    let scrolled = workbench.render(&state, 400, 12).unwrap();
+    assert_eq!(hit(&scrolled, "new beta").1 + 1, hit(&wide, "new beta").1);
+    mouse(
+        &mut workbench,
+        &state,
+        &scrolled,
+        MouseKind::Press,
+        "new beta",
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    let frame = workbench.render(&state, 400, 12).unwrap();
+    assert_eq!(frame.cursor, Some(hit(&frame, "new beta")));
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    let requests = workbench.documents.requests();
+    assert!(
+        matches!(requests.as_slice(),
+            [DocumentRequest::Edit { buffer_id: 7, .. }, DocumentRequest::Stage { buffer_id: 8, request, .. }] if request.lines == std::slice::from_ref(&(0..=0))
+        ),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn shifting_lines_without_changing_the_count_keeps_the_previous_project_rows() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "original\nsecond\nthird\n",
+        "first\nsecond\nthird\n",
+    );
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    let before = project_frame_with_deletion(&mut workbench, &state, "original");
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 7,
+                version: 2,
+                modified: false,
+                readonly: false,
+                language: None,
+                path: None,
+                text: "second\nthird\nfourth\n".into(),
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    assert_eq!(
+        workbench.documents.text(7).unwrap().text(),
+        "second\nthird\nfourth\n"
+    );
+    let waiting = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&waiting, "first"), hit(&before, "first"));
+    let position = workbench.documents.position(7, 1);
+    mouse(&mut workbench, &state, &waiting, MouseKind::Press, "third");
+    assert_eq!(workbench.documents.position(7, 1), position);
+    let ready = wait_for_diff_text(&mut workbench, &state, "fourth", true);
+    assert!(hit(&ready, "second").1 < hit(&ready, "third").1);
+}
+
+#[test]
+fn inserting_a_newline_preserves_the_last_displayed_inline_edit_until_refresh() {
+    for layout in ["git.diff.layout.unified", "git.diff.layout.split"] {
+        let (mut workbench, state) = show_folded_project_diff();
+        command(&mut workbench, &state, layout);
+        modal_diff_bindings(&mut workbench);
+        workbench.render(&state, 100, 12).unwrap();
+        for key in ["i", "#"] {
+            workbench.key(key, &state, 100).unwrap();
+        }
+        let edited = workbench.render(&state, 100, 12).unwrap();
+        hit(&edited, "#new opening");
+        assert!(edited.cursor.is_some());
+        assert!(workbench.git_cursor_hunk(&state).is_none());
+        command(&mut workbench, &state, "insert-newline");
+        assert!(
+            workbench
+                .documents
+                .text(7)
+                .unwrap()
+                .text()
+                .starts_with("#\nnew opening")
+        );
+        let waiting = workbench.render(&state, 100, 12).unwrap();
+        assert_eq!(hit(&waiting, "#new opening"), hit(&edited, "#new opening"));
+        assert_eq!(waiting.cursor, edited.cursor);
+        assert!(workbench.git_cursor_hunk(&state).is_none());
+    }
+}

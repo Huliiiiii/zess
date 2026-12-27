@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use helix_core::{
-    Assoc, LineEnding, Range, Rope, RopeSlice, SmallVec, Transaction,
+    Assoc, LineEnding, Operation, Range, Rope, RopeSlice, SmallVec, Transaction,
     chars::char_is_word,
     doc_formatter::{DocumentFormatter, FormattedGrapheme, TextFormat},
     graphemes::{Grapheme, next_grapheme_boundary, prev_grapheme_boundary},
@@ -722,6 +722,7 @@ pub struct TextBuffer {
     preview_wrap: Option<PreviewWrap>,
     path: Option<PathBuf>,
     version: u64,
+    line_structure_version: u64,
     document_version: u64,
     recorded_changes: Option<Vec<document::RecordedStep>>,
     history: History,
@@ -833,6 +834,7 @@ impl TextBuffer {
             preview_wrap: None,
             path: None,
             version: 0,
+            line_structure_version: 0,
             document_version: 0,
             recorded_changes: None,
             history: History::default(),
@@ -1041,6 +1043,7 @@ impl TextBuffer {
             self.syntax_provider.clone(),
         )?;
         fresh.version = self.version + 1;
+        fresh.line_structure_version = fresh.version;
         fresh.document_version = self.document_version + 1;
         fresh.registers = self.registers.clone();
         fresh.insert_history = self.insert_history.clone();
@@ -1087,6 +1090,11 @@ impl TextBuffer {
     }
     pub const fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Whether all edits since this buffer revision preserved the line mapping.
+    pub const fn preserves_lines_since(&self, version: u64) -> bool {
+        self.line_structure_version <= version
     }
 
     pub fn line_count(&self) -> usize {
@@ -1292,6 +1300,7 @@ impl TextBuffer {
         }
         self.rope = new_rope;
         self.version += 1;
+        self.line_structure_version = self.version;
         self.document_version += 1;
         self.refresh_cursors();
 
@@ -1536,6 +1545,51 @@ impl TextBuffer {
             group.owner = EditOwner::View(to);
         }
         self.views.insert(to, view);
+    }
+
+    /// Shares the current rope and preserves one view for rendering after further edits.
+    /// The snapshot has no editing history or parser job of its own.
+    #[must_use]
+    pub fn readonly_snapshot(&self, view: u64) -> Self {
+        let mut snapshot = Self::with_rope(
+            self.rope.clone(),
+            self.filesystem.clone(),
+            self.syntax_provider.clone(),
+        );
+        snapshot.readonly = true;
+        snapshot.version = self.version;
+        snapshot.line_structure_version = self.line_structure_version;
+        snapshot.language = self
+            .language
+            .as_ref()
+            .map(LanguageAttachment::without_syntax);
+        snapshot.ensure_view(view);
+        snapshot.refresh_render_snapshot(self, view);
+        snapshot
+    }
+
+    /// Refreshes this read-only snapshot from the same source buffer's current text and view.
+    pub fn refresh_render_snapshot(&mut self, source: &Self, id: u64) {
+        assert!(self.readonly, "only read-only snapshots can be refreshed");
+        if self.version != source.version {
+            self.rope = source.rope.clone();
+            self.version = source.version;
+            self.line_structure_version = source.line_structure_version;
+        }
+        let Some(view) = source.views.get(&id) else {
+            return;
+        };
+        let target = self.views.entry(id).or_default();
+        target.selection.clone_from(&view.selection);
+        target.mode.clone_from(&view.mode);
+        target.cursor = view.cursor;
+        target.scroll = view.scroll;
+        target.scroll_mode = view.scroll_mode;
+        target.horizontal_scroll = view.horizontal_scroll;
+        target.highlights.copy_from(&view.highlights);
+        target.viewport_width = view.viewport_width;
+        target.viewport_height = view.viewport_height;
+        target.viewport_version = view.viewport_version;
     }
 
     pub fn clone_view(&mut self, from: u64, to: u64) {
@@ -1825,6 +1879,30 @@ impl TextBuffer {
         group.transaction = group.transaction.clone().compose(transaction);
     }
 
+    // Equal line counts alone miss deletions followed by insertions elsewhere.
+    // A replacement can include its own trailing newline without moving a line.
+    fn inserts_line_break(&self, transaction: &Transaction) -> bool {
+        let changes = transaction.changes().changes();
+        let mut position = 0;
+        for (i, change) in changes.iter().enumerate() {
+            match change {
+                Operation::Retain(count) | Operation::Delete(count) => position += count,
+                Operation::Insert(text) => {
+                    let Some((_, rest)) = text.split_once('\n') else {
+                        continue;
+                    };
+                    let Some(Operation::Delete(count)) = changes.get(i + 1) else {
+                        return true;
+                    };
+                    if !rest.is_empty() || self.rope.get_char(position + count - 1) != Some('\n') {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn apply_without_history(
         &mut self,
         id: Option<u64>,
@@ -1835,6 +1913,8 @@ impl TextBuffer {
             return;
         }
 
+        let previous_lines = self.line_count();
+        let inserts_break = self.inserts_line_break(transaction);
         let old_rope = self.language.as_ref().map(|_| self.rope.clone());
         if !transaction.apply(&mut self.rope) {
             return;
@@ -1843,6 +1923,9 @@ impl TextBuffer {
         let changes = transaction.changes();
         if !changes.is_empty() {
             self.version += 1;
+            if inserts_break || self.line_count() != previous_lines {
+                self.line_structure_version = self.version;
+            }
             self.document_version += 1;
 
             Self::map_tracked_selections(&mut self.tracked, |selection| {
@@ -2782,6 +2865,12 @@ impl TextBuffer {
         self.ensure_view(id);
         let view = self.views.get_mut(&id).unwrap();
         view.scroll = line.min(self.rope.len_lines().saturating_sub(1));
+    }
+
+    /// Keeps the requested first line instead of following the selection on the next layout.
+    pub fn scroll_view_to_line(&mut self, id: u64, line: usize) {
+        self.set_view_top_line(id, line);
+        self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::UserControlled;
     }
 
     pub fn scroll_view(&mut self, id: u64, horizontal: isize, vertical: isize) {
