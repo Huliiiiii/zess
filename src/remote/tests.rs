@@ -277,10 +277,13 @@ fn force_restarting_a_remote_session_accepts_only_a_y_or_n_keypress() -> Result<
         assert!(wake.wait(timeout));
         task.update(&mut page);
         let frame = page.frame(80, 24, None);
-        assert_eq!(frame.status, "Y/N · Esc/Ctrl-c cancel");
+        assert_eq!(frame.status, "[Y]/[N] · [Esc]/[Ctrl-c] cancel");
         assert!(frame.rows.windows(2).any(|rows| rows[0].spans[0].text
             == "Force restart remote session?"
             && rows[1].spans[0].text == "Session legacy-session"));
+        assert!(frame.rows.windows(2).any(|rows| rows[0].spans[0].text
+            == "[Y] disconnects terminals and discards unsaved changes."
+            && rows[1].spans[0].text == "[N] keeps this session."));
 
         for event in [
             Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),

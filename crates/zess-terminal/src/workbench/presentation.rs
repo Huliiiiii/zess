@@ -711,6 +711,21 @@ impl Workbench {
     }
 
     fn render_editor_overlay(&mut self, state: &SessionSnapshot, frame: &mut Frame) {
+        let confirmation = if let Some(question) = self.page_confirmation() {
+            Some((question, self.editor.prompt_error()))
+        } else {
+            super::host::confirmation(state)
+                .map(|prompt| (prompt.label.as_str(), prompt.error.as_deref()))
+        };
+        if let Some((question, warning)) = confirmation {
+            frame.status = crate::confirmation::render_confirmation(
+                frame,
+                self.editor.confirmation_keys(),
+                question,
+                warning,
+            );
+            return;
+        }
         if !self.editor.prompt_active() && !self.editor.help_focused() {
             if let Some(prompt) = self.pending_text_object(state) {
                 if render_key_hints(
@@ -737,9 +752,6 @@ impl Workbench {
         let keys = self.key_context(state);
         self.editor
             .render(frame, &keys.context(self.command_buffer_kind(state)));
-        if self.confirming_page_action() {
-            frame.cursor = None;
-        }
     }
 
     pub(super) fn mouse_text(

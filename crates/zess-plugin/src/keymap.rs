@@ -411,6 +411,12 @@ impl Keymap {
             .iter()
             .map(|mapping| (mapping.scope, mapping.mode))
     }
+
+    pub fn has_mappings(&self, scope: &str) -> bool {
+        self.identities
+            .scope(scope)
+            .is_some_and(|id| self.bindings.iter().any(|mapping| mapping.scope == id))
+    }
 }
 
 struct CompiledContext {

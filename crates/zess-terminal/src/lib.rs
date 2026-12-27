@@ -32,6 +32,7 @@ mod clipboard;
 mod clipboard_actions;
 mod clipboard_helper;
 mod clipboard_write;
+mod confirmation;
 mod connection;
 mod documents;
 mod editor;

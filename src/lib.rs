@@ -95,7 +95,7 @@ fn confirm_replacement(
     };
     context
         .confirm(format!(
-            "Force restart {location} session?\nSession {label}\nWorkspace {}\nThe session uses protocol {}. {state}\nY disconnects terminals and discards unsaved changes.\nN keeps this session.\nTo open another, run `zess session new NAME` in the workspace on the server.",
+            "Force restart {location} session?\nSession {label}\nWorkspace {}\nThe session uses protocol {}. {state}\n[Y] disconnects terminals and discards unsaved changes.\n[N] keeps this session.\nTo open another, run `zess session new NAME` in the workspace on the server.",
             session.workspace, session.protocol_version,
         ))
         .map_err(ConnectionError::non_retryable)

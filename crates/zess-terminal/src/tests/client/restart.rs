@@ -2,9 +2,10 @@ use super::*;
 use crate::{
     client_connection::AttachRequest,
     client_detach::{ClientDetach, LeaveTarget, PendingRestart},
+    editor::ClientEditor,
 };
 use std::ops::ControlFlow;
-use zess_plugin::RestartTarget;
+use zess_plugin::{IdentityRegistry, RestartTarget};
 use zess_protocol::RestartPlan;
 
 struct RestartFactory(ScriptedFactory);
@@ -121,7 +122,7 @@ fn session_restart_waits_for_confirmation_workspace_save_and_server_exit() {
         None
     });
     let mut events = VecDeque::from(command("restart-session"));
-    events.extend([None, key(KeyCode::Char('y')), None, None, None]);
+    events.extend([None, key(KeyCode::Enter), None, None, None]);
     let restart = interact([stream], events).unwrap();
     assert!(
         matches!(restart, Restart::Session { plan: RestartPlan::Session { workspace, .. }, .. } if workspace == std::path::Path::new("/project"))
@@ -154,12 +155,12 @@ fn cancelled_and_denied_session_restarts_leave_the_client_available_for_commands
         _ => None,
     });
     let mut events = VecDeque::new();
-    for answer in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Char('y')] {
+    for answer in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Enter] {
         events.extend(command("restart-session"));
-        events.extend([key(answer), None, None]);
+        events.extend([None, key(answer), None, None]);
     }
     events.extend(command("restart-session extra"));
-    events.extend([key(KeyCode::Char('y')), None, None]);
+    events.extend([None, key(KeyCode::Enter), None, None]);
     events.extend(command("restart-client"));
     events.extend([None, None]);
     assert!(matches!(
@@ -175,6 +176,55 @@ fn cancelled_and_denied_session_restarts_leave_the_client_available_for_commands
         })
         .collect::<Vec<_>>();
     assert_eq!(targets, [RestartTarget::Session, RestartTarget::Client]);
+}
+
+#[test]
+fn queued_enter_repeat_modified_enter_and_y_cannot_restart_the_session() {
+    let mut stream = ScriptedStream::new(
+        Arc::default(),
+        vec![(0, vec![attached(), restart_snapshot()])],
+        None,
+    );
+    let output = stream.output.clone();
+    stream.reply = Box::new(|message| match message {
+        ClientMessage::Restart { target, .. } => {
+            assert_eq!(target, RestartTarget::Client);
+            Some(ServerMessage::RestartReady {
+                plan: RestartPlan::Client,
+            })
+        }
+        _ => None,
+    });
+    let mut events = VecDeque::from(command("restart-session"));
+    events.extend([
+        Some(Event::Resize(54, 16)),
+        key(KeyCode::Enter),
+        None,
+        Some(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ))),
+        Some(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::CONTROL,
+        ))),
+        key(KeyCode::Char('y')),
+        key(KeyCode::Esc),
+    ]);
+    events.extend(command("restart-client"));
+    events.extend([None, None]);
+    assert!(matches!(
+        interact([stream], events),
+        Some(Restart::Client { .. })
+    ));
+    assert!(messages(&output).iter().any(|message| matches!(
+        message,
+        ClientMessage::Resize {
+            width: 54,
+            height: 16
+        }
+    )));
 }
 
 #[test]
@@ -218,16 +268,58 @@ fn requested_restart(target: RestartTarget) -> ClientDetach {
 }
 
 #[test]
+fn replay_cancels_a_pending_session_restart_and_returns_the_key_to_the_editor() {
+    let mut detach = requested_restart(RestartTarget::Session);
+    let enter = ReceivedInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(restart_bindings(), IdentityRegistry::default());
+    assert!(!detach.handle_restart_input(&enter, true, &editor));
+    assert!(!detach.requested());
+}
+
+#[test]
+fn changing_the_restart_confirmation_key_keeps_escape_available_during_sync() {
+    let mut detach = requested_restart(RestartTarget::Session);
+    let mut registry = session_menu_registry();
+    registry
+        .keymap
+        .map("confirmation", "prompt", vec!["Enter".into()], None);
+    registry.binding("confirmation", "prompt", &["y"], "prompt.submit");
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog(), IdentityRegistry::default());
+    let mut frame = Frame {
+        width: 120,
+        height: 24,
+        ..Frame::default()
+    };
+    let notice = detach.render_restart_notice(&mut frame, &editor).unwrap();
+    assert_eq!(
+        notice.message,
+        "Restart this session?  [y] Confirm  [n]/[Esc] Cancel  Resets open documents, layout and undo history."
+    );
+
+    let press = |code| ReceivedInput::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    assert!(detach.handle_restart_input(&press(KeyCode::Enter), false, &editor));
+    assert!(!detach.leaving());
+    assert!(detach.handle_restart_input(&press(KeyCode::Char('y')), false, &editor));
+    assert!(detach.leaving());
+    assert!(detach.handle_restart_input(&press(KeyCode::Esc), false, &editor));
+    assert!(!detach.requested());
+}
+
+#[test]
 fn session_restart_shows_the_reset_warning_and_both_choices_on_narrow_and_wide_terminals() {
     let detach = requested_restart(RestartTarget::Session);
-    for (width, height) in [(54, 16), (100, 24)] {
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(restart_bindings(), IdentityRegistry::default());
+    for (width, height) in [(54, 16), (100, 24), (120, 24)] {
         let mut frame = Frame {
             width,
             height,
             rows: vec![FrameRow::default(); usize::from(height - 1)],
             ..Default::default()
         };
-        let notice = detach.render_restart_notice(&mut frame);
+        let notice = detach.render_restart_notice(&mut frame, &editor);
         let mut output = Vec::new();
         render(
             &mut output,
@@ -246,8 +338,8 @@ fn session_restart_shows_the_reset_warning_and_both_choices_on_narrow_and_wide_t
         for text in [
             "Restart this session?",
             "Resets open documents, layout and undo history.",
-            "y Confirm",
-            "n/Esc Cancel",
+            "[Enter] Confirm",
+            "[n]/[Esc] Cancel",
         ] {
             assert!(visible.contains(text), "{width}x{height}: {visible:?}");
         }

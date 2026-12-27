@@ -10,6 +10,25 @@ mod pointer;
 mod rendering;
 mod stack;
 
+pub(super) fn confirmation_registry(confirm: &str) -> zess_plugin::Registry<()> {
+    use zess_plugin::{CommandImplementation, CommandScope, PluginRegistrar, Registry};
+
+    let mut registry = Registry::default();
+    for name in ["prompt.submit", "prompt.cancel"] {
+        registry.register_action(
+            name,
+            name,
+            CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
+    }
+    registry.binding("global", "prompt", &["Enter"], "prompt.submit");
+    registry.binding("confirmation", "prompt", &[confirm], "prompt.submit");
+    registry.binding("confirmation", "prompt", &["n"], "prompt.cancel");
+    registry.binding("confirmation", "prompt", &["Esc"], "prompt.cancel");
+    registry
+}
+
 #[test]
 fn a_counted_jump_back_leaves_forward_jumps_one_step_apart() {
     let mut terminal = fixtures::Terminal::document("one\ntwo\nthree\nfour");

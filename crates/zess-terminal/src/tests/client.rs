@@ -400,10 +400,18 @@ fn review_snapshot(revision: u64) -> ServerMessage {
     snapshot_with_bindings(revision, state, registry.binding_catalog())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MenuResponse {
+    Attach(String),
+    Confirm(String),
+    Cancel,
+    Submit(String),
+}
+
 #[derive(Default)]
 struct ScriptedSessionMenu {
     published: bool,
-    selected: Arc<Mutex<Vec<String>>>,
+    responses: Arc<Mutex<Vec<MenuResponse>>>,
 }
 
 impl SessionMenuLauncher for ScriptedSessionMenu {
@@ -454,11 +462,26 @@ impl SessionMenu for ScriptedSessionMenu {
         command: SessionMenuCommand<'_>,
         selected: Option<&str>,
     ) -> Result<SessionMenuAction> {
-        if matches!(command, SessionMenuCommand::Attach)
-            && let Some(selected) = selected
-        {
-            self.selected.lock().unwrap().push(selected.to_owned());
-        }
+        let response = match command {
+            SessionMenuCommand::Attach => MenuResponse::Attach(selected.unwrap().to_owned()),
+            SessionMenuCommand::Stop => {
+                return Ok(SessionMenuAction::Confirm {
+                    question: "Stop session?".into(),
+                    warning: None,
+                });
+            }
+            SessionMenuCommand::Create => {
+                return Ok(SessionMenuAction::Prompt {
+                    label: "Name".into(),
+                    text: String::new(),
+                });
+            }
+            SessionMenuCommand::Confirm => MenuResponse::Confirm(selected.unwrap().to_owned()),
+            SessionMenuCommand::Cancel => MenuResponse::Cancel,
+            SessionMenuCommand::Submit(text) => MenuResponse::Submit(text.to_owned()),
+            _ => return Ok(SessionMenuAction::Continue),
+        };
+        self.responses.lock().unwrap().push(response);
         Ok(SessionMenuAction::Continue)
     }
 }
@@ -487,6 +510,7 @@ fn session_menu_registry() -> Registry<()> {
         ("data.move-up", "data", "normal", "Up"),
         ("session.manager.attach", "session-manager", "normal", "a"),
         ("session.manager.create", "session-manager", "normal", "c"),
+        ("session.manager.stop", "session-manager", "normal", "d"),
     ] {
         registry.register_action(
             command,
@@ -496,6 +520,9 @@ fn session_menu_registry() -> Registry<()> {
         );
         registry.binding(scope, mode, &[key], command);
     }
+    registry.binding("confirmation", "prompt", &["Enter"], "prompt.submit");
+    registry.binding("confirmation", "prompt", &["n"], "prompt.cancel");
+    registry.binding("confirmation", "prompt", &["Esc"], "prompt.cancel");
     registry.register_command(
         "quit",
         "",
@@ -659,7 +686,7 @@ fn standalone_session_manager_uses_the_filtered_session_id_for_attach() {
     };
     terminal.phase.transport_ready.store(true, Ordering::SeqCst);
     let menu = ScriptedSessionMenu::default();
-    let selected = Arc::clone(&menu.selected);
+    let responses = Arc::clone(&menu.responses);
     let action = run_session_manager(
         Box::new(menu),
         &mut terminal,
@@ -670,7 +697,13 @@ fn standalone_session_manager_uses_the_filtered_session_id_for_attach() {
     )
     .unwrap();
     assert!(matches!(action, SessionMenuAction::Close));
-    assert_eq!(*selected.lock().unwrap(), ["alpha-id", "beta-id"]);
+    assert_eq!(
+        *responses.lock().unwrap(),
+        [
+            MenuResponse::Attach("alpha-id".into()),
+            MenuResponse::Attach("beta-id".into()),
+        ]
+    );
     let output = String::from_utf8_lossy(&terminal.output);
     for field in [
         "project",
@@ -685,6 +718,87 @@ fn standalone_session_manager_uses_the_filtered_session_id_for_attach() {
     }
     assert!(!output.contains("unsaved"));
     assert!(!output.contains("attached"));
+}
+
+#[test]
+fn standalone_session_confirmation_requires_a_fresh_key_and_preserves_name_input() {
+    let mut terminal = ScriptedTerminal {
+        phase: Arc::default(),
+        events: VecDeque::from([
+            key(KeyCode::End),
+            key(KeyCode::Char('d')),
+            key(KeyCode::Enter),
+            None,
+            key(KeyCode::Char('y')),
+            Some(Event::Paste("y\n".into())),
+            key(KeyCode::Char('n')),
+            key(KeyCode::Char('d')),
+            None,
+            key(KeyCode::Up),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('c')),
+            key(KeyCode::Char('y')),
+            key(KeyCode::Char('n')),
+            key(KeyCode::Enter),
+            key(KeyCode::Char(':')),
+            key(KeyCode::Char('q')),
+            key(KeyCode::Enter),
+        ]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    terminal.phase.transport_ready.store(true, Ordering::SeqCst);
+    let menu = ScriptedSessionMenu::default();
+    let responses = Arc::clone(&menu.responses);
+    run_session_manager(
+        Box::new(menu),
+        &mut terminal,
+        session_menu_registry().binding_catalog(),
+        &HashMap::default(),
+        false,
+        3,
+    )
+    .unwrap();
+    assert_eq!(
+        *responses.lock().unwrap(),
+        [
+            MenuResponse::Cancel,
+            MenuResponse::Confirm("beta-id".into()),
+            MenuResponse::Submit("yn".into()),
+        ]
+    );
+}
+
+#[test]
+fn an_open_session_confirmation_uses_the_current_workbench_bindings() {
+    let menu = ScriptedSessionMenu::default();
+    let responses = Arc::clone(&menu.responses);
+    let mut manager = session_menu::SessionManagerLayer::new(
+        Box::new(menu),
+        session_menu_registry().binding_catalog(),
+    );
+    manager.frame(80, 24, HashMap::default(), false, None);
+    let press = |code| ReceivedInput::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    manager
+        .event(press(KeyCode::Char('d')), 80, 24, 3, None)
+        .unwrap();
+
+    let mut registry = session_menu_registry();
+    registry.binding("confirmation", "prompt", &["Enter"], "prompt.cancel");
+    registry.binding("confirmation", "prompt", &["!"], "prompt.submit");
+    let mut catalog = registry.binding_catalog();
+    let keymap = catalog.bind_keymap(&zess_plugin::IdentityRegistry::default());
+    let keys = zess_plugin::ConfirmationKeys::resolve(&keymap, &catalog.commands).unwrap();
+    let frame = manager.frame(80, 24, HashMap::default(), false, Some(&keys));
+    assert!(frame.status.contains("[!] Confirm"));
+    manager
+        .event(press(KeyCode::Char('!')), 80, 24, 3, Some(&keys))
+        .unwrap();
+    assert_eq!(
+        *responses.lock().unwrap(),
+        [MenuResponse::Confirm("alpha-id".into())]
+    );
 }
 
 struct RefreshingMenu {
@@ -766,11 +880,17 @@ fn canceling_the_session_filter_restores_the_query_and_position_on_refreshed_row
     let mut clicks = ClickTracker::default();
     let mut event = |manager: &mut session_menu::SessionManagerLayer, event| {
         manager
-            .event(clicks.receive(event).unwrap(), width, height, 3)
+            .event(clicks.receive(event).unwrap(), width, height, 3, None)
             .unwrap();
     };
     let frame = |manager: &mut session_menu::SessionManagerLayer| {
-        manager.frame(width, height, std::collections::HashMap::default(), false)
+        manager.frame(
+            width,
+            height,
+            std::collections::HashMap::default(),
+            false,
+            None,
+        )
     };
 
     frame(&mut manager);

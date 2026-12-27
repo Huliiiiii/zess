@@ -10,13 +10,16 @@ use crossterm::event::{Event, KeyCode, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Case, Filter, Query};
-use zess_plugin::{BindingCatalog, CommandCount, KeyScopeId, ModeId};
+use zess_plugin::{
+    BindingCatalog, CommandCount, ConfirmationAction, ConfirmationKeys, KeyScopeId, ModeId,
+};
 use zess_protocol::SessionStatus;
 use zess_ui::{DisplayCell, DisplayRow, Frame, Span, TextStyle, fit_matches, fitting_prefix};
 
 use crate::{
     ClickTracker, ConnectionFactory, ConnectionPage, EVENT_POLL_INTERVAL, ReceivedInput,
     TerminalIo,
+    confirmation::{confirmation_action, drain_confirmation_input, render_confirmation},
     editor::{
         ClientEditor, ClientInput, KeyContext, PromptEvent,
         filter::{FilterExit, FilterTarget},
@@ -163,6 +166,7 @@ pub enum SessionMenuCommand<'a> {
     Restart,
     Refresh,
     Submit(&'a str),
+    Confirm,
     Cancel,
 }
 
@@ -173,7 +177,10 @@ pub enum SessionMenuAction {
     Prompt {
         label: String,
         text: String,
-        confirm: bool,
+    },
+    Confirm {
+        question: String,
+        warning: Option<String>,
     },
 }
 
@@ -330,7 +337,11 @@ impl FilterTarget for SessionList {
 
 enum Prompt {
     Filter,
-    Operation { confirm: bool },
+    Operation,
+    Confirm {
+        question: String,
+        warning: Option<String>,
+    },
 }
 
 pub(super) struct SessionManagerLayer {
@@ -435,12 +446,17 @@ impl SessionManagerLayer {
         status
     }
 
+    pub(super) const fn confirming(&self) -> bool {
+        matches!(self.prompt, Some(Prompt::Confirm { .. }))
+    }
+
     pub(super) fn frame(
         &mut self,
         width: u16,
         height: u16,
         styles: HashMap<String, TextStyle>,
         mouse: bool,
+        keys: Option<&ConfirmationKeys>,
     ) -> Frame {
         self.list
             .pages
@@ -478,7 +494,10 @@ impl SessionManagerLayer {
                 hint_group: None,
             },
         );
-        if let Some(page) = self.menu.connection_prompt() {
+        if let Some(Prompt::Confirm { question, warning }) = &self.prompt {
+            let keys = keys.unwrap_or_else(|| self.editor.confirmation_keys());
+            frame.status = render_confirmation(&mut frame, keys, question, warning.as_deref());
+        } else if let Some(page) = self.menu.connection_prompt() {
             frame = page.frame(width, height, Some(&frame));
             frame.mouse_enabled = false;
         }
@@ -486,19 +505,18 @@ impl SessionManagerLayer {
     }
 
     fn menu_command(&mut self, command: SessionMenuCommand<'_>) -> Result<SessionMenuAction> {
-        let action = self.menu.command(command, self.list.pages.primary_item())?;
-        if let SessionMenuAction::Prompt {
-            label,
-            text,
-            confirm,
-        } = action
-        {
-            self.prompt = Some(Prompt::Operation { confirm });
-            self.editor
-                .open_prompt(label, text, &["global".into()], None);
-            return Ok(SessionMenuAction::Continue);
+        match self.menu.command(command, self.list.pages.primary_item())? {
+            SessionMenuAction::Prompt { label, text } => {
+                self.prompt = Some(Prompt::Operation);
+                self.editor
+                    .open_prompt(label, text, &["global".into()], None);
+            }
+            SessionMenuAction::Confirm { question, warning } => {
+                self.prompt = Some(Prompt::Confirm { question, warning });
+            }
+            action => return Ok(action),
         }
-        Ok(action)
+        Ok(SessionMenuAction::Continue)
     }
 
     fn prompt_event(&mut self, event: PromptEvent) -> Result<SessionMenuAction> {
@@ -508,7 +526,7 @@ impl SessionManagerLayer {
                     self.prompt = None;
                 }
             }
-            Some(Prompt::Operation { .. }) => {
+            Some(Prompt::Operation) => {
                 let command = match event {
                     PromptEvent::Changed => return Ok(SessionMenuAction::Continue),
                     PromptEvent::Submit => self.editor.prompt_text().to_owned(),
@@ -522,7 +540,7 @@ impl SessionManagerLayer {
                 self.editor.reset_input();
                 return self.menu_command(SessionMenuCommand::Submit(&command));
             }
-            None => {}
+            Some(Prompt::Confirm { .. }) | None => {}
         }
         Ok(SessionMenuAction::Continue)
     }
@@ -564,7 +582,21 @@ impl SessionManagerLayer {
         width: u16,
         height: u16,
         scroll_lines: usize,
+        keys: Option<&ConfirmationKeys>,
     ) -> Result<SessionMenuAction> {
+        if self.confirming() {
+            let ReceivedInput::Key(key) = event else {
+                return Ok(SessionMenuAction::Continue);
+            };
+            let keys = keys.unwrap_or_else(|| self.editor.confirmation_keys());
+            let command = match confirmation_action(keys, key) {
+                Some(ConfirmationAction::Confirm) => SessionMenuCommand::Confirm,
+                Some(ConfirmationAction::Cancel) => SessionMenuCommand::Cancel,
+                None => return Ok(SessionMenuAction::Continue),
+            };
+            self.prompt = None;
+            return self.menu_command(command);
+        }
         if let Some(page) = self.menu.connection_prompt() {
             match event {
                 ReceivedInput::Key(key)
@@ -589,19 +621,6 @@ impl SessionManagerLayer {
                 let Some(key) = encode_key(key) else {
                     return Ok(SessionMenuAction::Continue);
                 };
-                if self.editor.external_prompt()
-                    && matches!(self.prompt, Some(Prompt::Operation { confirm: true }))
-                {
-                    match key.as_str() {
-                        "y" => {
-                            self.prompt = None;
-                            self.editor.reset_input();
-                            return self.menu_command(SessionMenuCommand::Submit("y"));
-                        }
-                        "n" => return self.prompt_event(PromptEvent::Cancel),
-                        _ => {}
-                    }
-                }
                 if !self.editor.prompt_active()
                     && !self.editor.help_focused()
                     && self.list.pages.feed_key(&key)
@@ -664,7 +683,7 @@ pub fn run_session_manager(
     let mut notice = None;
     loop {
         let (width, height) = terminal.size()?;
-        let frame = layer.frame(width, height, styles.clone(), mouse);
+        let frame = layer.frame(width, height, styles.clone(), mouse, None);
         terminal.set_mouse_capture(frame.mouse_enabled)?;
         if previous.as_ref() != Some(&frame) || notice.is_some() {
             render(
@@ -689,10 +708,14 @@ pub fn run_session_manager(
         let Some(event) = clicks.receive(event) else {
             continue;
         };
-        match layer.event(event, width, height, scroll_lines) {
+        let confirming = layer.confirming();
+        match layer.event(event, width, height, scroll_lines, None) {
             Ok(SessionMenuAction::Continue) => {}
             Ok(action) => return Ok(action),
             Err(error) => notice = Some(SessionStatus::from_error(&error)),
+        }
+        if !confirming && layer.confirming() {
+            drain_confirmation_input(terminal)?;
         }
     }
 }

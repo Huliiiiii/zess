@@ -15,6 +15,9 @@ pub use keymap::{KeyResolution, KeyState, Keymap, ResolvedBinding};
 mod bindings;
 pub use bindings::{BindingCatalog, BindingCommand, FILTER_LIST_KEY_SCOPE, ITEM_FILTER_MODE};
 
+mod confirmation;
+pub use confirmation::{CONFIRMATION_KEY_SCOPE, ConfirmationAction, ConfirmationKeys};
+
 mod registry;
 pub use registry::{BufferBackend, ModeRegistration, Registry, merge_options};
 

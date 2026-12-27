@@ -20,6 +20,7 @@ register-key-scope "preview-source" "Preview source"
 register-key-scope "preview-rows" "Preview rows"
 register-key-scope "help" "Help"
 register-key-scope "minibuffer" "Prompt"
+register-key-scope "confirmation" "Confirmation"
 register-key-scope "session-manager" "Session Manager"
 register-key-scope "stack-manager" "Stack Manager"
 
@@ -283,6 +284,10 @@ configure
     "q" "help.close"
     "Esc" "help.close"
     "p" "help.pin"
+  keys confirmation prompt
+    "Enter" "prompt.submit"
+    "n" "prompt.cancel"
+    "Esc" "prompt.cancel"
   keys minibuffer prompt
     "Enter" "prompt.submit"
     "Esc" "prompt.cancel"

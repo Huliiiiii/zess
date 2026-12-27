@@ -496,16 +496,17 @@ struct Prompt {
 }
 
 impl Prompt {
-    fn insert_text(&mut self, value: &str) {
-        if matches!(
+    const fn is_confirmation(&self) -> bool {
+        matches!(
             self.kind,
             PromptKind::MiniBuffer {
                 confirmation: Some(_),
                 ..
             }
-        ) {
-            return;
-        }
+        )
+    }
+
+    fn insert_text(&mut self, value: &str) {
         let single_line;
         let value = if value.contains(['\r', '\n']) {
             single_line = value.replace("\r\n", "\n").replace(['\r', '\n'], " ");
@@ -2051,6 +2052,12 @@ impl Session {
             .as_ref()
             .filter(|prompt| prompt.target.view == id)
         {
+            if prompt.is_confirmation() {
+                let scope = self
+                    .identities
+                    .intern_scope(zess_plugin::CONFIRMATION_KEY_SCOPE);
+                return (smallvec![scope], ModeId::PROMPT);
+            }
             let mut scopes = smallvec![self.identities.intern_scope("global")];
             match &prompt.kind {
                 PromptKind::MiniBuffer { key_scope, .. } => {
@@ -2505,6 +2512,9 @@ impl Session {
 
     fn prompt_input(&mut self, key: &str) -> Result<()> {
         let prompt = self.client_state.prompt.as_mut().unwrap();
+        if prompt.is_confirmation() {
+            return Ok(());
+        }
         let value = if key == "space" { " " } else { key };
         if value.chars().count() == 1 && !value.contains(['\n', '\r']) {
             prompt.insert_text(value);
@@ -2667,6 +2677,11 @@ impl Session {
     fn prompt_command(&mut self, command: PromptCommand, argument: &Value) -> Result<()> {
         if matches!(command, PromptCommand::Cancel) {
             return self.cancel_prompt_with(Self::cancel_prompt_from_input);
+        }
+        if !matches!(command, PromptCommand::Submit)
+            && self.active_prompt().is_some_and(Prompt::is_confirmation)
+        {
+            return Ok(());
         }
         if matches!(command, PromptCommand::InsertText) {
             let text = argument

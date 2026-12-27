@@ -11,7 +11,9 @@ use crate::{
     ClickTracker, ClientConnection, ClientUiState, Clipboard, ConnectionFactory, ConnectionPage,
     ReceivedInput, RemoteStateCache, SessionMenu, SessionMenuAction, SessionMenuLauncher,
     TerminalIo,
-    client_detach::LeaveTarget,
+    client_detach::{ClientDetach, LeaveTarget},
+    confirmation::{confirmation_key, drain_confirmation_input},
+    editor::ClientEditor,
     encode_key, session_menu,
     terminal_frame::{PresentedFrame, render},
     workbench,
@@ -45,6 +47,7 @@ pub(super) struct ClientScreen {
     menu: Option<EmbeddedSessionMenu>,
     clicks: ClickTracker,
     show_initial_progress: bool,
+    confirmation_visible: bool,
 }
 
 impl ClientScreen {
@@ -83,6 +86,7 @@ impl ClientScreen {
             menu: None,
             clicks: ClickTracker::default(),
             show_initial_progress,
+            confirmation_visible: false,
         })
     }
 
@@ -102,6 +106,45 @@ impl ClientScreen {
 
     pub(super) const fn session_menu_active(&self) -> bool {
         self.menu.is_some()
+    }
+
+    fn confirming(&self, session: &ClientSession<impl Clipboard>, editing: bool) -> bool {
+        if let Some(menu) = &self.menu {
+            return menu.layer.confirming();
+        }
+        editing
+            && (matches!(session.detach, ClientDetach::Confirming(_))
+                || session
+                    .remote
+                    .as_ref()
+                    .is_some_and(|remote| session.workbench.confirmation_active(&remote.state)))
+    }
+
+    pub(super) fn prepare_confirmation(
+        &mut self,
+        terminal: &mut impl TerminalIo,
+        editing: bool,
+        connection: &mut ClientConnection,
+        session: &mut ClientSession<impl Clipboard>,
+        ui: &mut ClientUiState,
+    ) -> Result<()> {
+        let confirming = self.confirming(session, editing);
+        if confirming && !self.confirmation_visible {
+            // Typeahead belongs to the previous screen. Preserve focus and size changes.
+            for event in drain_confirmation_input(terminal)? {
+                self.dispatch(
+                    InputEvent::Terminal(event),
+                    terminal,
+                    editing,
+                    connection,
+                    session,
+                    ui,
+                )?;
+            }
+            ui.dirty = true;
+        }
+        self.confirmation_visible = confirming;
+        Ok(())
     }
 
     pub(super) fn open_session_menu(
@@ -153,8 +196,8 @@ impl ClientScreen {
                 terminal,
                 &remote.state,
                 (width, height),
-                ui.notice(&remote.state.status),
-                ui.dirty,
+                ui,
+                &session.workbench.editor,
                 &mut self.presented,
             )?;
             ui.dirty = false;
@@ -162,8 +205,9 @@ impl ClientScreen {
             if editing {
                 let state = &session.remote.as_ref().unwrap().state;
                 let frame = session.workbench.render(state, width, height)?;
-                let unobstructed =
-                    ui.notice(&state.status).is_none() && !session.detach.requested();
+                let unobstructed = ui.notice(&state.status).is_none()
+                    && !session.detach.requested()
+                    && !session.workbench.confirmation_active(state);
                 if unobstructed
                     && let Some(pane) = session.workbench.pending_fullscreen_document(state)
                     && self.workspace_frame.can_retain(pane)
@@ -194,28 +238,7 @@ impl ClientScreen {
                 .unwrap_or((self.frame.width, self.frame.height));
             self.show_initial_progress |= self.page.awaiting_input();
             if editing {
-                let status = &session.remote.as_ref().unwrap().state.status;
-                let waiting = session.code_actions.notice();
-                let restart = session.detach.render_restart_notice(&mut self.frame);
-                let notice = restart
-                    .as_ref()
-                    .or_else(|| ui.notice(status))
-                    .or(waiting.as_ref())
-                    .filter(|notice| {
-                        !notice.errors.is_empty()
-                            || session.detach.requested()
-                            || (!session.workbench.editor.external_prompt()
-                                && (session.synchronized(connection)
-                                    || !session.workbench.editor.prompt_active()))
-                    });
-                render(
-                    terminal.writer(),
-                    &self.frame,
-                    width,
-                    height,
-                    notice,
-                    &mut self.presented,
-                )?;
+                self.render_workspace(terminal, (width, height), connection, session, ui)?;
             } else if self.show_initial_progress
                 || session.remote.is_some()
                 || matches!(connection, ClientConnection::Failed { .. })
@@ -235,6 +258,45 @@ impl ClientScreen {
             ui.dirty = false;
         }
         Ok(())
+    }
+
+    fn render_workspace(
+        &mut self,
+        terminal: &mut impl TerminalIo,
+        (width, height): (u16, u16),
+        connection: &ClientConnection,
+        session: &ClientSession<impl Clipboard>,
+        ui: &ClientUiState,
+    ) -> Result<()> {
+        let state = &session.remote.as_ref().unwrap().state;
+        let waiting = session.code_actions.notice();
+        let restart = session
+            .detach
+            .render_restart_notice(&mut self.frame, &session.workbench.editor);
+        let notice = restart
+            .as_ref()
+            .or_else(|| ui.notice(&state.status))
+            .or(waiting.as_ref())
+            .filter(|notice| {
+                if session.detach.requested() {
+                    return true;
+                }
+                if session.workbench.confirmation_active(state) {
+                    return false;
+                }
+                !notice.errors.is_empty()
+                    || (!session.workbench.editor.external_prompt()
+                        && (session.synchronized(connection)
+                            || !session.workbench.editor.prompt_active()))
+            });
+        render(
+            terminal.writer(),
+            &self.frame,
+            width,
+            height,
+            notice,
+            &mut self.presented,
+        )
     }
 
     fn connection_frame(
@@ -308,15 +370,26 @@ impl ClientScreen {
         if matches!(event, ReceivedInput::Mouse(_)) && !terminal.mouse_capture() {
             return Ok(InputOutcome::Continue);
         }
-        if self.menu.is_some() && !matches!(event, ReceivedInput::Resize(..)) {
-            self.dispatch_menu(event, session, ui);
-            return Ok(InputOutcome::Continue);
+        if !matches!(event, ReceivedInput::Resize(..)) {
+            if let Some(menu) = &self.menu {
+                if !replay || !menu.layer.confirming() {
+                    self.dispatch_menu(event, session, ui);
+                }
+                return Ok(InputOutcome::Continue);
+            }
+            if editing
+                && session
+                    .detach
+                    .handle_restart_input(&event, replay, &session.workbench.editor)
+            {
+                ui.dirty = true;
+                return Ok(InputOutcome::Continue);
+            }
+            if replay && self.confirming(session, editing) {
+                return Ok(InputOutcome::Continue);
+            }
         }
         let synchronized = session.synchronized(connection);
-        if editing && session.detach.handle_restart_input(&event, replay) {
-            ui.dirty = true;
-            return Ok(InputOutcome::Continue);
-        }
         // Deferred input was received before the workspace edit reported its result.
         if !replay && synchronized && event.is_key_or_paste() {
             ui.dismiss_notice(session.remote.as_ref());
@@ -335,17 +408,8 @@ impl ClientScreen {
             return Ok(InputOutcome::Continue);
         };
         if let ReceivedInput::Resize(new_width, new_height) = event {
-            self.presented = None;
-            self.workspace_frame = WorkspaceFrame::Hidden;
-            self.size = (new_width, new_height);
-            session.workbench.resize_pages(new_width, new_height);
+            self.resize(new_width, new_height, session, connection)?;
             ui.dirty = true;
-            if let Some(active) = connection.attached_mut() {
-                active.send(&ClientMessage::Resize {
-                    width: new_width,
-                    height: new_height,
-                })?;
-            }
             return Ok(InputOutcome::Continue);
         }
         if matches!(self.workspace_frame, WorkspaceFrame::Retained(_)) {
@@ -365,6 +429,23 @@ impl ClientScreen {
             return Ok(InputOutcome::Continue);
         }
         self.dispatch_workbench(event, synchronized, session, ui)
+    }
+
+    fn resize(
+        &mut self,
+        width: u16,
+        height: u16,
+        session: &mut ClientSession<impl Clipboard>,
+        connection: &mut ClientConnection,
+    ) -> Result<()> {
+        self.presented = None;
+        self.workspace_frame = WorkspaceFrame::Hidden;
+        self.size = (width, height);
+        session.workbench.resize_pages(width, height);
+        if let Some(active) = connection.attached_mut() {
+            active.send(&ClientMessage::Resize { width, height })?;
+        }
+        Ok(())
     }
 
     fn dispatch_connection(
@@ -413,8 +494,12 @@ impl ClientScreen {
             ui.dismiss_notice(Some(remote));
         }
         let scroll_lines = remote.state.editor_options.scroll_lines;
-        match menu.event(event, self.size, scroll_lines) {
-            Ok(SessionMenuAction::Continue | SessionMenuAction::Prompt { .. }) => {}
+        match menu.event(event, self.size, scroll_lines, &session.workbench.editor) {
+            Ok(
+                SessionMenuAction::Continue
+                | SessionMenuAction::Prompt { .. }
+                | SessionMenuAction::Confirm { .. },
+            ) => {}
             Ok(SessionMenuAction::Close) => self.menu = None,
             Ok(SessionMenuAction::Switch(factory)) => {
                 let notice = match session.detach.request(
@@ -448,6 +533,16 @@ impl ClientScreen {
             .as_ref()
             .expect("the workbench receives input once a session snapshot is available")
             .state;
+        if session.workbench.confirmation_active(state) {
+            let ReceivedInput::Key(key) = event else {
+                return Ok(InputOutcome::Continue);
+            };
+            let Some(key) = confirmation_key(key) else {
+                return Ok(InputOutcome::Continue);
+            };
+            let result = session.workbench.key(&key, state, width);
+            return session.accept_input(result, synchronized, ui);
+        }
         let result = match event {
             ReceivedInput::Key(key) => {
                 if key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -569,8 +664,8 @@ impl EmbeddedSessionMenu {
         terminal: &mut impl TerminalIo,
         state: &zess_protocol::SessionSnapshot,
         (width, height): (u16, u16),
-        notice: Option<&SessionStatus>,
-        dirty: bool,
+        ui: &ClientUiState,
+        editor: &ClientEditor,
         presented: &mut Option<PresentedFrame>,
     ) -> Result<()> {
         let frame = self.layer.frame(
@@ -578,9 +673,13 @@ impl EmbeddedSessionMenu {
             height,
             state.styles.clone(),
             state.editor_options.mouse,
+            self.layer.confirming().then(|| editor.confirmation_keys()),
         );
         terminal.set_mouse_capture(frame.mouse_enabled)?;
-        if dirty || self.presented.as_ref() != Some(&frame) {
+        if ui.dirty || self.presented.as_ref() != Some(&frame) {
+            let notice = ui
+                .notice(&state.status)
+                .filter(|_| !self.layer.confirming());
             render(terminal.writer(), &frame, width, height, notice, presented)?;
             self.presented = Some(frame);
         }
@@ -592,8 +691,15 @@ impl EmbeddedSessionMenu {
         event: ReceivedInput,
         (width, height): (u16, u16),
         scroll_lines: usize,
+        editor: &ClientEditor,
     ) -> Result<SessionMenuAction> {
-        let action = self.layer.event(event, width, height, scroll_lines);
+        let action = self.layer.event(
+            event,
+            width,
+            height,
+            scroll_lines,
+            self.layer.confirming().then(|| editor.confirmation_keys()),
+        );
         self.presented = None;
         action
     }

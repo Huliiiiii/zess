@@ -1,6 +1,69 @@
 use super::*;
 
 #[test]
+fn invalid_confirmation_reload_preserves_the_configured_keys_and_hints() {
+    use zess_plugin::{ConfirmationAction, ConfirmationKeys};
+
+    let fixture = Fixture::new();
+    let config = fixture.write("init.w", "");
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
+    let bindings = |session: &Session| {
+        let mut catalog = session.binding_catalog();
+        let keymap = catalog.bind_keymap(&session.identities);
+        ConfirmationKeys::resolve(&keymap, &catalog.commands).unwrap()
+    };
+    let defaults = bindings(&session);
+    assert_eq!(
+        defaults.choices(),
+        [
+            ("[Enter]".into(), "Confirm"),
+            ("[n]/[Esc]".into(), "Cancel")
+        ]
+    );
+    assert_eq!(defaults.action("y"), None);
+
+    fs::write(
+        &config,
+        r#"configure
+  aliases
+    accept "prompt.submit"
+  keys confirmation prompt
+    "Enter" #f
+    "y" "accept"
+    "space" "prompt.submit"
+    "n" #f
+    "A-space" "prompt.cancel"
+"#,
+    )
+    .unwrap();
+    session.command("config-reload").unwrap();
+    let check_keys = |keys: ConfirmationKeys| {
+        assert_eq!(
+            keys.choices(),
+            [
+                ("[space]/[y]".into(), "Confirm"),
+                ("[A-space]/[Esc]".into(), "Cancel")
+            ]
+        );
+        assert_eq!(keys.action("Enter"), None);
+        assert_eq!(keys.action("n"), None);
+        assert_eq!(keys.action("y"), Some(ConfirmationAction::Confirm));
+        assert_eq!(keys.action(" "), Some(ConfirmationAction::Confirm));
+        assert_eq!(keys.action("A- "), Some(ConfirmationAction::Cancel));
+        assert_eq!(keys.action("Esc"), Some(ConfirmationAction::Cancel));
+    };
+    check_keys(bindings(&session));
+
+    fs::write(
+        &config,
+        "configure\n  keys confirmation prompt\n    \"Enter\" #f\n",
+    )
+    .unwrap();
+    assert!(session.command("config-reload").is_err());
+    check_keys(bindings(&session));
+}
+
+#[test]
 fn git_repository_keys_and_hints_are_local_to_the_sidebar_and_project_diff() {
     use zess_plugin::{BindingCommand, command_menu::binding_entries};
 

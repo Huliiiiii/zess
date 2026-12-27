@@ -169,9 +169,7 @@ fn reconnecting_clears_the_minibuffer_for_a_cancelled_discard() {
     let origin = workbench.pages.subscription().unwrap();
     let mut update = publication(origin, 0, &["note.txt"]);
     update.output.requests.push(HostRequest::MiniBuffer {
-        purpose:
-            "Discard file changes (restore from index): \"note.txt\" · Enter confirm · Esc cancel"
-                .into(),
+        purpose: "Discard file changes (restore from index): \"note.txt\"".into(),
         text: String::new(),
         mode: zess_plugin::MiniBufferMode::Text,
         key_scope: None,
@@ -362,19 +360,7 @@ fn an_explicit_preview_command_can_focus_its_page_while_the_target_stays_current
 fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
     let state = state();
     let mut workbench = Workbench::default();
-    let mut registry = Registry::<()>::default();
-    registry.register_action(
-        "prompt.submit",
-        "Submit prompt",
-        zess_plugin::CommandScope::Workspace,
-        CommandImplementation::Native,
-    );
-    registry.keymap.map(
-        "global",
-        "prompt",
-        vec!["Enter".into()],
-        Some("prompt.submit".into()),
-    );
+    let registry = crate::workbench::tests::confirmation_registry("v");
     workbench.set_catalog(registry.binding_catalog());
     workbench.resize_pages(80, 24);
     workbench.pages.open("review", json!({}));
@@ -383,8 +369,7 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
         .apply_resource(publication(origin, 0, &["current file"]), &state)
         .unwrap();
 
-    let purpose =
-        "Discard file changes (restore from index): \"current file\" · Enter confirm · Esc cancel";
+    let purpose = "Discard file changes (restore from index): \"current file\"";
     let mut confirmation = publication(origin, 0, &["old file"]);
     confirmation.output.requests = vec![
         HostRequest::Preview {
@@ -410,10 +395,14 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
     assert!(!output(&frame).contains("old file"));
     assert!(!output(&frame).contains("old preview"));
     assert_eq!(workbench.pages.scope(), Some("review"));
-    assert_eq!(frame.prompt, purpose);
+    assert_eq!(
+        frame.status,
+        format!("{purpose}  [v] Confirm  [n]/[Esc] Cancel")
+    );
     assert!(frame.cursor.is_none());
     assert!(workbench.paste("no", &state).unwrap().is_empty());
-    let effects = workbench.key("Enter", &state, 100).unwrap();
+    assert!(workbench.key("Enter", &state, 100).unwrap().is_empty());
+    let effects = workbench.key("v", &state, 100).unwrap();
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::Command(CommandAction::PagePrompt {
@@ -422,6 +411,17 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
             && token == "client:1"
             && input.selection.primary.as_deref() == Some("current file")
     )));
+
+    let error = zess_error::ErrorReport::message("Git status changed");
+    let expected = format!("{purpose}{}", error.message);
+    workbench.page_prompt_result(
+        origin,
+        purpose,
+        &zess_protocol::CommandOutcome::Failed { error },
+    );
+    let frame = workbench.render(&state, 40, 12).unwrap();
+    assert!(output(&frame).ends_with(&expected));
+    assert_eq!(frame.status, "[v] Confirm  [n]/[Esc] Cancel");
 }
 
 #[test]

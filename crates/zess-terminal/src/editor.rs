@@ -12,7 +12,8 @@ use zess_plugin::command_menu::{
     complete_command, render_key_hints,
 };
 use zess_plugin::{
-    CommandInvocation, GitLayoutOptions, IdentityRegistry, KeyScopeId, ModeId, Placement,
+    CONFIRMATION_KEY_SCOPE, CommandInvocation, ConfirmationKeys, GitLayoutOptions,
+    IdentityRegistry, KeyScopeId, ModeId, Placement,
 };
 use zess_protocol::bindings::{
     BindingCatalog, BindingCommand, CommandContext, CommandInfo, CommandSurface, HostRequest,
@@ -393,6 +394,7 @@ impl Prompt {
 }
 
 struct Bindings {
+    confirmation: Option<ConfirmationKeys>,
     manager_placement: Placement,
     git_options: GitLayoutOptions,
     catalog: BindingCatalog,
@@ -565,6 +567,10 @@ impl ClientEditor {
         identities: IdentityRegistry,
     ) {
         let keymap = catalog.bind_keymap(&identities);
+        let confirmation = keymap.has_mappings(CONFIRMATION_KEY_SCOPE).then(|| {
+            ConfirmationKeys::resolve(&keymap, &catalog.commands)
+                .expect("the session validates confirmation keys before publishing bindings")
+        });
         self.identities = identities;
         if let Some(help) = &mut self.help {
             help.page.refresh(&catalog, &keymap);
@@ -583,6 +589,7 @@ impl ClientEditor {
             .expect("the session validates Git layout options before publishing bindings")
             .unwrap_or_default();
         self.bindings = Some(Bindings {
+            confirmation,
             manager_placement,
             git_options,
             catalog,
@@ -593,6 +600,13 @@ impl ClientEditor {
         if let Some(prompt) = &mut self.prompt {
             prompt.completion = None;
         }
+    }
+
+    pub(super) fn confirmation_keys(&self) -> &ConfirmationKeys {
+        self.bindings
+            .as_ref()
+            .and_then(|bindings| bindings.confirmation.as_ref())
+            .expect("interactive confirmations require the session's confirmation bindings")
     }
 
     pub(super) fn manager_placement(&self) -> Placement {
@@ -805,6 +819,10 @@ impl ClientEditor {
             PromptKind::Picker(picker) => Some(picker.kind),
             PromptKind::Command => None,
         }
+    }
+
+    pub(super) fn prompt_error(&self) -> Option<&str> {
+        self.prompt.as_ref()?.error.as_deref()
     }
 
     pub(super) fn set_prompt_error(&mut self, message: String) {

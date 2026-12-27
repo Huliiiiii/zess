@@ -127,20 +127,54 @@ fn discard_confirmation_can_be_cancelled_before_restoring_the_staged_copy() {
     open_git_sidebar(&mut session);
     settle(&mut session);
     let source = session.client_state.focus;
-    session.dispatch(source, "discard", Value::Null).unwrap();
-    let prompt =
-        "Discard file changes (restore from index): \"note.txt\" · Enter confirm · Esc cancel";
-    assert_eq!(prompt_text(&mut session), prompt);
-    session.input("x");
-    assert_eq!(prompt_text(&mut session), prompt);
-    session.input("Esc");
-    assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
-    assert_eq!(git(&fixture, &["show", ":note.txt"]), "index");
+    let prompt = "Discard file changes (restore from index): \"note.txt\"";
+    for cancel in ["Esc", "n"] {
+        session.dispatch(source, "discard", Value::Null).unwrap();
+        assert_eq!(prompt_text(&mut session), prompt);
+        session.input("y");
+        assert_eq!(prompt_text(&mut session), prompt);
+        session.input(cancel);
+        assert!(session.snapshot().prompt.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
+        assert_eq!(git(&fixture, &["show", ":note.txt"]), "index");
+    }
     session.dispatch(source, "discard", Value::Null).unwrap();
     session.input("Enter");
     settle(&mut session);
     assert_eq!(fs::read_to_string(&path).unwrap(), "index\n");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "index");
+}
+
+#[test]
+fn discard_ignores_the_global_submit_key_when_confirmation_is_remapped() {
+    let scripts = Fixture::new();
+    let config = scripts.write(
+        "custom-key.w",
+        "configure\n  keys confirmation prompt\n    \"Enter\" #f\n    \"v\" \"prompt.submit\"",
+    );
+    let (fixture, path) = repository();
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    open_git_sidebar(&mut session);
+    settle(&mut session);
+    session
+        .dispatch(session.client_state.focus, "discard", Value::Null)
+        .unwrap();
+    session.input("Enter");
+    let snapshot = session.snapshot();
+    let prompt = snapshot.prompt.unwrap();
+    let owner = snapshot
+        .views
+        .iter()
+        .find(|view| view.view_id == prompt.owner_view)
+        .unwrap();
+    assert_eq!(owner.key_scopes, ["confirmation"]);
+    assert!(prompt.text.is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "working\n");
+
+    session.input("v");
+    settle(&mut session);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "historical\n");
+    assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
 }
 
 #[test]

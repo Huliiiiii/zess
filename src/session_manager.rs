@@ -541,6 +541,30 @@ impl SessionList {
             .find(|session| session.session_id.0 == id)?;
         Some((key, source, session))
     }
+
+    fn submit_create(&mut self, input: &str) -> Result<SessionMenuAction> {
+        match std::mem::replace(&mut self.state, State::Browsing) {
+            State::Workspace { source, default } => {
+                let workspace = if input.is_empty() {
+                    default
+                } else {
+                    PathBuf::from(input)
+                };
+                self.state = State::Name { source, workspace };
+                return Ok(SessionMenuAction::Prompt {
+                    label: "Name".into(),
+                    text: String::new(),
+                });
+            }
+            State::Name { source, workspace } => self.request(Operation::Create {
+                source,
+                workspace,
+                name: input.to_owned(),
+            })?,
+            _ => {}
+        }
+        Ok(SessionMenuAction::Continue)
+    }
 }
 
 impl SessionMenu for SessionList {
@@ -621,10 +645,6 @@ impl SessionMenu for SessionList {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The state dispatch keeps the workspace and name prompts next to the create transition and the selected session next to its confirmation rules."
-    )]
     fn command(
         &mut self,
         command: SessionMenuCommand<'_>,
@@ -634,28 +654,12 @@ impl SessionMenu for SessionList {
             return Ok(SessionMenuAction::Continue);
         }
         match command {
-            SessionMenuCommand::Submit(input) => {
-                match std::mem::replace(&mut self.state, State::Browsing) {
-                    State::Workspace { source, default } => {
-                        let workspace = if input.is_empty() {
-                            default
-                        } else {
-                            PathBuf::from(input)
-                        };
-                        self.state = State::Name { source, workspace };
-                        return Ok(SessionMenuAction::Prompt {
-                            label: "Name".into(),
-                            text: String::new(),
-                            confirm: false,
-                        });
-                    }
-                    State::Name { source, workspace } => self.request(Operation::Create {
-                        source,
-                        workspace,
-                        name: input.to_owned(),
-                    })?,
-                    State::Confirm(operation) if input == "y" => self.request(operation)?,
-                    _ => {}
+            SessionMenuCommand::Submit(input) => return self.submit_create(input),
+            SessionMenuCommand::Confirm => {
+                if let State::Confirm(operation) =
+                    std::mem::replace(&mut self.state, State::Browsing)
+                {
+                    self.request(operation)?;
                 }
             }
             SessionMenuCommand::Cancel => self.state = State::Browsing,
@@ -683,7 +687,6 @@ impl SessionMenu for SessionList {
                 return Ok(SessionMenuAction::Prompt {
                     label,
                     text: String::new(),
-                    confirm: false,
                 });
             }
             SessionMenuCommand::Refresh => {
@@ -718,12 +721,13 @@ impl SessionMenu for SessionList {
                         "Refresh this host before stopping or restarting a session".into();
                     return Ok(SessionMenuAction::Continue);
                 }
-                let (action, label) = if matches!(command, SessionMenuCommand::Stop) {
-                    (SessionChange::Stop, "Stop selected session? (y/n)")
+                let (action, question, warning) = if matches!(command, SessionMenuCommand::Stop) {
+                    (SessionChange::Stop, "Stop selected session?", None)
                 } else {
                     (
                         SessionChange::Restart,
-                        "Restart resets buffers, layout and undo history. Continue? (y/n)",
+                        "Restart selected session?",
+                        Some("Restart resets buffers, layout and undo history.".into()),
                     )
                 };
                 self.state = State::Confirm(Operation::Change {
@@ -731,10 +735,9 @@ impl SessionMenu for SessionList {
                     action,
                     session: session.clone(),
                 });
-                return Ok(SessionMenuAction::Prompt {
-                    label: label.into(),
-                    text: String::new(),
-                    confirm: true,
+                return Ok(SessionMenuAction::Confirm {
+                    question: question.into(),
+                    warning,
                 });
             }
         }
@@ -832,7 +835,11 @@ pub(crate) fn run(launcher: &Launcher, mut attach_error: Option<anyhow::Error>) 
         "session manager requires an interactive terminal"
     );
     let (catalog, styles, editor_options) = {
-        let mut session = zess_session::Session::new(workspace.to_path_buf(), &[], None)?;
+        let mut session = zess_session::Session::new(
+            workspace.to_path_buf(),
+            &[],
+            launcher.entry.config.clone(),
+        )?;
         let state = session.snapshot();
         (
             session.binding_catalog(),

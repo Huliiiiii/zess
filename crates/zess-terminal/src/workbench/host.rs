@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail, ensure};
-use zess_plugin::StatusConfig;
+use zess_plugin::{CONFIRMATION_KEY_SCOPE, ConfirmationAction, HostRequest, StatusConfig};
 use zess_protocol::{
-    SemanticRow, SessionSnapshot, SurfaceSnapshot, ViewContent, ViewSelection, ViewSnapshot,
+    CommandAction, CommandTarget, PromptSnapshot, SemanticRow, SessionSnapshot, SurfaceSnapshot,
+    ViewContent, ViewSelection, ViewSnapshot,
 };
 use zess_text::PreviewViewport;
 use zess_ui::{
@@ -20,6 +21,35 @@ mod tests;
 mod text;
 
 use text::TextViewport;
+
+pub(super) fn confirmation(state: &SessionSnapshot) -> Option<&PromptSnapshot> {
+    let prompt = state.prompt.as_ref()?;
+    let owner = super::host_view(state)?;
+    (owner.view_id == prompt.owner_view
+        && owner.buffer_id == prompt.owner_buffer
+        && owner.key_scopes == [CONFIRMATION_KEY_SCOPE])
+    .then_some(prompt)
+}
+
+pub(super) fn answer_confirmation(
+    prompt: &PromptSnapshot,
+    action: ConfirmationAction,
+) -> super::Effect {
+    let name = match action {
+        ConfirmationAction::Confirm => "prompt.submit",
+        ConfirmationAction::Cancel => "prompt.cancel",
+    };
+    super::Effect::Command(CommandAction::Request {
+        target: CommandTarget::View {
+            view_id: prompt.owner_view,
+            buffer_id: prompt.owner_buffer,
+        },
+        request: HostRequest::Action {
+            name: name.into(),
+            argument: serde_json::Value::Null,
+        },
+    })
+}
 
 fn span(text: String, style: &str) -> Span {
     Span {
@@ -400,13 +430,15 @@ pub(crate) fn render(
             prompt.text.is_char_boundary(prompt.cursor),
             "prompt cursor is outside its input"
         );
-        crate::editor::render_prompt(
-            &mut frame,
-            &prompt.label,
-            &prompt.text,
-            prompt.cursor,
-            prompt.error.as_deref(),
-        );
+        if confirmation(state).is_none() {
+            crate::editor::render_prompt(
+                &mut frame,
+                &prompt.label,
+                &prompt.text,
+                prompt.cursor,
+                prompt.error.as_deref(),
+            );
+        }
     }
     Ok(frame)
 }

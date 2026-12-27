@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use zess_filter::QueryKind;
 use zess_git::DiffSide;
 use zess_plugin::{
-    BindingCatalog, CommandCount, HostRequest, KeyScopeId, ModeId, Navigation, OUTLINE,
-    PaneCommand, PreviewArea, RestartTarget,
+    BindingCatalog, CommandCount, ConfirmationAction, HostRequest, KeyScopeId, ModeId, Navigation,
+    OUTLINE, PaneCommand, PreviewArea, RestartTarget,
 };
 #[cfg(test)]
 use zess_protocol::resource::PageFilter;
@@ -1375,7 +1375,7 @@ impl Workbench {
         self.pages.clear_cache();
         self.close_filter_prompt();
         self.refresh_git_file_views();
-        if self.confirming_page_action() {
+        if self.page_confirmation().is_some() {
             self.prompt = None;
             self.submitted_prompt = None;
             self.editor.close_external_prompt();
@@ -1881,14 +1881,18 @@ impl Workbench {
         }
     }
 
-    const fn confirming_page_action(&self) -> bool {
-        matches!(
-            self.prompt,
+    pub(super) fn confirmation_active(&self, state: &SessionSnapshot) -> bool {
+        self.page_confirmation().is_some() || host::confirmation(state).is_some()
+    }
+
+    fn page_confirmation(&self) -> Option<&str> {
+        match &self.prompt {
             Some(PromptTarget::Page {
+                purpose,
                 confirmation: Some(_),
-                ..
-            })
-        )
+            }) => Some(purpose),
+            _ => None,
+        }
     }
 
     fn plugin_prompt(
@@ -1900,10 +1904,13 @@ impl Workbench {
         confirmation: Option<String>,
     ) {
         self.close_filter_prompt();
-        let mut scopes = vec!["global".into(), "minibuffer".into()];
-        if let Some(scope) = key_scope {
-            scopes.push(scope);
-        }
+        let scopes = if confirmation.is_some() {
+            vec![zess_plugin::CONFIRMATION_KEY_SCOPE.into()]
+        } else {
+            let mut scopes = vec!["global".into(), "minibuffer".into()];
+            scopes.extend(key_scope);
+            scopes
+        };
         let pages = if confirmation.is_some() {
             self.focused_pages_mut()
         } else {
@@ -3070,11 +3077,19 @@ impl Workbench {
         if self.submitted_prompt.is_some() {
             return Ok(effects);
         }
-        if self.confirming_page_action() {
-            match key {
-                "Enter" => self.notify_prompt(PromptEvent::Submit, state, &mut effects),
-                "Esc" => self.notify_prompt(PromptEvent::Cancel, state, &mut effects),
-                _ => {}
+        if self.page_confirmation().is_some() {
+            if let Some(action) = self.editor.confirmation_keys().action(key) {
+                let event = match action {
+                    ConfirmationAction::Confirm => PromptEvent::Submit,
+                    ConfirmationAction::Cancel => PromptEvent::Cancel,
+                };
+                self.notify_prompt(event, state, &mut effects);
+            }
+            return Ok(effects);
+        }
+        if let Some(prompt) = host::confirmation(state) {
+            if let Some(action) = self.editor.confirmation_keys().action(key) {
+                effects.push(host::answer_confirmation(prompt, action));
             }
             return Ok(effects);
         }
@@ -3257,7 +3272,7 @@ impl Workbench {
     fn apply_paste(&mut self, text: String, state: &SessionSnapshot) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
         self.clipboard = None;
-        if self.submitted_prompt.is_some() || self.confirming_page_action() {
+        if self.submitted_prompt.is_some() || self.confirmation_active(state) {
             return Ok(effects);
         }
         if self.editor.paste(&text) {
@@ -3333,7 +3348,7 @@ impl Workbench {
     ) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
         self.clipboard = None;
-        if self.submitted_prompt.is_some() {
+        if self.submitted_prompt.is_some() || self.confirmation_active(state) {
             return Ok(effects);
         }
         if self.editor.picker_active() {

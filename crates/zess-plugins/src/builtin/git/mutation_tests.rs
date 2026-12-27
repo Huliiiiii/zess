@@ -324,7 +324,7 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
         .unwrap();
     assert_eq!(
         purpose,
-        "Discard file changes (restore from index): \"file\" · Enter confirm · Esc cancel"
+        "Discard file changes (restore from index): \"file\""
     );
     input.event = "layer_result".into();
     input.argument = json!({"purpose":purpose, "confirmation":token, "text":"", "cancelled":true});
@@ -397,10 +397,7 @@ fn discard_warns_before_deleting_an_untracked_file() {
     else {
         unreachable!()
     };
-    assert_eq!(
-        purpose,
-        "Delete untracked files: \"dir/nested/new\" · Enter confirm · Esc cancel"
-    );
+    assert_eq!(purpose, "Delete untracked files: \"dir/nested/new\"");
     assert!(workspace.0.join("dir/nested/new").exists());
     input.event = "layer_result".into();
     input.argument =

@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn confirmation_rejects_unreachable_keys_and_unsupported_actions() {
+    for (keys, command, argument) in [
+        (vec!["g", "g"], Some("prompt.submit"), None),
+        (vec!["C-Enter"], Some("prompt.submit"), None),
+        (vec!["C-Y"], Some("prompt.submit"), None),
+        (vec!["y"], Some("prompt.submit"), Some("yes")),
+        (vec!["y"], Some("prompt.clear"), None),
+        (vec!["Esc"], None, None),
+    ] {
+        let mut registry = Registry::<()>::default();
+        for action in ["prompt.submit", "prompt.cancel", "prompt.clear"] {
+            registry.register_action(
+                action,
+                action,
+                crate::CommandScope::focused(&["global"]),
+                CommandImplementation::Native,
+            );
+        }
+        for (key, action) in [("Enter", "prompt.submit"), ("Esc", "prompt.cancel")] {
+            registry.keymap.map(
+                "confirmation",
+                "prompt",
+                vec![key.into()],
+                Some(action.into()),
+            );
+        }
+        registry.keymap.map_with_argument(
+            "confirmation",
+            "prompt",
+            keys.iter().map(ToString::to_string).collect(),
+            command.map(str::to_owned),
+            argument.map(str::to_owned),
+        );
+        assert!(registry.validate_bindings().is_err(), "{keys:?}");
+    }
+}
+
+#[test]
 fn status_formats_report_unknown_names_fields_and_wrong_types() {
     let registry = Registry::<()>::default();
     for (formats, expected) in [

@@ -186,6 +186,43 @@ fn a_layout_cannot_display_a_view_whose_buffer_has_been_replaced() {
 }
 
 #[test]
+fn a_session_confirmation_uses_its_own_keys_and_targets_the_prompt_owner() {
+    use crate::workbench::{Effect, Workbench, tests::confirmation_registry};
+
+    let mut state = review();
+    state.views[0].key_scopes = vec!["confirmation".into()];
+    state.prompt = Some(zess_protocol::PromptSnapshot {
+        label: "Discard changes?".into(),
+        error: None,
+        owner_buffer: 7,
+        kind: "discard".into(),
+        text: String::new(),
+        cursor: 0,
+        owner_view: 4,
+    });
+    let mut workbench = Workbench::default();
+    workbench.set_catalog(confirmation_registry("v").binding_catalog());
+    let frame = workbench.render(&state, 80, 12).unwrap();
+    assert_eq!(
+        frame.status,
+        "Discard changes?  [v] Confirm  [n]/[Esc] Cancel"
+    );
+    assert!(frame.cursor.is_none());
+    assert!(workbench.key("Enter", &state, 80).unwrap().is_empty());
+    assert!(workbench.key("y", &state, 80).unwrap().is_empty());
+    assert!(workbench.paste("v", &state).unwrap().is_empty());
+    for (key, expected) in [("v", "prompt.submit"), ("n", "prompt.cancel")] {
+        assert!(matches!(
+            workbench.key(key, &state, 80).unwrap().as_slice(),
+            [Effect::Command(CommandAction::Request {
+                target: CommandTarget::View { view_id: 4, buffer_id: 7 },
+                request: HostRequest::Action { name, .. },
+            })] if name == expected
+        ));
+    }
+}
+
+#[test]
 fn a_prompt_cursor_must_address_a_character_boundary_in_its_owners_input() {
     let mut state = review();
     state.prompt = Some(zess_protocol::PromptSnapshot {

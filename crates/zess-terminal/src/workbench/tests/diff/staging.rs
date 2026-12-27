@@ -1281,7 +1281,7 @@ fn project_diff_can_copy_and_stage_a_deleted_files_index_text() {
 #[test]
 fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
-    let mut registry = Registry::<()>::default();
+    let mut registry = crate::workbench::tests::confirmation_registry("Enter");
     registry.scoped_buffer_command(
         "git.sidebar.discard",
         "Discard file changes",
@@ -1303,9 +1303,12 @@ fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
         .pages
         .subscription()
         .unwrap();
-    let purpose =
-        "Discard file changes (restore from index): \"alpha.txt\" · Enter confirm · Esc cancel";
-    for (key, cancelled, token) in [("Esc", true, "client:1"), ("Enter", false, "client:2")] {
+    let purpose = "Discard file changes (restore from index): \"alpha.txt\"";
+    for (key, cancelled, token) in [
+        ("Esc", true, "client:1"),
+        ("n", true, "client:2"),
+        ("Enter", false, "client:3"),
+    ] {
         for key in ["space", "g"] {
             workbench.key(key, &state, 100).unwrap();
         }
@@ -1332,9 +1335,12 @@ fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
             }],
             None,
         );
-        assert!(workbench.key("x", &state, 100).unwrap().is_empty());
+        assert!(workbench.key("y", &state, 100).unwrap().is_empty());
         let frame = workbench.render(&state, 100, 12).unwrap();
-        assert_eq!(frame.prompt, purpose);
+        assert_eq!(
+            frame.status,
+            format!("{purpose}  [Enter] Confirm  [n]/[Esc] Cancel")
+        );
         if key == "Enter" {
             workbench.focus_git_sidebar(false);
         }

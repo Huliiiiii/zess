@@ -489,6 +489,11 @@ impl<H> Registry<H> {
         for (scope, mode) in scopes_and_modes {
             let scope = self.identities.scope_name(scope);
             let mode = self.identities.mode_name(mode);
+            if &*scope == crate::CONFIRMATION_KEY_SCOPE {
+                anyhow::ensure!(&*mode == "prompt", "confirmation keys require prompt mode");
+                crate::ConfirmationKeys::resolve(&self.keymap, &self.catalog)?;
+                continue;
+            }
             let scopes = if &*scope == "global" {
                 vec!["global"]
             } else {

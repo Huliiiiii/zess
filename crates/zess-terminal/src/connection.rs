@@ -126,7 +126,7 @@ impl Interaction {
             }
             Self::Confirmation { message, .. } => {
                 lines.push(message.clone());
-                "Y/N · Esc/Ctrl-c cancel"
+                "[Y]/[N] · [Esc]/[Ctrl-c] cancel"
             }
             Self::Authentication {
                 message,

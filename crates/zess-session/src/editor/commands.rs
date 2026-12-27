@@ -339,6 +339,9 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
                 surface: Some(CommandSurface::Workspace),
             };
         }
+        NativeAction::Prompt(PromptCommand::Submit | PromptCommand::Cancel) => {
+            &["global", zess_plugin::CONFIRMATION_KEY_SCOPE]
+        }
         NativeAction::Editor(
             EditorCommand::Quit
             | EditorCommand::Help

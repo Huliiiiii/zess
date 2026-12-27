@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
-use crossterm::event::{KeyCode, KeyModifiers};
-use zess_plugin::{HostRequest, RestartTarget, command_menu::render_key_hints};
+use crossterm::event::KeyCode;
+use zess_plugin::{ConfirmationAction, HostRequest, RestartTarget};
 use zess_protocol::{
     ClientMessage, CommandAction, CommandTarget, RestartPlan, ServerInstanceId, SessionId,
     SessionStatus, workspace_view::WorkspaceView,
@@ -10,7 +10,10 @@ use zess_protocol::{
 
 use super::{
     ClientConnection, Connection, ConnectionFactory, EXIT_NOTICE_TIMEOUT, ReceivedInput,
-    RemoteStateCache, RestartLauncher, workbench,
+    RemoteStateCache, RestartLauncher,
+    confirmation::{confirmation_action, render_confirmation},
+    editor::ClientEditor,
+    workbench,
 };
 
 pub(super) struct ResumeClient {
@@ -157,22 +160,19 @@ impl ClientDetach {
     pub(super) fn render_restart_notice(
         &self,
         frame: &mut zess_ui::Frame,
+        editor: &ClientEditor,
     ) -> Option<SessionStatus> {
         let message = match self {
             Self::Confirming(_) => {
-                let question = "Restart this session?";
-                let warning = "Resets open documents, layout and undo history.";
-                let choices = [("y", "Confirm"), ("n/Esc", "Cancel")];
-                let inline = format!("{question} y Confirm  n/Esc Cancel  {warning}");
-                let width = usize::from(frame.width);
-                if inline.len() > width
-                    && frame.rows.len() >= choices.len() + 2
-                    && render_key_hints(&mut frame.rows, width, question, &choices)
-                {
-                    warning
-                } else {
-                    return Some(inline.into());
-                }
+                return Some(
+                    render_confirmation(
+                        frame,
+                        editor.confirmation_keys(),
+                        "Restart this session?",
+                        Some("Resets open documents, layout and undo history."),
+                    )
+                    .into(),
+                );
             }
             Self::Waiting(LeaveTarget::Restart(_)) => {
                 "Synchronizing before restart… (Esc to cancel)"
@@ -203,10 +203,12 @@ impl ClientDetach {
         Ok(())
     }
 
-    pub(super) fn handle_restart_input(&mut self, input: &ReceivedInput, replay: bool) -> bool {
-        if matches!(input, ReceivedInput::Resize(..)) {
-            return false;
-        }
+    pub(super) fn handle_restart_input(
+        &mut self,
+        input: &ReceivedInput,
+        replay: bool,
+        editor: &ClientEditor,
+    ) -> bool {
         if let Self::Waiting(LeaveTarget::Restart(_)) = self
             && matches!(input, ReceivedInput::Key(key) if key.code == KeyCode::Esc)
         {
@@ -222,13 +224,14 @@ impl ClientDetach {
             return false;
         }
         if let ReceivedInput::Key(key) = input {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('n')) {
-                self.cancel();
-            } else if key.code == KeyCode::Char('y')
-                && key.modifiers == KeyModifiers::NONE
-                && let Self::Confirming(restart) = std::mem::replace(self, Self::Idle)
-            {
-                *self = Self::Waiting(LeaveTarget::Restart(restart));
+            match confirmation_action(editor.confirmation_keys(), *key) {
+                Some(ConfirmationAction::Cancel) => self.cancel(),
+                Some(ConfirmationAction::Confirm) => {
+                    if let Self::Confirming(restart) = std::mem::replace(self, Self::Idle) {
+                        *self = Self::Waiting(LeaveTarget::Restart(restart));
+                    }
+                }
+                None => {}
             }
         }
         true

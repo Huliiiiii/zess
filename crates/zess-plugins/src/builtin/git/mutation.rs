@@ -410,7 +410,7 @@ impl DiscardConfirmation {
         if !untracked.is_empty() {
             actions.push(format!("Delete untracked files: {}", untracked.join(", ")));
         }
-        let purpose = format!("{} · Enter confirm · Esc cancel", actions.join("; "));
+        let purpose = actions.join("; ");
         let token = operation_id.clone().unwrap_or_else(|| {
             static NEXT_CONFIRMATION: AtomicU64 = AtomicU64::new(1);
             format!(
