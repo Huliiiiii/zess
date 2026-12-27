@@ -830,25 +830,16 @@ impl Editor {
         line: usize,
         documents: &Documents,
     ) -> usize {
-        let mut mapped = line;
         if !self.section_layout_ready(documents) {
             return line;
         }
-        for change in self.section_changes(Layout::Split) {
-            let (before, after) = match source {
-                SectionSource::Baseline => (&change.lines.original, &change.lines.modified),
-                SectionSource::Current => (&change.lines.modified, &change.lines.original),
-            };
-            if line < before.start {
-                break;
-            }
-            if before.contains(&line) {
-                return after.start;
-            }
-            let offset = line - before.end;
-            mapped = after.end + offset;
-        }
-        mapped
+        let target = match source {
+            SectionSource::Baseline => documents
+                .text(self.pane.buffer_id)
+                .expect("a ready comparison has a current document"),
+            SectionSource::Current => &self.published.index,
+        };
+        self.split_target(source, line).cursor_line(target)
     }
 
     pub(crate) fn baseline_text(&self) -> String {
@@ -1674,10 +1665,18 @@ impl Editor {
                 {
                     (current.line_to_char(change.lines.modified.start), edge)
                 } else {
-                    let current_line = self.map_section_line(source, line, documents);
-                    let column = edge - text.line_to_char(line);
-                    let end = current.line_to_char(current_line + 1);
-                    ((current.line_to_char(current_line) + column).min(end), edge)
+                    let position = match self.split_target(source, line) {
+                        SplitTarget::Insertion(at) => current.line_to_char(at),
+                        SplitTarget::Line(row) if row >= current.line_count() => {
+                            current.rope().len_chars()
+                        }
+                        SplitTarget::Line(row) => {
+                            let column = edge - text.line_to_char(line);
+                            let end = current.line_to_char(row + 1);
+                            (current.line_to_char(row) + column).min(end)
+                        }
+                    };
+                    (position, edge)
                 }
             }
         }

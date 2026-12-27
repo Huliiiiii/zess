@@ -32,19 +32,48 @@ fn similarity(before: &[char], after: &[char], lengths: &mut [usize]) -> usize {
     }
 }
 
-// Traceback runs in reverse. Once a match anchors the alignment, leave
-// unmatched lines on their own side instead of pairing them by position.
-fn push_unmatched(output: &mut Vec<LineChange>, old: Range<usize>, new: Range<usize>) {
-    if !new.is_empty() {
+#[derive(Clone, Copy)]
+enum Align {
+    Start,
+    End,
+}
+
+const fn paired_row(old: usize, new: usize) -> LineChange {
+    LineChange {
+        original: old..old + 1,
+        modified: new..new + 1,
+    }
+}
+
+// Traceback emits runs in reverse order. Keep one-sided rows separate
+// so vertical motion can visit deletions isolated by the alignment.
+fn push_unmatched(
+    output: &mut Vec<LineChange>,
+    old: Range<usize>,
+    new: Range<usize>,
+    align: Align,
+) {
+    let shared = old.len().min(new.len());
+    let (a, b) = match align {
+        Align::Start => (old.start, new.start),
+        Align::End => (old.end - shared, new.end - shared),
+    };
+    if a + shared < old.end || b + shared < new.end {
         output.push(LineChange {
-            original: old.end..old.end,
-            modified: new.clone(),
+            original: a + shared..old.end,
+            modified: b + shared..new.end,
         });
     }
-    if !old.is_empty() {
+    if shared > 0 {
         output.push(LineChange {
-            original: old,
-            modified: new.start..new.start,
+            original: a..a + shared,
+            modified: b..b + shared,
+        });
+    }
+    if old.start < a || new.start < b {
+        output.push(LineChange {
+            original: old.start..a,
+            modified: new.start..b,
         });
     }
 }
@@ -121,15 +150,12 @@ pub(super) fn align(
             i -= 1;
             j -= 1;
             let (a, b) = (old.start + i, new.start + j);
-            push_unmatched(output, a + 1..old_end, b + 1..new_end);
-            output.push(LineChange {
-                original: a..a + 1,
-                modified: b..b + 1,
-            });
+            push_unmatched(output, a + 1..old_end, b + 1..new_end, Align::Start);
+            output.push(paired_row(a, b));
             old_end = a;
             new_end = b;
         }
     }
-    push_unmatched(output, old.start..old_end, new.start..new_end);
+    push_unmatched(output, old.start..old_end, new.start..new_end, Align::End);
     output[start..].reverse();
 }

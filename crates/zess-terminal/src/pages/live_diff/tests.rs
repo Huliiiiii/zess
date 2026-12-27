@@ -672,6 +672,58 @@ fn staged_comparison(baseline: &str, current: &str) -> (Editor, Documents) {
 }
 
 #[test]
+fn switching_comparisons_tracks_shared_rows_and_context_after_insertions() {
+    let baseline = "aaa\nbbb\nsame\nextra\nlast";
+    let current = "xxx\nyyy\nzzz\nsame\nlast";
+    let (editor, documents) = staged_comparison(baseline, current);
+    for (old, new) in [(1, 1), (2, 3), (4, 4)] {
+        assert_eq!(
+            editor.map_section_line(SectionSource::Baseline, old, &documents),
+            new
+        );
+        assert_eq!(
+            editor.map_section_line(SectionSource::Current, new, &documents),
+            old
+        );
+    }
+    assert_eq!(
+        editor.map_section_line(SectionSource::Current, 2, &documents),
+        2
+    );
+    assert_eq!(
+        editor.map_section_line(SectionSource::Baseline, 3, &documents),
+        4
+    );
+}
+
+#[test]
+fn trailing_split_padding_maps_selection_to_eof_and_cursor_to_the_last_line() {
+    let (mut editor, documents) = staged_comparison("aaa\nbbb\nccc\n", "xxx\nyyy");
+    let current = documents.text(editor.pane.buffer_id).unwrap();
+    editor.published.section_diff = Some(Rc::new(section_diff::SectionDiff::new(
+        &editor.published.index,
+        current,
+        &editor.published.changes,
+        false,
+    )));
+    editor.focus = DiffFocus::Baseline;
+    editor.published.index.goto_line(BASELINE_VIEW, 2);
+    assert_eq!(editor.source_line(&documents).unwrap(), 1);
+    for offset in [9, 12] {
+        assert_eq!(
+            editor.unified_boundary(
+                &documents,
+                Layout::Split,
+                SectionSource::Baseline,
+                offset,
+                false
+            ),
+            (7, offset)
+        );
+    }
+}
+
+#[test]
 fn single_file_hunk_jumps_reveal_both_sides_and_keep_visible_changes_in_place() {
     let context = "context\n".repeat(30);
     let old = format!(

@@ -212,6 +212,45 @@ fn historical_rename_uses_the_old_path_in_its_parent_after_return_and_focus() {
 }
 
 #[test]
+fn history_opens_the_clicked_revision_when_unmatched_lines_share_a_row() {
+    let patch = concat!(
+        "@@ -1,6 +1,5 @@\n",
+        "-aaaa\n-bbbb\n-first(old)\n-second(old)\n-cccc\n",
+        "+xxxx\n+first(new)\n+second(new)\n+yyyy\n same\n",
+    );
+    for (target, revision, line) in [("bbbb", "old", 1), ("xxxx", "new", 0)] {
+        let (mut workbench, state) = browser();
+        text_bindings(&mut workbench);
+        publish(
+            &mut workbench,
+            &state,
+            history(file("note.txt", patch)),
+            true,
+        );
+        let frame = workbench.render(&state, 160, 16).unwrap();
+        let (_, first) = hit(&frame, "aaaa");
+        for (y, (old, new)) in (first + 1..).zip([
+            ("bbbb", "xxxx"),
+            ("first(old)", "first(new)"),
+            ("second(old)", "second(new)"),
+            ("cccc", "yyyy"),
+        ]) {
+            assert_eq!(hit(&frame, old).1, y);
+            assert_eq!(hit(&frame, new).1, y);
+        }
+        mouse(&mut workbench, &state, &frame, MouseKind::Press, target);
+        for key in ["g", "space"] {
+            workbench.key(key, &state, frame.width).unwrap();
+        }
+        assert!(matches!(
+            source_event(&workbench),
+            ResourceEvent::CommitSource {commit, line: actual, ..}
+                if commit == revision && actual == line
+        ));
+    }
+}
+
+#[test]
 fn an_empty_last_line_aligns_with_its_replacement_on_either_side() {
     for raw in ["@@ -1 +1 @@\n-\n+x\n", "@@ -1 +1 @@\n-x\n+\n"] {
         let (mut workbench, state) = browser();

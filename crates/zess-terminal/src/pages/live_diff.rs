@@ -925,6 +925,18 @@ fn gutter_width(lines: usize, width: usize) -> usize {
     if gutter < width { gutter } else { 0 }
 }
 
+enum SplitTarget {
+    Line(usize),
+    Insertion(usize),
+}
+
+impl SplitTarget {
+    fn cursor_line(self, target: &TextBuffer) -> usize {
+        let (Self::Line(line) | Self::Insertion(line)) = self;
+        line.min(target.line_count() - 1)
+    }
+}
+
 fn corresponding_line(changes: &[AlignedChange], source: SectionSource, line: usize) -> usize {
     let i = changes.partition_point(|change| {
         let (from, _) = source.comparison_ranges(&change.lines);
@@ -1119,6 +1131,23 @@ impl Editor {
             })
     }
 
+    fn split_target(&self, source: SectionSource, line: usize) -> SplitTarget {
+        let changes = self.projected_changes(Layout::Split);
+        let next = changes
+            .partition_point(|change| source.comparison_ranges(&change.lines).0.start <= line);
+        let Some(index) = next.checked_sub(1) else {
+            return SplitTarget::Line(line);
+        };
+        let (from, to) = source.comparison_ranges(&changes[index].lines);
+        if line >= from.end {
+            return SplitTarget::Line(to.end + (line - from.end));
+        }
+        match to.clone().nth(line - from.start) {
+            Some(line) => SplitTarget::Line(line),
+            None => SplitTarget::Insertion(to.end),
+        }
+    }
+
     pub(crate) fn source_line(&self, documents: &Documents) -> Result<usize> {
         ensure!(!self.is_worktree_deleted(), "Git worktree file is deleted");
         let document = documents
@@ -1130,12 +1159,9 @@ impl Editor {
                 "wait for the Git comparison to finish"
             );
             let line = self.published.index.view(BASELINE_VIEW).cursor().0;
-            return Ok(LineChange::map_old_line(
-                self.projected_changes(Layout::Split)
-                    .iter()
-                    .map(|change| &change.lines),
-                line,
-            ));
+            return Ok(self
+                .split_target(SectionSource::Baseline, line)
+                .cursor_line(document));
         }
         documents
             .position(self.pane.buffer_id, self.pane.view_id)

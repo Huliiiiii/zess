@@ -144,20 +144,19 @@ fn current_selection_includes_the_deletion_between_two_rewritten_lines() {
 fn stage_hunk_after_moving_to_an_aligned_deletion_uses_the_whole_replacement() {
     let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
-    let index = "first(old)\nremoved\nsecond(old)\ncontext\nold tail\n";
-    let current = "first(new)\nsecond(new)\ncontext\nnew tail\n";
+    let index = "first(old)\naaaa\nremoved\nsecond(old)\ncontext\nold tail\n";
+    let current = "first(new)\nxxxx\nsecond(new)\ncontext\nnew tail\n";
     publish_project_file(&mut workbench, &state, &read, 7, index, current);
     let frame = project_frame_with_deletion(&mut workbench, &state, "removed");
-    mouse(
-        &mut workbench,
-        &state,
-        &frame,
-        MouseKind::Press,
-        "first(new)",
-    );
+    let (column, row) = hit(&frame, "xxxx");
+    assert_eq!(hit(&frame, "aaaa").1, row);
+    click(&mut workbench, &state, &frame, column, row);
+    let pane = workbench.active_pane().unwrap();
+    assert!(workbench.active_git_baseline().is_none());
+    assert_eq!(workbench.documents.position(7, pane.view_id), Some((1, 0)));
     workbench.key("j", &state, frame.width).unwrap();
     let (text, _) = workbench.active_git_baseline().unwrap();
-    assert_eq!(text.view(BASELINE_VIEW).cursor(), (1, 0));
+    assert_eq!(text.view(BASELINE_VIEW).cursor(), (2, 0));
 
     command(&mut workbench, &state, "git.diff.stage-hunk");
     let requests = workbench.documents.requests();
@@ -173,7 +172,7 @@ fn stage_hunk_after_moving_to_an_aligned_deletion_uses_the_whole_replacement() {
     };
     assert_eq!(
         zess_git::select_lines(index, current, &request.lines).unwrap(),
-        "first(new)\nsecond(new)\ncontext\nold tail\n"
+        "first(new)\nxxxx\nsecond(new)\ncontext\nold tail\n"
     );
 }
 

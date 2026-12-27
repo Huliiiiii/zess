@@ -202,7 +202,70 @@ fn split_diff_pairs_a_rewritten_signature_after_inserted_comments() {
 }
 
 #[test]
-fn split_diff_leaves_unmatched_lines_unpaired_around_a_rewritten_condition() {
+fn split_diff_aligns_both_prefixes_against_the_first_matching_line() {
+    let long = "aaaa\nbbbb\ncccc\n\ndddd\neeee\nffff\ntarget(old)\nsame\n";
+    let short = "xxxx\nyyyy\nzzzz\ntarget(new)\nsame\n";
+    for (old, new) in [(long, short), (short, long)] {
+        let (mut workbench, mut state) = open_project_diff_for(&["note.txt"]);
+        state.styles = diff_styles();
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        publish_project_file(&mut workbench, &state, &read, 7, old, new);
+        let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "target(", 18);
+        let (_, start) = hit(&frame, "aaaa");
+        let row = |y: u16| fixtures::row_text(&frame.rows[usize::from(y)]);
+        let divider = u16::try_from(row(start).rsplit_once('│').unwrap().0.width()).unwrap();
+        for (source, column, role) in [
+            (old, divider - 1, "diff.deleted"),
+            (new, frame.width - 1, "diff.added"),
+        ] {
+            let first = if source == short { start + 4 } else { start };
+            for y in start..first {
+                assert_diff_background(&frame, column, y, "diff.filler");
+            }
+            for (y, line) in (first..start + 8).zip(source.lines()) {
+                if !line.is_empty() {
+                    assert_eq!(hit(&frame, line).1, y);
+                }
+                assert_diff_background(&frame, column, y, role);
+            }
+        }
+        assert_eq!(row(start + 8).matches("same").count(), 2);
+
+        let (left, expected) = if old == long {
+            ("eeee", 1)
+        } else {
+            ("yyyy", 5)
+        };
+        mouse(&mut workbench, &state, &frame, MouseKind::Press, left);
+        let effects = command(&mut workbench, &state, "preview.open-source");
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::OpenComparisonSource { line, .. }] if *line == expected
+        ));
+    }
+}
+
+#[test]
+fn opening_source_follows_the_split_row_without_matching_lines() {
+    for count in [0, 30] {
+        let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        let old = format!("aaaa\nbbbb\n{}", "cccc\n".repeat(count));
+        let new = format!("xxxx\nyyyy\n{}", "zzzz\n".repeat(count));
+        publish_project_file(&mut workbench, &state, &read, 7, &old, &new);
+        let frame = project_frame_with_deletion(&mut workbench, &state, "bbbb");
+        assert_eq!(hit(&frame, "bbbb").1, hit(&frame, "yyyy").1);
+        mouse(&mut workbench, &state, &frame, MouseKind::Press, "bbbb");
+        let effects = command(&mut workbench, &state, "preview.open-source");
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::OpenComparisonSource { line: 1, .. }]
+        ));
+    }
+}
+
+#[test]
+fn split_diff_shares_rows_between_a_rewritten_condition_and_its_body() {
     let before = "else {\n    return Err(first);\n};\nlet Item(v) = item else {\n    return Err(second);\n};\n\n    accept(v);\n";
     let after = "&& let Item(v) = item\n{\n        accept(v);\n";
     for (old, new) in [(before, after), (after, before)] {
@@ -217,18 +280,15 @@ fn split_diff_leaves_unmatched_lines_unpaired_around_a_rewritten_condition() {
         assert!(row(condition).contains("item else"));
         assert_eq!(row(body).matches("accept(v)").count(), 2);
         let divider = u16::try_from(row(condition).rsplit_once('│').unwrap().0.width()).unwrap();
-        for y in [condition, body] {
+        for y in [condition, condition + 1, body] {
             assert_diff_background(&frame, divider - 1, y, "diff.deleted");
             assert_diff_background(&frame, frame.width - 1, y, "diff.added");
         }
-        let brace = (condition + 1..body)
-            .find(|&y| row(y).contains('{'))
-            .unwrap();
-        // The return, closing brace and empty line each have no counterpart.
-        assert_eq!(body - condition, 5);
-        for y in condition + 1..body {
-            let source = if y == brace { after } else { before };
-            let (left, right) = if source == new {
+        assert_eq!(body - condition, 4);
+        assert!(row(condition + 1).contains("return Err(second)"));
+        assert!(row(condition + 1).contains('{'));
+        for y in condition + 2..body {
+            let (left, right) = if new == before {
                 ("diff.filler", "diff.added")
             } else {
                 ("diff.deleted", "diff.filler")
