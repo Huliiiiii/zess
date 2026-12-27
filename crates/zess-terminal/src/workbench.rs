@@ -56,6 +56,7 @@ mod stack;
 use stack::{JumpLocation, JumpRestore};
 mod surface;
 use presentation::DocumentHits;
+pub(crate) use presentation::text_view_options;
 pub(super) use surface::FileInput;
 use surface::{Fullscreen, PaneSurface, WriteOrQuit};
 
@@ -1272,12 +1273,7 @@ impl Workbench {
             return Some(notice);
         }
         let layer = self.fullscreen.as_ref()?.pane();
-        let modified = self.documents.modified(layer.buffer_id).unwrap_or_else(|| {
-            state
-                .buffers
-                .iter()
-                .any(|buffer| buffer.id == layer.buffer_id && buffer.modified)
-        });
+        let modified = self.documents.is_modified(layer.buffer_id, state);
         modified.then(|| {
             "Unsaved fullscreen file. Save with :w or discard with :q! before leaving.".into()
         })
@@ -1542,11 +1538,10 @@ impl Workbench {
                 .values()
                 .chain(models.values())
                 .any(|&modified| modified)
-                || state.buffers.iter().any(|buffer| {
-                    self.documents
-                        .modified(buffer.id)
-                        .unwrap_or(buffer.modified)
-                });
+                || state
+                    .buffers
+                    .iter()
+                    .any(|buffer| self.documents.is_modified(buffer.id, state));
             if unsaved {
                 effects.push(Effect::Notice(
                     "unsaved buffers; save them before quitting".into(),

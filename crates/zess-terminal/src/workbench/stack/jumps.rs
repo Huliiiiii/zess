@@ -173,7 +173,7 @@ impl Workbench {
             || !self.stack.layers[&origin.view]
                 .iter()
                 .any(|layer| layer.id == origin.layer && layer.temporary)
-            || self.document_modified(buffer, state)
+            || self.documents.is_modified(buffer, state)
             || self.documents.synchronized_version(buffer).is_none()
             || self.documents.is_reloading(buffer)
         {

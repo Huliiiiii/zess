@@ -1011,16 +1011,28 @@ fn show_folded_project_diff() -> (Workbench, SessionSnapshot) {
 }
 
 fn assert_fold_marker(workbench: &Workbench, frame: &Frame) -> u16 {
-    let (column, row) = hit(frame, "+");
-    assert_eq!(usize::from(column), document_column(workbench, frame));
-    assert_eq!(span_at(frame, column, row).style, "linenr");
-    let text: String = frame.rows[usize::from(row)]
-        .spans
+    let (row, spans, index) = frame
+        .rows
         .iter()
-        .map(|span| span.text.as_str())
-        .collect();
-    assert!(text.split_once('+').unwrap().1.trim().is_empty());
-    row
+        .enumerate()
+        .find_map(|(row, line)| {
+            let index = line
+                .spans
+                .iter()
+                .position(|span| span.style == "linenr" && span.text == "+")?;
+            Some((row, &line.spans, index))
+        })
+        .expect("the folded diff should have a marker in its gutter");
+    assert_eq!(
+        zess_ui::spans_width(&spans[..index]),
+        document_column(workbench, frame)
+    );
+    assert!(
+        spans[index + 1..]
+            .iter()
+            .all(|span| span.text.trim().is_empty())
+    );
+    u16::try_from(row).expect("the fold marker fits in the terminal")
 }
 
 fn open_two_file_project_diff() -> (Workbench, SessionSnapshot) {

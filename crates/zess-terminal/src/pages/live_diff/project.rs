@@ -1,4 +1,5 @@
 use super::*;
+use crate::multi_buffer::render_lines;
 use zess_plugin::ProjectDiffFoldCommand;
 use zess_protocol::workspace_view::SectionPosition;
 use zess_ui::SELECTION_STYLE;
@@ -587,20 +588,6 @@ fn section_source_row(
         let offset = line - source(change).end;
         change.split.end + offset
     })
-}
-
-fn visible_source_runs(lines: impl Iterator<Item = usize>) -> Vec<Range<usize>> {
-    let mut runs: Vec<Range<usize>> = Vec::new();
-    for line in lines {
-        if let Some(last) = runs.last_mut()
-            && last.end == line
-        {
-            last.end += 1;
-        } else {
-            runs.push(line..line + 1);
-        }
-    }
-    runs
 }
 
 pub(crate) enum SectionSelection {
@@ -2264,22 +2251,20 @@ impl Editor {
                 ),
             )
         } else {
-            let original =
-                visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.original));
-            let modified =
-                visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.current));
             (
-                index.render_projected(
+                render_lines(
+                    index,
                     BASELINE_VIEW,
                     old_area.width - old_gutter,
-                    original,
+                    rows.iter().filter_map(|row| row.as_ref().ok()?.original),
                     section_focused && self.focus.is_baseline(),
                     old_selection,
                 ),
-                text.render_projected(
+                render_lines(
+                    text,
                     pane.view_id,
                     current_area.width - current_gutter,
-                    modified,
+                    rows.iter().filter_map(|row| row.as_ref().ok()?.current),
                     pane_focused,
                     current_selection,
                 ),

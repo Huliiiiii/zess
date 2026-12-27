@@ -55,7 +55,7 @@ impl Workbench {
             let path = match &buffer.kind {
                 BufferKind::Text { path } => path.as_deref(),
                 BufferKind::Snapshot { title: Some(title) } => {
-                    paths.insert(*buffer_id, (title.as_str(), None, buffer.modified));
+                    paths.insert(*buffer_id, (title.as_str(), None));
                     continue;
                 }
                 _ => None,
@@ -69,17 +69,13 @@ impl Workbench {
                     *unique = None;
                 }
             }
-            paths.insert(*buffer_id, (name, path, buffer.modified));
+            paths.insert(*buffer_id, (name, path));
         }
 
         Some(layers.iter().rev().map(move |layer| {
             let (title, modified) = match &layer.content {
                 LayerContent::Document { buffer_id, .. } => {
-                    let (name, path, modified) =
-                        paths
-                            .get(buffer_id)
-                            .copied()
-                            .unwrap_or(("[scratch]", None, false));
+                    let (name, path) = paths.get(buffer_id).copied().unwrap_or(("[scratch]", None));
                     let title = if let Some(path) = path
                         && names[name].is_none()
                     {
@@ -93,7 +89,7 @@ impl Workbench {
                     };
                     (
                         title.to_owned(),
-                        self.documents.modified(*buffer_id).unwrap_or(modified),
+                        self.documents.is_modified(*buffer_id, state),
                     )
                 }
                 LayerContent::Manager(_) => ("Stack Manager".into(), false),
@@ -108,7 +104,7 @@ impl Workbench {
                     "Project Diff".into(),
                     buffer_ids
                         .iter()
-                        .any(|&id| self.documents.modified(id) == Some(true)),
+                        .any(|&id| self.documents.is_modified(id, state)),
                 ),
                 LayerContent::GitSidebar { .. } => ("Git".into(), false),
             };

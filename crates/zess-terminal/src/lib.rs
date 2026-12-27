@@ -37,6 +37,7 @@ mod connection;
 mod documents;
 mod editor;
 mod items;
+mod multi_buffer;
 mod pages;
 mod presentation;
 mod session_menu;

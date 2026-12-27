@@ -1370,6 +1370,15 @@ impl Documents {
         self.copies.get(&buffer).map(Replica::modified)
     }
 
+    pub(crate) fn is_modified(&self, id: u64, state: &zess_protocol::SessionSnapshot) -> bool {
+        self.modified(id).unwrap_or_else(|| {
+            state
+                .buffers
+                .iter()
+                .any(|buffer| buffer.id == id && buffer.modified)
+        })
+    }
+
     fn view(&self, buffer: u64, view: u64) -> Option<&zess_text::TextView> {
         let doc = self.copies.get(&buffer)?;
         doc.views.contains(&view).then(|| doc.text.view(view))

@@ -15,9 +15,10 @@ use zess_ui::{FrameRow, ScrollDirection, ScrollMode, Span, fit};
 
 use super::*;
 use crate::{
+    multi_buffer::{FileHeader, SectionLayout, SectionPosition, file_header},
     pages::live_diff::{
         CombinedSection, Layout, ProjectHunks, SectionSelection, SectionSource, SectionViewport,
-        SourcePosition, ViewportAnchor, header, hunk_cursor_offset, hunk_source,
+        SourcePosition, ViewportAnchor, hunk_cursor_offset, hunk_source,
     },
     statusline::{LOADING_DELAY, Statuslines, Target},
     workbench::presentation::add_rows,
@@ -28,12 +29,6 @@ pub(super) struct ProjectViewport {
     path: String,
     row: usize,
     line: Option<ViewportAnchor>,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct SectionPosition {
-    file: usize,
-    row: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,6 +102,35 @@ struct CachedSection {
     loading_deadline: Instant,
     content: Result<GitComparisonDocument, GitComparisonUnavailable>,
     lines: Option<ComparisonLines>,
+}
+
+impl CachedSection {
+    fn message(
+        &self,
+        revision: u64,
+        documents: &Documents,
+        statuslines: &mut Statuslines,
+        loading: &str,
+        width: usize,
+    ) -> Option<FrameRow> {
+        let (text, style) = match &self.content {
+            Ok(document) => {
+                let show_loading = self.revision == revision
+                    && !loading.is_empty()
+                    && documents.is_waiting_for_document(document.buffer_id)
+                    && statuslines.show_loading_at(self.loading_deadline);
+                show_loading.then_some((loading, "status"))?
+            }
+            Err(error) => (comparison_message(error), "error"),
+        };
+        Some(FrameRow {
+            spans: vec![Span {
+                text: fit(text, width),
+                style: style.into(),
+                base_style: None,
+            }],
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1873,50 +1897,12 @@ impl ProjectDiff {
             .at_width(self.area.map_or(usize::MAX, |area| area.width))
     }
 
-    fn rows(&self, file: usize, documents: &Documents) -> usize {
-        // The first row of every section is its file header.
-        1 + self.editor(file).map_or(1, |editor| {
-            editor.section_len(documents, self.effective_layout())
+    fn sections(&self, documents: &Documents) -> SectionLayout<impl Fn(usize) -> usize> {
+        let layout = self.effective_layout();
+        SectionLayout::new(self.files.len(), move |file| {
+            self.editor(file)
+                .map_or(1, |editor| editor.section_len(documents, layout))
         })
-    }
-
-    fn shifted(
-        &self,
-        mut position: SectionPosition,
-        delta: isize,
-        documents: &Documents,
-    ) -> SectionPosition {
-        let mut remaining = delta.unsigned_abs();
-        while remaining > 0 {
-            if delta >= 0 {
-                let rows = self.rows(position.file, documents);
-                let available = rows.saturating_sub(position.row);
-                if remaining < available {
-                    position.row += remaining;
-                    break;
-                }
-                if position.file + 1 == self.files.len() {
-                    position.row = rows.saturating_sub(1);
-                    break;
-                }
-                remaining -= available;
-                position.file += 1;
-                position.row = 0;
-            } else {
-                if remaining <= position.row {
-                    position.row -= remaining;
-                    break;
-                }
-                if position.file == 0 {
-                    position.row = 0;
-                    break;
-                }
-                remaining -= position.row + 1;
-                position.file -= 1;
-                position.row = self.rows(position.file, documents).saturating_sub(1);
-            }
-        }
-        position
     }
 
     // A cached layout remains usable during a refresh. An unavailable comparison
@@ -1994,7 +1980,7 @@ impl ProjectDiff {
                 isize::try_from(step).unwrap_or(isize::MAX)
             }
         };
-        let next = self.shifted(self.top, delta, documents);
+        let next = self.sections(documents).shifted(self.top, delta);
         if !self.has_text_selection() && (next.file != self.top.file || self.active != next.file) {
             self.active = next.file;
             let row = next.row.saturating_sub(1);
@@ -2060,7 +2046,6 @@ impl ProjectDiff {
         {
             return Some(offset);
         }
-        let height = self.area?.height.saturating_sub(1);
         // A provisional Index comparison has different rows from the incoming HEAD comparison.
         if self.enter_row.is_some()
             || self.awaiting_combined_section(self.active) && !self.retained(self.active)
@@ -2068,24 +2053,18 @@ impl ProjectDiff {
         {
             return None;
         }
-        let cursor = self.cursor_position(documents)?;
-        if cursor < self.top {
-            return None;
-        }
-        let mut row = cursor.row;
-        for file in self.top.file..cursor.file {
-            row += self.rows(file, documents);
-            if row >= height + self.top.row {
-                return None;
-            }
-        }
-        let offset = row - self.top.row;
-        (offset < height).then(|| isize::try_from(offset).expect("a terminal row fits an isize"))
+        self.viewport_offset(self.cursor_position(documents)?, documents)
+    }
+
+    fn viewport_offset(&self, cursor: SectionPosition, documents: &Documents) -> Option<isize> {
+        let height = self.area?.height.saturating_sub(1);
+        self.sections(documents).offset(self.top, cursor, height)
     }
 
     fn restore_cursor_offset(&mut self, offset: isize, documents: &Documents) {
         if let Some(cursor) = self.cursor_position(documents) {
-            self.top = self.shifted(cursor, -offset, documents);
+            let top = self.sections(documents).shifted(cursor, -offset);
+            self.top = top;
             self.top_line = None;
             self.cursor = ViewportCursor::Last(self.source_cursor(documents));
         }
@@ -2263,19 +2242,17 @@ impl ProjectDiff {
         let distance = isize::try_from(motion.distance()).unwrap_or(isize::MAX);
         let delta = if down { distance } else { -distance };
         let cursor = self.cursor_position(documents).unwrap_or(self.top);
-        let target = self.shifted(cursor, delta, documents);
-        let mut top = self.shifted(self.top, delta, documents);
+        let target = self.sections(documents).shifted(cursor, delta);
+        let mut top = self.sections(documents).shifted(self.top, delta);
         let mut row = target.row.saturating_sub(1);
         if self.effective_layout() == Layout::Split
             && let Some(editor) = self.editor(target.file)
         {
             let destination =
                 editor.page_row(documents, row, target.file == self.active && baseline, down);
-            top = self.shifted(
-                top,
-                destination.cast_signed() - row.cast_signed(),
-                documents,
-            );
+            top = self
+                .sections(documents)
+                .shifted(top, destination.cast_signed() - row.cast_signed());
             row = destination;
         }
         self.set_top(top);
@@ -2594,7 +2571,7 @@ impl ProjectDiff {
             } else if self.editor(file).is_none() && distance < height {
                 // Visible placeholders can load concurrently, but their height
                 // cannot predict which offscreen files to prefetch.
-                distance += self.rows(file, documents).saturating_sub(row);
+                distance += self.sections(documents).rows(file).saturating_sub(row);
                 if distance >= height {
                     break;
                 }
@@ -2934,13 +2911,14 @@ impl ProjectDiff {
         };
         let bottom = isize::try_from(height.saturating_sub(1))
             .expect("the viewport fits the terminal height");
-        if self.top <= first && last <= self.shifted(self.top, bottom, documents) {
+        if self.top <= first && last <= self.sections(documents).shifted(self.top, bottom) {
             return;
         }
 
         let offset = hunk_cursor_offset(height, rows.len(), cursor.row - first.row);
         let offset = isize::try_from(offset).expect("the cursor offset fits the terminal height");
-        self.set_top(self.shifted(cursor, -offset, documents));
+        let top = self.sections(documents).shifted(cursor, -offset);
+        self.set_top(top);
     }
 
     fn reveal_cursor_in_viewport(&mut self, documents: &Documents, layout: Layout, height: usize) {
@@ -2956,10 +2934,11 @@ impl ProjectDiff {
         {
             self.top.row = 1 + editor.section_top_row(documents, layout, line);
         }
-        self.top.row = self
-            .top
-            .row
-            .min(self.rows(self.top.file, documents).saturating_sub(1));
+        let last_row = self
+            .sections(documents)
+            .rows(self.top.file)
+            .saturating_sub(1);
+        self.top.row = self.top.row.min(last_row);
         let cursor = self.source_cursor(documents);
         let follow = self
             .active_editor()
@@ -2975,7 +2954,7 @@ impl ProjectDiff {
                 self.reveal_hunk(documents, height, position, rows);
             } else {
                 let last = isize::try_from(height.saturating_sub(1)).unwrap_or(isize::MAX);
-                let earliest = self.shifted(position, -last, documents);
+                let earliest = self.sections(documents).shifted(position, -last);
                 self.set_top(self.top.clamp(earliest, position));
             }
         }
@@ -2986,6 +2965,20 @@ impl ProjectDiff {
         {
             self.top_line = editor.section_top_line(documents, layout, row);
         }
+    }
+
+    fn pending_file_side(&self, file: usize, pages: &Pages) -> Option<DiffSide> {
+        let target = &self.files[file];
+        pages.pending_git_file_side(&target.path).or_else(|| {
+            if !self.retained(file) {
+                return None;
+            }
+            match (&target.staged, &target.unstaged) {
+                (Some(_), None) => Some(DiffSide::Staged),
+                (None, Some(_)) => Some(DiffSide::Unstaged),
+                _ => None,
+            }
+        })
     }
 
     fn render(
@@ -3002,29 +2995,6 @@ impl ProjectDiff {
         ),
     ) {
         self.layout_sections(documents, area, state);
-        self.render_sections(
-            frame,
-            area,
-            documents,
-            focused,
-            pages,
-            (config, statuslines),
-        );
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The project walks visible sections in screen order so file headers, comparison content, and loading rows use the same remaining viewport."
-    )]
-    fn render_sections(
-        &mut self,
-        frame: &mut Frame,
-        area: PreviewArea,
-        documents: &mut Documents,
-        focused: bool,
-        pages: &Pages,
-        (config, statuslines): (Option<&zess_plugin::StatusConfig>, &mut Statuslines),
-    ) {
         if self.files.is_empty() {
             return;
         }
@@ -3042,54 +3012,35 @@ impl ProjectDiff {
         let height = area.height.saturating_sub(1);
         self.reveal_cursor_in_viewport(documents, layout, height);
 
-        let mut y = 0;
-        let mut row = self.top.row;
-        for file in self.top.file..self.files.len() {
-            if y == height {
-                break;
-            }
-            if row == 0 {
-                add_rows(
-                    frame,
-                    PreviewArea {
-                        y: area.y + y,
-                        height: 1,
-                        ..area
+        let visible = self
+            .sections(documents)
+            .visible(self.top, PreviewArea { height, ..area });
+        for section in visible {
+            let file = section.file;
+            if let Some(header) = section.header {
+                let row = file_header(
+                    FileHeader {
+                        title: &self.comparison_title(&self.files[file]),
+                        style: "status.diff",
                     },
-                    vec![header(
-                        &self.comparison_title(&self.files[file]),
-                        area.width,
-                    )],
+                    header.width,
+                    self.editor(file).and_then(DiffEditor::worktree_pane),
+                    documents,
+                    state,
+                    config,
                 );
-                y += 1;
-                row = 1;
-                if y == height {
-                    break;
-                }
+                add_rows(frame, header, vec![row]);
             }
-            let body_height = (height - y).min(self.rows(file, documents).saturating_sub(row));
-            let body = PreviewArea {
-                y: area.y + y,
-                height: body_height,
-                ..area
-            };
+            let body = section.body;
+            if body.height == 0 {
+                continue;
+            }
             let viewport = SectionViewport {
                 body,
                 filler_char,
-                first_display_row: row - 1,
+                first_display_row: section.first_display_row,
                 layout,
-                file_side: pages
-                    .pending_git_file_side(&self.files[file].path)
-                    .or_else(|| {
-                        if !self.retained(file) {
-                            return None;
-                        }
-                        match (&self.files[file].staged, &self.files[file].unstaged) {
-                            (Some(_), None) => Some(DiffSide::Staged),
-                            (None, Some(_)) => Some(DiffSide::Unstaged),
-                            _ => None,
-                        }
-                    }),
+                file_side: self.pending_file_side(file, pages),
             };
             let Some(key) = self.key(file) else {
                 return;
@@ -3109,8 +3060,6 @@ impl ProjectDiff {
                     section_focused,
                     selected.as_ref(),
                 );
-                y += body_height;
-                row = 0;
                 continue;
             }
             let changes = self.changes.borrow();
@@ -3128,50 +3077,16 @@ impl ProjectDiff {
                         selected.as_ref(),
                     );
                 }
-                (_, Some(cache)) if row == 1 && body_height > 0 && body.width > 0 => {
-                    let message = match &cache.content {
-                        Ok(document) => {
-                            let show_loading = cache.revision == revision
-                                && !loading.is_empty()
-                                && documents.is_waiting_for_document(document.buffer_id)
-                                && statuslines.show_loading_at(cache.loading_deadline);
-                            show_loading.then_some((loading, "status"))
-                        }
-                        Err(error) => Some((comparison_message(error), "error")),
-                    };
-                    if let Some((text, style)) = message {
-                        add_rows(
-                            frame,
-                            body,
-                            vec![FrameRow {
-                                spans: vec![Span {
-                                    text: fit(text, body.width),
-                                    style: style.into(),
-                                    base_style: None,
-                                }],
-                            }],
-                        );
+                (_, Some(cache)) if section.first_display_row == 0 && body.width > 0 => {
+                    if let Some(message) =
+                        cache.message(revision, documents, statuslines, loading, body.width)
+                    {
+                        add_rows(frame, body, vec![message]);
                     }
                 }
                 _ => {}
             }
-            y += body_height;
-            row = 0;
         }
-    }
-
-    fn section_at_screen_row(
-        &self,
-        area: PreviewArea,
-        row: u16,
-        documents: &Documents,
-    ) -> Option<SectionPosition> {
-        let y = usize::from(row) - area.y;
-        if y >= area.height.saturating_sub(1) {
-            return None;
-        }
-        let offset = isize::try_from(y).unwrap_or(isize::MAX);
-        Some(self.shifted(self.top, offset, documents))
     }
 
     #[expect(
@@ -3188,9 +3103,16 @@ impl ProjectDiff {
             .area
             .filter(|area| area.contains(event.column.into(), event.row.into()));
         let position = match event.kind {
-            MouseKind::Press | MouseKind::DoubleClick | MouseKind::Drag => {
-                area.and_then(|area| self.section_at_screen_row(area, event.row, documents))
-            }
+            MouseKind::Press | MouseKind::DoubleClick | MouseKind::Drag => area.and_then(|area| {
+                self.sections(documents).at_screen_row(
+                    self.top,
+                    PreviewArea {
+                        height: area.height.saturating_sub(1),
+                        ..area
+                    },
+                    event.row,
+                )
+            }),
             _ => None,
         };
         if position
@@ -4425,11 +4347,8 @@ impl Workbench {
                 } else {
                     ("normal", None, 0)
                 };
-            let view = state.views.iter().find(|view| view.buffer_id == buffer_id);
-            let options = view
-                .and_then(|view| view.options.as_ref())
-                .or_else(|| config.and_then(|config| config.view_options.get("text")))
-                .unwrap_or(&state.text_options);
+            let (view, _, options) =
+                text_view_options(state, DocumentPane { view_id, buffer_id }, config);
             let content = position.map_or(StatusContent::None, |position| {
                 let deleted = state
                     .buffers
@@ -4443,7 +4362,10 @@ impl Workbench {
                 view_id,
                 buffer_id,
                 active: focused,
-                modified: self.documents.modified(buffer_id).unwrap_or(false),
+                modified: editor
+                    .and_then(DiffEditor::worktree_pane)
+                    .and_then(|pane| self.documents.modified(pane.buffer_id))
+                    .unwrap_or(false),
                 width: area.width,
                 mode: Some(
                     if project.has_text_selection() {

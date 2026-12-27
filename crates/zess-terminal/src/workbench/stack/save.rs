@@ -11,15 +11,6 @@ pub(super) struct PendingSave {
 }
 
 impl Workbench {
-    pub(super) fn document_modified(&self, id: u64, state: &SessionSnapshot) -> bool {
-        self.documents.modified(id).unwrap_or_else(|| {
-            state
-                .buffers
-                .iter()
-                .any(|buffer| buffer.id == id && buffer.modified)
-        })
-    }
-
     pub(in crate::workbench) fn save_targets<'a>(
         &self,
         layers: impl Iterator<Item = &'a Layer>,
@@ -37,7 +28,7 @@ impl Workbench {
             for &id in layer.content.document_ids() {
                 documents
                     .entry(id)
-                    .or_insert_with(|| self.document_modified(id, state));
+                    .or_insert_with(|| self.documents.is_modified(id, state));
             }
         }
         (documents, pages)

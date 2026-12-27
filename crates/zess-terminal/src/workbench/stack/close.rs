@@ -86,7 +86,7 @@ impl Workbench {
                 .copied()
                 .collect::<BTreeSet<_>>();
             for &buffer_id in closing.documents.intersection(&targeted) {
-                if self.document_modified(buffer_id, state) {
+                if self.documents.is_modified(buffer_id, state) {
                     effects.push(Effect::Command(CommandAction::DiscardDocument {
                         buffer_id,
                     }));
@@ -159,7 +159,7 @@ impl Workbench {
         let unsaved = closing
             .documents
             .iter()
-            .any(|&id| self.document_modified(id, state))
+            .any(|&id| self.documents.is_modified(id, state))
             || closing.models.iter().any(|&id| self.pages.modified(id));
         ensure!(!unsaved, "Save unsaved changes before closing these views.");
 

@@ -404,7 +404,7 @@ impl Workbench {
                 view_id,
                 buffer_id,
                 active: focused && !self.editor.help_focused(),
-                modified: self.documents.modified(buffer_id).unwrap_or(false),
+                modified: self.documents.is_modified(buffer_id, state),
                 loading,
                 width: area.width,
                 mode: Some(mode.into()),

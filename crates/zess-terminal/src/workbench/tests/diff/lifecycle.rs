@@ -747,6 +747,113 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
     );
 }
 
+fn project_headers(frame: &Frame) -> Vec<&str> {
+    frame
+        .rows
+        .iter()
+        .flat_map(|row| &row.spans)
+        .filter(|span| span.style == "status.diff")
+        .map(|span| span.text.trim_end())
+        .collect()
+}
+
+#[test]
+fn file_headers_use_the_document_status_format_until_save_is_acknowledged() {
+    let (mut workbench, mut state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "quit");
+    // Keep the cursor on the same display row when narrowing the pane.
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    state.text_options = json!({"soft-wrap": false});
+    let mut catalog = workbench.editor.catalog().unwrap().clone();
+    catalog.status.builtin_statuslines.insert("default".into());
+    catalog
+        .status
+        .status_formats
+        .insert("modified".into(), " !".into());
+    workbench.set_catalog(catalog);
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 7,
+                version: 2,
+                modified: true,
+                readonly: false,
+                language: None,
+                path: None,
+                text: "alpha edited\n".into(),
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(project_headers(&frame), ["alpha.txt !", "beta.txt"]);
+    let mut catalog = workbench.editor.catalog().unwrap().clone();
+    catalog
+        .status
+        .view_options
+        .insert("text".into(), json!({"status-formats":{"modified":" •"}}));
+    workbench.set_catalog(catalog);
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(project_headers(&frame), ["alpha.txt •", "beta.txt"]);
+    let status = frame
+        .rows
+        .last()
+        .unwrap()
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect::<String>();
+    assert!(status.contains("alpha.txt •"));
+
+    command(&mut workbench, &state, "write");
+    let [
+        DocumentRequest::Save {
+            buffer_id: 7,
+            sequence,
+            version,
+            ..
+        },
+    ] = workbench.documents.requests()[..]
+    else {
+        panic!("only the modified file should have a pending save")
+    };
+    let narrow = workbench.render(&state, 9, 18).unwrap();
+    assert_eq!(project_headers(&narrow), ["alpha.t •", "beta.txt"]);
+
+    workbench
+        .apply_document(
+            DocumentEvent::Saved {
+                buffer_id: 7,
+                sequence,
+                version,
+            },
+            &state,
+        )
+        .unwrap();
+    let saved = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(project_headers(&saved), ["alpha.txt", "beta.txt"]);
+}
+
+#[test]
+fn switching_to_the_index_hides_the_unsaved_worktree_marker() {
+    let (mut workbench, state, _) = open_explicit_staged_comparison(true);
+    command(&mut workbench, &state, "git.diff.show-unstaged");
+    command(&mut workbench, &state, "insert");
+    workbench.paste("unsaved ", &state).unwrap();
+    command(&mut workbench, &state, "escape");
+    let live = workbench.render(&state, 100, 20).unwrap();
+    assert_eq!(project_headers(&live), ["[Unstaged] note.txt [+]"]);
+
+    command(&mut workbench, &state, "git.diff.show-staged");
+    let staged = workbench.render(&state, 100, 20).unwrap();
+    assert_eq!(project_headers(&staged), ["[Staged] note.txt"]);
+    command(&mut workbench, &state, "git.diff.show-unstaged");
+    let live = workbench.render(&state, 100, 20).unwrap();
+    assert_eq!(project_headers(&live), ["[Unstaged] note.txt [+]"]);
+}
+
 #[test]
 fn an_updated_git_status_keeps_the_project_diffs_unsaved_worktree_text() {
     let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
