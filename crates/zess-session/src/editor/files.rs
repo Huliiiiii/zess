@@ -1,6 +1,7 @@
 use super::*;
 use helix_core::{Position, pos_at_coords};
 use helix_stdx::{Url, path};
+use zess_plugin::review::IndexRepresentation;
 use zess_services::{FileRead, QueryPoll, QueryResult, QueryTask};
 
 pub(super) struct FileWatch {
@@ -211,7 +212,10 @@ impl Session {
             "Git source file no longer exists"
         );
         let index = match self.buffers.get(&source_buffer_id) {
-            Some(Buffer::Snapshot { id, text }) if id.commit == "index" && id.path == path => {
+            Some(Buffer::Snapshot { id, text })
+                if id.index_representation() == Some(IndexRepresentation::Blob)
+                    && id.path == path =>
+            {
                 Some(text.text())
             }
             Some(Buffer::Text(text)) if text.path() == Some(absolute.as_path()) => None,

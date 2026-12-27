@@ -1490,6 +1490,58 @@ impl ProjectDiff {
         })
     }
 
+    pub(super) fn combined_head(&self) -> Option<&DiffTarget> {
+        self.combined_editor(self.active)?;
+        self.files[self.active].staged.as_ref()
+    }
+
+    pub(super) fn quote_selection(
+        &self,
+        editor: &DiffEditor,
+        documents: &Documents,
+    ) -> Result<(SectionSource, Option<std::ops::Range<usize>>)> {
+        ensure!(self.active_fresh(), "Wait for the Git comparison to finish");
+        ensure!(
+            !editor.cursor_on_fold_marker(documents),
+            "Expand the fold to select a source line"
+        );
+        let Some(selection) = &self.text_selection else {
+            return Ok((editor.cursor_source_line(documents)?.0, None));
+        };
+        self.ensure_selection_head_ready(selection, documents)?;
+        ensure!(
+            selection.anchor.file == self.active && selection.head.file == self.active,
+            "Select lines in a single file to comment"
+        );
+        ensure!(
+            selection.sources.get(&self.active).copied()
+                == self.source_revision(self.active, documents),
+            "The comparison changed. Select the lines again"
+        );
+        let selection = self
+            .section_selection(self.active, documents)
+            .context("Wait for the Git comparison to finish")?;
+        match selection {
+            SectionSelection::Source { source, range } => Ok((source, Some(range))),
+            SectionSelection::Unified {
+                layout,
+                original,
+                current,
+            } => {
+                let mut deletions = original
+                    .into_iter()
+                    .flat_map(|range| editor.unified_deletions(documents, layout, range));
+                match (current, deletions.next()) {
+                    (Some(range), None) => Ok((SectionSource::Current, Some(range))),
+                    (None, Some((_, range))) if deletions.next().is_none() => {
+                        Ok((SectionSource::Baseline, Some(range)))
+                    }
+                    _ => anyhow::bail!("Select a continuous range on one side of the diff"),
+                }
+            }
+        }
+    }
+
     fn selected_text(&self, documents: &Documents) -> Result<(String, char)> {
         let selection = self
             .text_selection

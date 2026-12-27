@@ -671,6 +671,13 @@ impl RemoteOptions {
         }
     }
 
+    pub(crate) fn call_plugin(&self, call: zess_protocol::PluginCall) -> Result<serde_json::Value> {
+        match self.request(ProxyOperation::PluginCall { call })? {
+            ProxyResponse::PluginResult { value } => Ok(value),
+            _ => bail!("unexpected remote response to plugin call"),
+        }
+    }
+
     pub fn sessions(&self) -> Result<Vec<SessionInfo>> {
         let response = self.request(ProxyOperation::List)?;
         self.remember_session_list(response)
@@ -732,6 +739,9 @@ impl RemoteOptions {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ProxyResponse {
+    PluginResult {
+        value: serde_json::Value,
+    },
     Sessions {
         sessions: Vec<SessionInfo>,
     },
@@ -1028,6 +1038,12 @@ fn prepare_proxy(
     confirm: impl FnOnce(&SessionInfo) -> Result<bool, ConnectionError>,
 ) -> Result<ProxyOutput, ConnectionError> {
     let result = match request.operation {
+        ProxyOperation::PluginCall { call } => {
+            let value = manager
+                .call_plugin(call)
+                .map_err(ConnectionError::non_retryable)?;
+            Ok(ProxyResponse::PluginResult { value })
+        }
         ProxyOperation::AttachSession {
             session_id,
             opening,

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use zess_filter::QueryKind;
 use zess_git::DiffSide;
+use zess_plugin::review::ReviewCommand;
 use zess_plugin::{
     BindingCatalog, CommandCount, ConfirmationAction, HostRequest, KeyScopeId, ModeId, Navigation,
     OUTLINE, PaneCommand, PreviewArea, RestartTarget,
@@ -54,6 +55,8 @@ use layer::Draft;
 mod panes;
 mod presentation;
 mod project_edits;
+mod quote;
+mod review;
 mod stack;
 use stack::{JumpLocation, JumpRestore};
 mod surface;
@@ -142,10 +145,16 @@ pub(super) struct JumpSource {
     origin: Option<JumpLocation>,
 }
 
+#[derive(Clone, Copy)]
+enum JumpDestination {
+    Position(Option<usize>),
+    Review { start_line: usize, end_line: usize },
+}
+
 struct DocumentJump {
     source: JumpSource,
     buffer_id: u64,
-    position: Option<usize>,
+    destination: JumpDestination,
     version: u64,
 }
 
@@ -215,6 +224,7 @@ pub(super) struct Workbench {
     prompt: Option<PromptTarget>,
     clipboard: Option<(TextTarget, ClipboardRead, Option<JumpLocation>)>,
     draft: Option<Draft>,
+    review: review::ReviewDrafts,
     submitted_prompt: Option<(u64, String)>,
     page_count: CommandCount,
 }
@@ -638,7 +648,7 @@ impl Workbench {
             && self.git_project_visible())
             || (scopes.contains(&scope_id("git-diff-editor")) && self.active_git_comparison())
             || (!self.git_sidebar_focused() && self.pages.has_git_preview());
-        if can_change_layout {
+        if self.draft.is_none() && can_change_layout {
             scopes.push(scope_id("git-diff-layout"));
         }
         // Page bindings take precedence over defaults for a particular hunk or selection.
@@ -647,7 +657,7 @@ impl Workbench {
             .position(|id| *id == scope_id("git-project-diff"))
             .map(|index| scopes.remove(index));
         let git_operations_start = scopes.len();
-        if matches!(mode, ModeId::NORMAL | ModeId::SELECT) {
+        if self.draft.is_none() && matches!(mode, ModeId::NORMAL | ModeId::SELECT) {
             self.git_operation_key_scopes(state, &mut scopes);
         }
         let git_operations = git_operations_start..scopes.len();
@@ -1038,6 +1048,7 @@ impl Workbench {
             pages.restore(workspace);
         }
 
+        self.review.drafts.clone_from(&saved.review_drafts);
         self.draft = None;
         if let Some(draft) = &saved.draft {
             self.restore_draft(draft)?;
@@ -1057,6 +1068,7 @@ impl Workbench {
             layer_watermark: self.stack.next_id,
             page_watermarks: self.pages.page_watermarks(),
             draft: self.draft.as_ref().map(Draft::snapshot),
+            review_drafts: self.review.drafts.clone(),
             ..Default::default()
         };
         self.snapshot_stacks(&mut saved);
@@ -1202,7 +1214,7 @@ impl Workbench {
         let DocumentJump {
             ref source,
             buffer_id,
-            position,
+            destination,
             version,
         } = jump;
         if !self.workspace_available()
@@ -1212,7 +1224,14 @@ impl Workbench {
             return Ok(());
         }
         match self.documents.synchronized_version(buffer_id) {
-            Some(actual) if actual > version => return Ok(()),
+            Some(actual) if actual > version => {
+                if matches!(destination, JumpDestination::Review { .. }) {
+                    anyhow::bail!(
+                        "Review source changed while opening. The original excerpt is still shown."
+                    );
+                }
+                return Ok(());
+            }
             Some(actual) if actual == version => {}
             _ => {
                 if self.documents.contains(buffer_id)
@@ -1231,8 +1250,33 @@ impl Workbench {
         {
             return Ok(());
         }
+        let selection = match destination {
+            JumpDestination::Position(_) => None,
+            JumpDestination::Review {
+                start_line,
+                end_line,
+            } => {
+                let doc = self
+                    .documents
+                    .text(buffer_id)
+                    .context("Review source unavailable")?;
+                ensure!(
+                    start_line > 0 && start_line <= end_line && end_line <= doc.line_count(),
+                    "Review source changed. The original excerpt is still shown."
+                );
+                Some(zess_text::Selection::single(
+                    doc.line_to_char(start_line - 1),
+                    doc.line_to_char(end_line),
+                ))
+            }
+        };
         self.visit_jump_document(view, buffer_id)?;
-        if let Some(position) = position {
+        if let Some(selection) = selection {
+            self.documents.edit(buffer_id, view, |doc| {
+                doc.restore_selection(view, selection);
+                Ok(TextEffect::default())
+            })?;
+        } else if let JumpDestination::Position(Some(position)) = destination {
             self.documents.edit(buffer_id, view, |doc| {
                 doc.select_at(view, position, false);
                 Ok(TextEffect::default())
@@ -1250,19 +1294,29 @@ impl Workbench {
         version: u64,
         state: &SessionSnapshot,
     ) -> Result<()> {
-        if !self.workspace_available()
-            || self.active_pane() != Some(source.pane)
-            || !is_document(state, buffer_id)
-        {
+        self.start_document_jump(
+            DocumentJump {
+                source,
+                buffer_id,
+                destination: JumpDestination::Position(position),
+                version,
+            },
+            state,
+        )
+    }
+
+    fn start_document_jump(&mut self, jump: DocumentJump, state: &SessionSnapshot) -> Result<()> {
+        if !self.workspace_available() || self.active_pane() != Some(jump.source.pane) {
             return Ok(());
         }
-        self.documents.open(buffer_id);
-        self.document_jump = Some(DocumentJump {
-            source,
-            buffer_id,
-            position,
-            version,
-        });
+        if !is_document(state, jump.buffer_id) {
+            if matches!(jump.destination, JumpDestination::Review { .. }) {
+                anyhow::bail!("Review source is unavailable. The original excerpt is still shown.");
+            }
+            return Ok(());
+        }
+        self.documents.open(jump.buffer_id);
+        self.document_jump = Some(jump);
         self.apply_document_jump(state)
     }
 
@@ -1273,6 +1327,26 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Result<bool> {
         let (buffer_id, position, version) = match *outcome {
+            CommandOutcome::ReviewSourceOpened {
+                buffer_id,
+                version,
+                start_line,
+                end_line,
+            } => {
+                self.start_document_jump(
+                    DocumentJump {
+                        source,
+                        buffer_id,
+                        version,
+                        destination: JumpDestination::Review {
+                            start_line,
+                            end_line,
+                        },
+                    },
+                    state,
+                )?;
+                return Ok(true);
+            }
             CommandOutcome::DocumentLocationOpened {
                 buffer_id,
                 position,
@@ -1346,15 +1420,17 @@ impl Workbench {
         !self.documents.has_pending()
             && !self.documents.has_closed_edits()
             && self.submitted_prompt.is_none()
+            && !self.review.publishing()
             && self.discarding_scratch.is_empty()
     }
 
     pub(super) fn offline_leave_notice(&self, state: &SessionSnapshot) -> Option<String> {
         self.leave_notice(state).or_else(|| {
-            (!self.detach_synchronized() || self.draft.is_some()).then(|| {
-                "Workspace unavailable; reconnect to synchronize pending changes before leaving"
-                    .into()
-            })
+            (!self.detach_synchronized() || self.draft.is_some() || !self.review.drafts.is_empty())
+                .then(|| {
+                    "Workspace unavailable; reconnect to synchronize pending changes before leaving"
+                        .into()
+                })
         })
     }
 
@@ -1552,7 +1628,9 @@ impl Workbench {
         self.sync_project_edits()?;
         self.activate_git_project();
         self.finish_git_project_symbol(&mut effects);
-        self.apply_document_jump(state)?;
+        if let Err(error) = self.apply_document_jump(state) {
+            effects.push(Effect::Error(zess_error::ErrorReport::capture(&error)));
+        }
         if let Some((buffer_id, target)) = close {
             self.close_document(buffer_id, target, false, state, &mut effects)?;
         }
@@ -1599,6 +1677,10 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> bool {
         if !force {
+            if let Some(notice) = self.review_exit_notice() {
+                effects.push(Effect::Notice(notice.into()));
+                return false;
+            }
             if let Some(notice) = self.documents.closed_notice() {
                 effects.push(Effect::Notice(notice));
                 return false;
@@ -2551,6 +2633,13 @@ impl Workbench {
         {
             return Ok(());
         }
+        if let Some(command) = ReviewCommand::parse(name) {
+            ensure!(
+                arg.unwrap_or_default().is_empty(),
+                "{name} takes no argument"
+            );
+            return self.review_command(command, state, effects);
+        }
         if let Some(target) = RestartTarget::parse(name) {
             ensure!(
                 arg.unwrap_or_default().is_empty(),
@@ -2834,6 +2923,9 @@ impl Workbench {
                 self.documents.resolve(pane.buffer_id, keep_local)?;
             }
             "exit" => {
+                if let Some(notice) = self.review_exit_notice() {
+                    anyhow::bail!("{notice}");
+                }
                 if let Some(notice) = self.leave_notice(state) {
                     anyhow::bail!("{notice}");
                 }
@@ -3165,8 +3257,8 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
-        if self.layer_pending(key, effects)? {
-            return Ok(true);
+        if self.draft.is_some() {
+            return self.layer_pending(key, effects);
         }
         if let Some((text, pane)) = self.active_git_baseline() {
             if text.has_pending_input(BASELINE_VIEW) {

@@ -5,7 +5,7 @@ use zess_protocol::{
     CommandAction, CommandOutcome, OperationResult, RequestId, ServerInstanceId, ServerMessage,
 };
 
-use super::{Connection, PublishedState};
+use super::{Connection, terminals::Terminal};
 use crate::Session;
 
 #[cfg(all(test, unix))]
@@ -83,9 +83,10 @@ impl OperationTable {
         request_id: RequestId,
         action: CommandAction,
         session: &mut Session,
-        published: &mut PublishedState,
+        terminal: &mut Terminal,
         exit_policy: zess_plugin::OnClientExit,
     ) -> (OperationResult, Option<ServerMessage>) {
+        let published = &mut terminal.published;
         let operations = self.clients.entry(client.to_owned()).or_default();
         if let Some(operation) = operations.unacknowledged.get(&request_id) {
             return (
@@ -112,6 +113,19 @@ impl OperationTable {
         operations.last_started = request_id.0;
         let token = format!("{client}:{}", request_id.0);
         let outcome = session.begin_client_operation(&token, &action, exit_policy);
+        // Only a forced exit can succeed with an unfinished page editor.
+        if matches!(
+            action,
+            CommandAction::ClientExit { .. } | CommandAction::ForceClientExit { .. }
+        ) && matches!(outcome, Some(CommandOutcome::Applied))
+            && session.finish_page_editor(client)
+        {
+            terminal
+                .workspace_view
+                .as_mut()
+                .expect("a deferred page editor belongs to a saved workspace")
+                .draft = None;
+        }
         let delta = published.refresh(session);
         let operation = Operation {
             action,

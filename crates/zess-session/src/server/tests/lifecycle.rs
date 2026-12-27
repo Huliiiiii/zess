@@ -1,5 +1,6 @@
 mod documents;
 mod page_effects;
+mod plugin_call;
 mod restart;
 
 use super::*;
@@ -426,9 +427,11 @@ fn a_new_terminal_recovers_the_last_confirmed_workspace_view() {
         )]
         .into(),
         draft: Some(WorkspaceDraft {
-            purpose: "commit-message".into(),
+            target: zess_protocol::workspace_view::WorkspaceDraftTarget::Page {
+                purpose: "commit-message".into(),
+                inline: false,
+            },
             text: "界".repeat(MAX_INPUT_BYTES / 3 + 1),
-            inline: false,
             position: DocumentViewState {
                 ranges: vec![zess_protocol::TextRange { anchor: 0, head: 0 }],
                 primary: 0,

@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
-    BindingCatalog, BindingCommand, BufferKindId, BufferKindName, BufferPluginHandle,
+    BindingCatalog, BindingCommand, BufferKindId, BufferKindName, BufferPluginHandle, CliHandler,
     CommandCatalog, CommandImplementation, EditorOptions, HostRequest, IdentityRegistry, Keymap,
     ModeId, OUTLINE, OutlineAction, PluginRegistrar,
 };
@@ -64,6 +64,7 @@ pub struct Registry<H> {
     identities: IdentityRegistry,
     buffers: BTreeMap<BufferKindId, BufferBackend<H>>,
     catalog: CommandCatalog,
+    cli: BTreeMap<String, Option<CliHandler>>,
     commands: BTreeMap<String, CommandImplementation<H>>,
     catalog_revision: u64,
     pub apis: BTreeMap<String, H>,
@@ -88,6 +89,7 @@ impl<H> Registry<H> {
         Self {
             keymap: Keymap::with_identities(identities.clone()),
             catalog: CommandCatalog::default(),
+            cli: BTreeMap::new(),
             identities,
             buffers: BTreeMap::new(),
             commands: BTreeMap::new(),
@@ -313,6 +315,24 @@ impl<H> Registry<H> {
         self.catalog.register_alias(alias, name);
     }
 
+    pub fn validate_cli(&self) -> Result<()> {
+        for (namespace, handler) in &self.cli {
+            anyhow::ensure!(
+                handler.is_some(),
+                "duplicate plugin CLI namespace: {namespace}"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn cli_handler(&self, namespace: &str) -> Result<CliHandler> {
+        self.cli
+            .get(namespace)
+            .with_context(|| format!("unknown plugin CLI namespace: {namespace}"))?
+            .clone()
+            .with_context(|| format!("duplicate plugin CLI namespace: {namespace}"))
+    }
+
     pub fn lookup_command(&self, name: &str) -> Result<(&str, &CommandImplementation<H>)> {
         let name = self.catalog.resolve_name(name);
         self.commands
@@ -532,6 +552,14 @@ impl<H> Registry<H> {
 }
 
 impl<H> PluginRegistrar for Registry<H> {
+    fn register_cli(&mut self, namespace: &str, handler: CliHandler) {
+        // A conflict disables the namespace regardless of registration order.
+        self.cli
+            .entry(namespace.to_owned())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(handler));
+    }
+
     fn view_defaults(&mut self, kind: &str, mut options: Map<String, Value>) {
         let kind = self.identities.intern_buffer_kind(kind);
         if let Some(configured) = self.view_options.remove(&kind) {

@@ -980,6 +980,7 @@ fn editor_options_validate_types_before_replacing_settings() {
         EditorOptions {
             directory_page: zess_plugin::DirectoryPage::Files,
             mouse: true,
+            review_notifications: true,
             scroll_lines: 3,
             preview_debounce: Duration::from_millis(150),
         }
@@ -987,7 +988,7 @@ fn editor_options_validate_types_before_replacing_settings() {
     runtime
         .load(&directory.write(
             "options.w",
-            "configure\n  editor\n    directory-page \"git\"\n    mouse #f\n    scroll-lines 5\n    preview-debounce-ms 0\n",
+            "configure\n  editor\n    directory-page \"git\"\n    mouse #f\n    review-notifications #f\n    scroll-lines 5\n    preview-debounce-ms 0\n",
         ))
         .unwrap();
     assert_eq!(
@@ -995,6 +996,7 @@ fn editor_options_validate_types_before_replacing_settings() {
         EditorOptions {
             directory_page: zess_plugin::DirectoryPage::Git,
             mouse: false,
+            review_notifications: false,
             scroll_lines: 5,
             preview_debounce: Duration::ZERO,
         }
@@ -1048,11 +1050,45 @@ fn editor_options_validate_types_before_replacing_settings() {
             EditorOptions {
                 directory_page: zess_plugin::DirectoryPage::Git,
                 mouse: false,
+                review_notifications: false,
                 scroll_lines: 5,
                 preview_debounce: Duration::from_millis(275),
             }
         );
     }
+}
+
+#[test]
+fn plugin_cli_only_exposes_explicit_namespaces() -> Result<()> {
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null)?;
+    runtime.register_native_command(
+        "private",
+        "Editor only",
+        zess_plugin::CommandScope::Workspace,
+    );
+    runtime.register_cli(
+        "echo",
+        Rc::new(|args, stdin| Ok(serde_json::json!([args, stdin]))),
+    );
+    runtime.finish_configuration()?;
+
+    assert!(runtime.call_cli("private", &[], None).is_err());
+    assert_eq!(
+        runtime.call_cli("echo", &["--stdin".into()], Some("raw\n"))?,
+        serde_json::json!([["--stdin"], "raw\n"])
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_plugin_cli_namespaces_prevent_configuration_publication() -> Result<()> {
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null)?;
+    for name in ["first", "second"] {
+        runtime.register_cli("conflict", Rc::new(move |_, _| Ok(Value::from(name))));
+    }
+    assert!(runtime.finish_configuration().is_err());
+    assert!(runtime.call_cli("conflict", &[], None).is_err());
+    Ok(())
 }
 
 #[test]

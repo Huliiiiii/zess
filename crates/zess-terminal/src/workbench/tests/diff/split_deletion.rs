@@ -1,4 +1,5 @@
 use super::*;
+use zess_plugin::review::{IndexRepresentation, ReviewQuote, ReviewSource};
 
 fn split() -> (Workbench, SessionSnapshot, Frame) {
     let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
@@ -66,6 +67,38 @@ fn click(workbench: &mut Workbench, state: &SessionSnapshot, frame: &Frame, colu
 }
 
 #[test]
+fn review_quotes_track_the_source_when_the_right_column_visits_a_deletion() {
+    let (mut workbench, state, frame) = split();
+    let (column, _) = hit(&frame, "current");
+    let (_, row) = hit(&frame, "removed Ω");
+    click(&mut workbench, &state, &frame, column, row);
+    assert_eq!(
+        workbench.review_quote(&state).unwrap(),
+        ReviewQuote {
+            source: ReviewSource::Index {
+                path: "note.txt".into(),
+                representation: IndexRepresentation::Worktree
+            },
+            start_line: 5,
+            end_line: 5,
+            code: "removed Ω\n".into(),
+        }
+    );
+    workbench.key("j", &state, 100).unwrap();
+    assert_eq!(
+        workbench.review_quote(&state).unwrap(),
+        ReviewQuote {
+            source: ReviewSource::Document {
+                path: "note.txt".into()
+            },
+            start_line: 3,
+            end_line: 3,
+            code: "last line".into(),
+        }
+    );
+}
+
+#[test]
 fn clicking_the_blank_half_of_a_deletion_visits_the_original_line() {
     let (mut workbench, state, frame) = split();
     let (column, _) = hit(&frame, "current");
@@ -103,6 +136,7 @@ fn a_selection_from_the_current_side_copies_only_current_text_and_pure_deletions
     for key in ["v", "j", "j", "j", "j"] {
         workbench.key(key, &state, 100).unwrap();
     }
+    assert!(workbench.review_quote(&state).is_err());
     let effects = command(&mut workbench, &state, "yank-to-clipboard");
     assert!(effects.iter().any(|effect| matches!(effect,
         Effect::ClipboardWrite { primary: false, text } if text == "current\nfirst\nx\nremoved Ω\nl"

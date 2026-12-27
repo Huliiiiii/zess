@@ -1214,6 +1214,7 @@ impl Editor {
                     patch_revision,
                     hunks,
                 };
+                self.awaiting_baseline = false;
                 return;
             }
             comparison => comparison,
@@ -1458,10 +1459,10 @@ impl Editor {
     }
 
     pub(crate) const fn invalidate_baseline(&mut self) {
-        self.awaiting_baseline = matches!(self.source, Source::Worktree(_));
+        self.awaiting_baseline = true;
     }
 
-    const fn worktree_action_ready(&self) -> bool {
+    pub(crate) const fn baseline_confirmed(&self) -> bool {
         !self.awaiting_baseline && self.pending_baseline.is_none() && self.optimistic.is_none()
     }
 
@@ -1630,7 +1631,7 @@ impl Editor {
             anyhow::bail!("use the unstage-hunk command in a staged comparison");
         };
         ensure!(
-            self.worktree_action_ready() && self.section_layout_ready(documents),
+            self.baseline_confirmed() && self.section_layout_ready(documents),
             "wait for the Git comparison to finish"
         );
         stage_worktree_lines(
@@ -1673,7 +1674,7 @@ impl Editor {
             anyhow::bail!("open an unstaged comparison to stage a hunk");
         };
         ensure!(
-            self.section_layout_ready(documents) && self.worktree_action_ready(),
+            self.section_layout_ready(documents) && self.baseline_confirmed(),
             "wait for the Git comparison to finish"
         );
         let change = self
@@ -1706,7 +1707,7 @@ impl Editor {
             "open an unstaged comparison to restore a hunk"
         );
         ensure!(
-            self.section_layout_ready(documents) && self.worktree_action_ready(),
+            self.section_layout_ready(documents) && self.baseline_confirmed(),
             "wait for the Git comparison to finish"
         );
         let change = self

@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -51,6 +51,7 @@ mod pages;
 mod preview;
 mod project_history;
 mod resources;
+mod review;
 mod semantic;
 mod snapshot;
 mod status;
@@ -606,6 +607,9 @@ impl Prompt {
 #[derive(Default)]
 struct ClientState {
     fs_revision: u64,
+    review_revision: u64,
+    review_drafts: Option<review::ReviewDrafts>,
+    review_jump: Option<review::PendingJump>,
     resources: resources::Subscriptions,
     client_workspace: zess_protocol::ClientWorkspace,
     stack_documents: HashSet<BufferId>,
@@ -698,6 +702,8 @@ pub struct Session {
     client_state: ClientState,
     active_client: Option<String>,
     parked_clients: HashMap<String, ClientState>,
+    detached_reviews: VecDeque<review::ReviewDrafts>,
+    deferred_page_editors: VecDeque<review::DeferredPageEditor>,
 }
 
 fn private_buffer(
@@ -720,6 +726,7 @@ fn private_buffer(
 }
 
 pub(crate) struct SharedChanges {
+    review_revision: u64,
     filesystem: u64,
     file_changed: bool,
     syntax_changed: bool,
@@ -792,6 +799,8 @@ impl Session {
             exiting: false,
             active_client: None,
             parked_clients: HashMap::new(),
+            detached_reviews: VecDeque::new(),
+            deferred_page_editors: VecDeque::new(),
             client_state: ClientState {
                 width: 80,
                 height: 24,
@@ -950,7 +959,7 @@ impl Session {
     fn request_stop(&mut self, force: bool) -> Result<()> {
         anyhow::ensure!(
             force || !self.modified(),
-            "unsaved buffers; save them first or stop with force"
+            "unsaved changes; save or publish them first or stop with force"
         );
         self.exiting = true;
         Ok(())
@@ -973,7 +982,10 @@ impl Session {
     }
 
     pub fn modified(&self) -> bool {
-        self.client_state.resources.modified()
+        !self.deferred_page_editors.is_empty()
+            || self.client_state.has_review_drafts()
+            || self.other_review_drafts()
+            || self.client_state.resources.modified()
             || self
                 .parked_clients
                 .values()
@@ -1091,6 +1103,7 @@ impl Session {
         }
         SharedChanges {
             filesystem: self.services.borrow().fs_revision(),
+            review_revision: self.builtins.review.borrow().revision(),
             file_changed,
             syntax_changed,
             language_servers_changed,
@@ -1143,7 +1156,10 @@ impl Session {
         let geometry_changed = self.update_plugin_geometry();
         let filesystem_changed = shared.filesystem != self.client_state.fs_revision;
         self.client_state.fs_revision = shared.filesystem;
-        self.tick_resources(filesystem_changed);
+        let review_changed = shared.review_revision != self.client_state.review_revision;
+        self.client_state.review_revision = shared.review_revision;
+        self.poll_review_jump();
+        self.tick_resources(filesystem_changed, review_changed);
         let notified = self.notify_filesystem_changes(filesystem_changed);
         let now = Instant::now();
         let due = self
@@ -1174,6 +1190,7 @@ impl Session {
             || shared.watch_error.is_some()
             || shared.file_changed
             || filesystem_changed
+            || review_changed
             || notified
             || !due.is_empty()
     }
@@ -3965,6 +3982,7 @@ impl Session {
         for &model in models {
             self.discard_page_model(model);
         }
+        self.client_state.discard_review_drafts();
         Ok(())
     }
 
@@ -3990,6 +4008,21 @@ impl Session {
             .context("quit request is no longer pending")?;
         self.client_state.client_actions.remove(index);
         self.client_state.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, .. } if buffer_id == buffer));
+        if force {
+            self.client_state.discard_review_drafts();
+        } else {
+            anyhow::ensure!(
+                !self
+                    .active_client
+                    .as_deref()
+                    .is_some_and(|client| self.has_deferred_page_editor(client)),
+                "finish the input draft or detach to resume it later"
+            );
+            anyhow::ensure!(
+                !self.client_state.has_review_drafts(),
+                "publish your review drafts or detach to resume them later"
+            );
+        }
         anyhow::ensure!(
             force || policy == zess_plugin::OnClientExit::Keep || !self.modified(),
             "unsaved buffers; save them before quitting"

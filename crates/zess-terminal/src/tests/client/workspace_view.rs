@@ -223,10 +223,72 @@ fn detach_waiting_for_workspace_positions_is_cancelled_when_a_fullscreen_file_is
 
 #[test]
 fn detach_is_resent_after_reconnect_and_workspace_save() {
+    use zess_plugin::review::{ReviewDraft, ReviewDraftTarget};
+    use zess_protocol::workspace_view::{WorkspaceDraft, WorkspaceDraftTarget};
+
+    let review = WorkspaceDraftTarget::Review(ReviewDraftTarget::Reply("C2".parse().unwrap()));
+    let page = WorkspaceDraftTarget::Page {
+        purpose: "commit-message".into(),
+        inline: false,
+    };
+    for (target, editor_transferred, queue_transferred) in [
+        (review.clone(), false, false),
+        (review, true, true),
+        (page.clone(), false, false),
+        (page.clone(), true, false),
+        (page.clone(), false, true),
+        (page, true, true),
+    ] {
+        let initial = WorkspaceView {
+            layer_watermark: 5,
+            draft: Some(WorkspaceDraft {
+                target,
+                text: "editing".into(),
+                position: DocumentViewState {
+                    ranges: vec![TextRange { anchor: 3, head: 3 }],
+                    primary: 0,
+                    mode: "insert".into(),
+                    scroll: 0,
+                    horizontal_scroll: 0,
+                    wrapped_anchor: None,
+                },
+            }),
+            review_drafts: vec![ReviewDraft {
+                target: ReviewDraftTarget::Reply("C1".parse().unwrap()),
+                body: "queued".into(),
+            }],
+            ..Default::default()
+        };
+        let mut resumed = initial.clone();
+        if editor_transferred {
+            resumed.draft = None;
+        }
+        if queue_transferred {
+            resumed.review_drafts.clear();
+        }
+        // Differing layout metadata forces a checkpoint before the second detach.
+        resumed.layer_watermark = 0;
+        let saved = retry_detach(initial.clone(), resumed.clone());
+        assert_eq!(saved.layer_watermark, initial.layer_watermark);
+        assert_eq!(saved.draft, resumed.draft);
+        assert_eq!(saved.review_drafts, resumed.review_drafts);
+    }
+}
+
+fn retry_detach(initial: WorkspaceView, resumed: WorkspaceView) -> WorkspaceView {
+    let attachment = |view| ServerMessage::Attached {
+        server_instance: ServerInstanceId("server".into()),
+        context_epoch: 5,
+        documents: Vec::new(),
+        workspace_view: Some(view),
+    };
     let phase = Arc::new(Phase::default());
     let first = ScriptedStream::new(
         phase.clone(),
-        vec![(0, vec![attached(), snapshot(1, SessionSnapshot::default())])],
+        vec![(
+            0,
+            vec![attachment(initial), snapshot(1, SessionSnapshot::default())],
+        )],
         Some(5),
     );
     let first_output = first.output.clone();
@@ -238,7 +300,7 @@ fn detach_is_resent_after_reconnect_and_workspace_save() {
     let mut second = ScriptedStream::new(
         phase.clone(),
         vec![
-            (0, vec![attached(), snapshot(2, invalid)]),
+            (0, vec![attachment(resumed), snapshot(2, invalid)]),
             (7, vec![snapshot(3, SessionSnapshot::default())]),
             (8, vec![ServerMessage::WorkspaceViewSaved]),
         ],
@@ -286,27 +348,28 @@ fn detach_is_resent_after_reconnect_and_workspace_save() {
             .count(),
         1,
     );
-    let second_sent = messages(&second_output);
-    assert!(matches!(
-        second_sent
-            .iter()
-            .filter(|message| matches!(
+    let sent = messages(&second_output)
+        .into_iter()
+        .filter(|message| {
+            matches!(
                 message,
                 ClientMessage::Resync { .. }
                     | ClientMessage::SaveWorkspaceView { .. }
                     | ClientMessage::Detach
-            ))
-            .collect::<Vec<_>>()
-            .as_slice(),
-        [
-            ClientMessage::Resync {
-                state_revision: 1,
-                ..
-            },
-            ClientMessage::SaveWorkspaceView { .. },
-            ClientMessage::Detach,
-        ]
-    ));
+            )
+        })
+        .collect::<Vec<_>>();
+    let [
+        ClientMessage::Resync {
+            state_revision: 1, ..
+        },
+        ClientMessage::SaveWorkspaceView { view },
+        ClientMessage::Detach,
+    ] = sent.as_slice()
+    else {
+        panic!("detach must follow resynchronization and a single workspace checkpoint");
+    };
+    view.clone()
 }
 
 #[test]

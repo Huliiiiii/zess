@@ -1,4 +1,5 @@
 use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
+use zess_plugin::review::{IndexRepresentation, ReviewQuote, ReviewSource};
 use zess_protocol::resource::{GitComparison, GitComparisonOutcome, GitComparisonUnavailable};
 use zess_protocol::workspace_view::layout::SplitRatio;
 use zess_ui::Frame;
@@ -226,6 +227,69 @@ impl GitWorkspace {
 }
 
 impl Workbench {
+    pub(super) fn git_review_quote(&self) -> Result<ReviewQuote> {
+        let git = self.git.as_ref().context("No active Git comparison")?;
+        let pane = self.active_pane().context("No active Git pane")?;
+        let editor = git
+            .active_editor(pane)
+            .context("No Git source text available")?;
+        let (side, target) = editor.target();
+        ensure!(
+            editor.section_layout_ready(&self.documents)
+                && editor.baseline_confirmed()
+                && !git.pages.git_path_pending(&target.path)
+                && !self.documents.is_staging(editor.pane.buffer_id),
+            "Wait for the Git comparison to finish"
+        );
+        let project = git
+            .project()
+            .filter(|project| project.visible && project.view_id == pane.view_id);
+        let (source, range) = if let Some(project) = project {
+            project.quote_selection(editor, &self.documents)?
+        } else {
+            ensure!(
+                matches!(git.query, ComparisonQuery::Idle),
+                "Wait for the Git comparison to finish"
+            );
+            (editor.cursor_source_line(&self.documents)?.0, None)
+        };
+        let text = editor
+            .section_source(&self.documents, source)
+            .context("No text on the selected side of the comparison")?;
+        let (view, source) = match source {
+            SectionSource::Baseline => {
+                let head = project.and_then(ProjectDiff::combined_head);
+                let target = head.unwrap_or(target);
+                let path = target
+                    .original_path
+                    .as_deref()
+                    .unwrap_or(&target.path)
+                    .into();
+                let source = if side == DiffSide::Staged || head.is_some() {
+                    ReviewSource::Head { path }
+                } else {
+                    ReviewSource::Index {
+                        path,
+                        representation: IndexRepresentation::Worktree,
+                    }
+                };
+                (BASELINE_VIEW, source)
+            }
+            SectionSource::Current => {
+                let path = target.path.clone().into();
+                let source = match side {
+                    DiffSide::Staged => ReviewSource::Index {
+                        path,
+                        representation: IndexRepresentation::Blob,
+                    },
+                    DiffSide::Unstaged => ReviewSource::Document { path },
+                };
+                (editor.pane.view_id, source)
+            }
+        };
+        text.review_quote(view, source, range)
+    }
+
     pub(super) fn git_patch_covers_file(&self, action: &CommandAction) -> Option<bool> {
         let CommandAction::ApplyPagePatch {
             subscription_id,
@@ -856,6 +920,15 @@ impl Workbench {
         let Some(git) = &mut self.git else {
             return;
         };
+        let mut invalidated = git
+            .comparison
+            .as_mut()
+            .filter(|editor| paths.is_none_or(|paths| paths.contains(&editor.target().1.path)));
+        // A failed refresh leaves the displayed editor in place. Only a new
+        // baseline can make its source current again.
+        if let Some(editor) = &mut invalidated {
+            editor.invalidate_baseline();
+        }
         match std::mem::take(&mut git.query) {
             ComparisonQuery::Idle => {}
             ComparisonQuery::Reading(request)
@@ -875,24 +948,22 @@ impl Workbench {
                 return;
             }
         }
-        let Some(comparison) = &git.comparison else {
+        let Some(comparison) = invalidated else {
             return;
         };
-        let (side, target) = comparison.target();
-        if paths.is_some_and(|paths| !paths.contains(&target.path)) {
-            return;
-        }
         if self
             .panes
             .as_ref()
             .is_some_and(|panes| panes.panes().contains(&comparison.pane))
         {
-            git.read_comparison(ComparisonRequest {
+            let (side, target) = comparison.target();
+            let request = ComparisonRequest {
                 view_id: Some(comparison.pane.view_id),
                 side,
                 target: target.clone(),
                 intent: ComparisonIntent::Refresh,
-            });
+            };
+            git.read_comparison(request);
         }
     }
 

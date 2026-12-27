@@ -1,4 +1,5 @@
 use anyhow::ensure;
+use zess_plugin::review::IndexRepresentation;
 
 use super::*;
 
@@ -327,9 +328,15 @@ impl Session {
     ) -> BufferId {
         let buffer = if matches!(presentation, SnapshotPresentation::Editor) {
             self.buffers.iter().find_map(|(&id, buffer)| match buffer {
-                Buffer::Snapshot { id: saved, .. }
+                Buffer::Snapshot { id: saved, text }
                     if saved == &snapshot.id && self.is_switchable_buffer(id) =>
                 {
+                    // Filters can change without changing the Index blob.
+                    if saved.index_representation() == Some(IndexRepresentation::Worktree)
+                        && text.rope().slice(..) != snapshot.text.as_str()
+                    {
+                        return None;
+                    }
                     Some(id)
                 }
                 _ => None,

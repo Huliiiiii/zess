@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zess_ui::DisplayRow;
 
-use crate::BufferId;
+use crate::{BufferId, review::IndexRepresentation};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -342,6 +342,38 @@ pub struct SnapshotId {
     pub commit: String,
     pub path: String,
     pub blob: String,
+}
+
+impl SnapshotId {
+    // Keep the existing wire identity for raw index snapshots.
+    const INDEX_BLOB: &str = "index";
+    const INDEX_WORKTREE: &str = "index:worktree";
+
+    pub fn index(
+        repository: String,
+        path: String,
+        blob: String,
+        representation: IndexRepresentation,
+    ) -> Self {
+        let commit = match representation {
+            IndexRepresentation::Blob => Self::INDEX_BLOB,
+            IndexRepresentation::Worktree => Self::INDEX_WORKTREE,
+        };
+        Self {
+            repository,
+            commit: commit.into(),
+            path,
+            blob,
+        }
+    }
+
+    pub fn index_representation(&self) -> Option<IndexRepresentation> {
+        match self.commit.as_str() {
+            Self::INDEX_BLOB => Some(IndexRepresentation::Blob),
+            Self::INDEX_WORKTREE => Some(IndexRepresentation::Worktree),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

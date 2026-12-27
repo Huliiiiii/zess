@@ -41,6 +41,11 @@ impl std::fmt::Display for UnavailableStagedSource {
 
 impl std::error::Error for UnavailableStagedSource {}
 
+pub struct IndexBlob {
+    pub oid: String,
+    pub content: ComparisonContent<String>,
+}
+
 impl Repository {
     pub(super) fn check_index_blob_size(
         &self,
@@ -56,12 +61,36 @@ impl Repository {
         Ok(())
     }
 
+    /// Read the unfiltered Index blob used on the staged side of a comparison.
+    pub fn index_blob(&self, path: &str, execution: &impl Execution) -> Result<Option<IndexBlob>> {
+        self.path(path)?;
+        let entry = self.git_checked(
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--stage",
+                "-z",
+                "--",
+                path,
+            ],
+            execution,
+        )?;
+        let Some(entry) = parse_index_entry(path, &entry)? else {
+            return Ok(None);
+        };
+        self.check_index_blob_size(&entry.oid, execution)?;
+        let bytes = self.git_checked(&["cat-file", "blob", &entry.oid], execution)?;
+        Ok(Some(IndexBlob {
+            oid: entry.oid,
+            content: ComparisonContent::from_bytes(bytes),
+        }))
+    }
+
     fn staged_sources(
         &self,
         target: &DiffTarget,
         execution: &impl Execution,
     ) -> Result<ComparisonContent<StagedSources>> {
-        self.path(&target.path)?;
         let original_path = target.original_path.as_deref().unwrap_or(&target.path);
         self.path(original_path)?;
         let (original, original_oid) = if let Some(oid) = self.head_oid(execution)? {
@@ -86,24 +115,11 @@ impl Repository {
             (String::new(), String::new())
         };
 
-        let entry = self.git_checked(
-            &[
-                "--literal-pathspecs",
-                "ls-files",
-                "--stage",
-                "-z",
-                "--",
-                &target.path,
-            ],
-            execution,
-        )?;
-        let (staged, staged_oid) = if let Some(entry) = parse_index_entry(&target.path, &entry)? {
-            self.check_index_blob_size(&entry.oid, execution)?;
-            let staged = self.git_checked(&["cat-file", "blob", &entry.oid], execution)?;
-            let ComparisonContent::Text(staged) = ComparisonContent::from_bytes(staged) else {
+        let (staged, staged_oid) = if let Some(blob) = self.index_blob(&target.path, execution)? {
+            let ComparisonContent::Text(staged) = blob.content else {
                 return Ok(ComparisonContent::Binary);
             };
-            (staged, entry.oid)
+            (staged, blob.oid)
         } else {
             (String::new(), String::new())
         };

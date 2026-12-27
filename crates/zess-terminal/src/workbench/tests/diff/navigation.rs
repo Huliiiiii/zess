@@ -576,6 +576,45 @@ fn removing_the_top_project_diff_file_keeps_the_active_file_cursor() {
 }
 
 #[test]
+fn review_quotes_wait_for_a_confirmed_comparison_after_a_failed_refresh() {
+    let (mut workbench, state) = standalone_staged_comparison("index contents\n");
+    workbench.focus_git_sidebar(false);
+    project_frame_with_deletion(&mut workbench, &state, "before");
+    let quote = workbench.review_quote(&state).unwrap();
+    assert_eq!(quote.code, "index contents\n");
+
+    workbench.invalidate_git_sidebar_comparison(None);
+    let [refresh] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison_outcome(
+        &mut workbench,
+        &state,
+        &refresh,
+        GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary),
+    );
+    hit(
+        &workbench.render(&state, 100, 12).unwrap(),
+        "index contents",
+    );
+    assert!(workbench.review_quote(&state).is_err());
+
+    workbench.invalidate_git_sidebar_comparison(None);
+    let [retry] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &retry,
+        8,
+        GitComparison::Staged {
+            target: retry.3.clone(),
+            baseline: "before\n".into(),
+            patch_revision: None,
+            hunks: Vec::new(),
+        },
+    );
+    assert_eq!(workbench.review_quote(&state).unwrap(), quote);
+}
+
+#[test]
 fn refreshing_an_unrelated_file_does_not_accept_an_invalidated_comparison() {
     let (mut workbench, state) = standalone_staged_comparison("initial contents\n");
     workbench.invalidate_git_sidebar_comparison(None);

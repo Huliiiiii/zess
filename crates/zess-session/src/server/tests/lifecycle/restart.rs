@@ -38,23 +38,40 @@ impl AttachedClient {
             },
         )
         .unwrap();
-        self.expect_split_result();
+        self.expect_applied();
     }
 
-    fn expect_split_result(&mut self) {
+    fn command_result(&mut self, sequence: u64, action: CommandAction) -> CommandOutcome {
+        let request_id = RequestId(sequence);
+        framing::write(
+            &mut self.stream,
+            &ClientMessage::Command {
+                request_id,
+                server_instance: self.server_instance.clone(),
+                action,
+            },
+        )
+        .unwrap();
+        self.receive_command(request_id)
+    }
+
+    fn expect_applied(&mut self) {
+        assert!(matches!(
+            self.receive_command(RequestId(1)),
+            CommandOutcome::Applied
+        ));
+    }
+
+    fn receive_command(&mut self, request_id: RequestId) -> CommandOutcome {
         loop {
             match receive(&mut self.reader) {
-                ServerMessage::CommandResult {
-                    request_id: RequestId(1),
-                    result:
-                        OperationResult::Completed {
-                            outcome: CommandOutcome::Applied,
-                            ..
-                        },
-                    ..
-                } => return,
                 ServerMessage::Delta { delta, .. } => delta.apply(&mut self.state),
-                message => panic!("unexpected split response {message:?}"),
+                ServerMessage::CommandResult {
+                    request_id: id,
+                    result: OperationResult::Completed { outcome, .. },
+                    ..
+                } if id == request_id => return outcome,
+                other => panic!("unexpected command response {other:?}"),
             }
         }
     }
@@ -62,6 +79,44 @@ impl AttachedClient {
     fn save_view(&mut self, view: WorkspaceView) {
         framing::write(&mut self.stream, &ClientMessage::SaveWorkspaceView { view }).unwrap();
         while !matches!(receive(&mut self.reader), ServerMessage::WorkspaceViewSaved) {}
+    }
+
+    fn quit_and_retain(mut self, sequence: u64) {
+        let quit = focused_invocation(&self.state, "quit");
+        assert!(matches!(
+            self.command_result(sequence, quit),
+            CommandOutcome::Applied
+        ));
+        let close = self
+            .state
+            .client_actions
+            .iter()
+            .find_map(|action| match action.kind {
+                zess_protocol::ClientActionKind::Close {
+                    buffer_id,
+                    force: false,
+                } => Some(CommandAction::ClientExit {
+                    action_id: action.id,
+                    buffer_id,
+                }),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            self.command_result(sequence + 1, close),
+            CommandOutcome::Applied
+        ));
+        assert!(matches!(
+            receive(&mut self.reader),
+            ServerMessage::Detached {
+                disposition: ClientExitDisposition::Retained
+            }
+        ));
+    }
+
+    fn lose_connection(mut self) {
+        self.stream.shutdown(Shutdown::Write).unwrap();
+        self.reader.read_to_end(&mut Vec::new()).unwrap();
     }
 
     fn detach(mut self) {
@@ -86,7 +141,7 @@ fn restarting_a_client_preserves_edits_and_layout_and_accepts_new_request_sequen
         },
     )
     .unwrap();
-    first.expect_split_result();
+    first.expect_applied();
     framing::write(
         &mut first.stream,
         &ClientMessage::ResultAck {
@@ -152,9 +207,11 @@ fn session_restart_rechecks_identity_and_other_attachments_before_stopping() {
 
 fn input_draft() -> WorkspaceDraft {
     WorkspaceDraft {
-        purpose: "commit-message".into(),
+        target: zess_protocol::workspace_view::WorkspaceDraftTarget::Page {
+            purpose: "commit-message".into(),
+            inline: false,
+        },
         text: "work in progress".into(),
-        inline: false,
         position: DocumentViewState {
             ranges: vec![TextRange { anchor: 0, head: 0 }],
             primary: 0,
@@ -194,6 +251,382 @@ fn a_terminal_attaching_during_client_restart_cannot_inherit_the_restarting_clie
         },
     );
     assert_eq!(resumed.workspace_view, Some(saved));
+}
+
+fn interactive(server: &Server, client: &str) -> AttachedClient {
+    server.attach(
+        client,
+        AttachOptions {
+            initial_documents: true,
+            ..AttachOptions::default()
+        },
+    )
+}
+
+fn review_queue(body: &str) -> WorkspaceView {
+    use zess_plugin::review::{ReviewDraft, ReviewDraftTarget, ReviewQuote, ReviewSource};
+
+    WorkspaceView {
+        review_drafts: vec![ReviewDraft {
+            target: ReviewDraftTarget::New(ReviewQuote {
+                source: ReviewSource::Document {
+                    path: "file".into(),
+                },
+                start_line: 1,
+                end_line: 1,
+                code: "line".into(),
+            }),
+            body: body.into(),
+        }],
+        ..WorkspaceView::default()
+    }
+}
+
+fn review_editor() -> WorkspaceView {
+    let mut view = review_queue("editing");
+    let target = view.review_drafts.pop().unwrap().target;
+    view.draft = Some(WorkspaceDraft {
+        target: zess_protocol::workspace_view::WorkspaceDraftTarget::Review(target),
+        ..input_draft()
+    });
+    view
+}
+
+#[test]
+fn a_deferred_page_draft_keeps_its_layout_until_an_interactive_terminal_can_resume_it() {
+    use zess_protocol::workspace_view::{Axis, DocumentPanes};
+
+    let mut server = Server::start("stop-if-unused");
+    let mut reviewer = interactive(&server, "reviewer");
+    let mut plugin = interactive(&server, "plugin");
+    let review = review_editor();
+    reviewer.save_view(review.clone());
+    let mut panes = DocumentPanes::new(
+        plugin.state.focused_view.unwrap(),
+        plugin.state.workspace.current.unwrap(),
+    );
+    panes.split(Axis::Vertical);
+    let page = WorkspaceView {
+        draft: Some(input_draft()),
+        text_panes: Some(panes),
+        ..WorkspaceView::default()
+    };
+    plugin.save_view(page.clone());
+    reviewer.detach();
+    plugin.detach();
+
+    let mut editor = interactive(&server, "review-resumed");
+    assert_eq!(editor.workspace_view, Some(review));
+    // A lost detach acknowledgement can cause the original owner to reconnect
+    // and repeat the request while the review editor is still in use.
+    let retry = interactive(&server, "plugin");
+    assert_eq!(retry.workspace_view.as_ref(), Some(&page));
+    retry.detach();
+    let peer = interactive(&server, "peer");
+    assert!(peer.workspace_view.is_none());
+    peer.detach();
+    editor.save_view(WorkspaceView::default());
+    assert!(matches!(
+        server.status(),
+        ServerMessage::Status { modified: true, .. }
+    ));
+    let exit = focused_invocation(&editor.state, "exit");
+    let CommandAction::Invoke { target, .. } = &exit else {
+        unreachable!()
+    };
+    let stop = CommandAction::StopSession {
+        target: target.clone(),
+    };
+    assert!(matches!(
+        editor.command_result(1, stop),
+        CommandOutcome::Failed { .. }
+    ));
+    assert!(matches!(
+        editor.command_result(2, exit),
+        CommandOutcome::Failed { .. }
+    ));
+    let (mut stream, mut reader) = server.connect();
+    hello(&mut stream, &mut reader);
+    framing::write(&mut stream, &ClientMessage::Stop { force: false }).unwrap();
+    assert!(matches!(
+        receive(&mut reader),
+        ServerMessage::Rejected { .. }
+    ));
+    editor.quit_and_retain(3);
+
+    let probe = server.attach("probe", AttachOptions::default());
+    assert!(
+        probe
+            .workspace_view
+            .as_ref()
+            .is_none_or(|view| view.draft.is_none())
+    );
+    probe.detach();
+
+    let claimed = interactive(&server, "plugin-resumed");
+    assert_eq!(claimed.workspace_view.as_ref(), Some(&page));
+    claimed.lose_connection();
+    let other = interactive(&server, "other");
+    assert!(
+        other
+            .workspace_view
+            .as_ref()
+            .is_none_or(|view| view.draft.is_none())
+    );
+    other.detach();
+
+    let mut resumed = interactive(&server, "plugin-resumed");
+    assert_eq!(resumed.workspace_view.as_ref(), Some(&page));
+    assert!(matches!(
+        server.status(),
+        ServerMessage::Status { modified: true, .. }
+    ));
+    assert!(resumed.restart(RestartTarget::Session).is_none());
+    resumed.save_view(WorkspaceView {
+        draft: None,
+        ..page
+    });
+    assert!(matches!(
+        server.status(),
+        ServerMessage::Status {
+            modified: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        resumed.restart(RestartTarget::Session),
+        Some(RestartPlan::Session { .. })
+    ));
+    server.thread.take().unwrap().join().unwrap().unwrap();
+}
+
+#[test]
+fn deferred_page_editors_resume_in_departure_order() {
+    let server = Server::start("keep");
+    let mut reviewer = interactive(&server, "reviewer");
+    let mut first = interactive(&server, "first");
+    reviewer.save_view(review_editor());
+    let page = |text: &str| WorkspaceView {
+        draft: Some(WorkspaceDraft {
+            text: text.into(),
+            ..input_draft()
+        }),
+        ..WorkspaceView::default()
+    };
+    first.save_view(page("one"));
+    reviewer.detach();
+    first.detach();
+
+    let mut second = interactive(&server, "second");
+    second.save_view(page("two"));
+    second.detach();
+    let mut one = interactive(&server, "one");
+    assert_eq!(one.workspace_view, Some(page("one")));
+    assert!(matches!(
+        one.command_result(
+            1,
+            CommandAction::ForceClientExit {
+                buffers: vec![],
+                models: vec![]
+            }
+        ),
+        CommandOutcome::Applied
+    ));
+    one.reader.read_to_end(&mut Vec::new()).unwrap();
+    assert!(matches!(
+        server.status(),
+        ServerMessage::Status { modified: true, .. }
+    ));
+
+    let mut two = interactive(&server, "two");
+    assert_eq!(two.workspace_view, Some(page("two")));
+    two.save_view(WorkspaceView::default());
+    assert!(matches!(
+        server.status(),
+        ServerMessage::Status {
+            modified: false,
+            ..
+        }
+    ));
+    let returned = interactive(&server, "one");
+    assert!(
+        returned
+            .workspace_view
+            .is_none_or(|view| view.draft.is_none())
+    );
+}
+
+#[test]
+fn review_drafts_follow_explicit_detaches_in_order_while_a_peer_stays_connected() {
+    let server = Server::start("keep");
+    let mut first = interactive(&server, "first");
+    let mut second = interactive(&server, "second");
+    let mut peer = interactive(&server, "peer");
+    let queued = review_queue("first");
+    let editing = review_editor();
+    first.save_view(queued.clone());
+    second.save_view(editing.clone());
+    first.detach();
+    second.detach();
+
+    let mut probe = server.attach("probe", AttachOptions::default());
+    assert!(probe.workspace_view.is_none());
+    for client in [&mut probe, &mut peer] {
+        let result = client.command_result(
+            1,
+            CommandAction::PublishReview {
+                drafts: queued.review_drafts.clone(),
+            },
+        );
+        assert!(matches!(result, CommandOutcome::Failed { .. }));
+    }
+
+    let mut next = interactive(&server, "next");
+    let last = interactive(&server, "last");
+    assert_eq!(next.workspace_view, Some(queued));
+    assert_eq!(last.workspace_view, Some(editing));
+    assert!(interactive(&server, "extra").workspace_view.is_none());
+
+    assert!(matches!(
+        next.command_result(
+            1,
+            CommandAction::ForceClientExit {
+                buffers: vec![],
+                models: vec![],
+            }
+        ),
+        CommandOutcome::Applied
+    ));
+    assert!(matches!(
+        server.status(),
+        ServerMessage::Status { modified: true, .. }
+    ));
+    next.reader.read_to_end(&mut Vec::new()).unwrap();
+    let returned = interactive(&server, "next");
+    assert!(
+        returned
+            .workspace_view
+            .is_none_or(|view| view.review_drafts.is_empty())
+    );
+}
+
+#[test]
+fn lost_connections_keep_review_drafts_for_the_original_terminal() {
+    let server = Server::start("keep");
+    let mut owner = interactive(&server, "owner");
+    let view = review_queue("private");
+    owner.save_view(view.clone());
+    let session = owner.session_id.clone();
+    owner.lose_connection();
+    let after = server.status();
+    assert!(matches!(
+        after,
+        ServerMessage::Status {
+            attached: false,
+            modified: true,
+            ..
+        }
+    ));
+    let other = interactive(&server, "other");
+    assert!(
+        other
+            .workspace_view
+            .is_none_or(|view| view.review_drafts.is_empty())
+    );
+    let resumed = server.attach(
+        "owner",
+        AttachOptions {
+            expected_session: Some(session),
+            initial_documents: true,
+            ..AttachOptions::default()
+        },
+    );
+    assert_eq!(resumed.workspace_view, Some(view));
+}
+
+#[test]
+fn a_peer_can_quit_but_cannot_stop_a_session_with_unpublished_review_work() {
+    for view in [review_queue("queued"), review_editor()] {
+        let server = Server::start("stop-if-unused");
+        let mut owner = interactive(&server, "owner");
+        let mut peer = interactive(&server, "peer");
+        owner.save_view(view.clone());
+        let native_exit = focused_invocation(&peer.state, "exit");
+        let CommandAction::Invoke { target, .. } = &native_exit else {
+            unreachable!()
+        };
+        let stop = CommandAction::StopSession {
+            target: target.clone(),
+        };
+        assert!(matches!(
+            peer.command_result(1, stop.clone()),
+            CommandOutcome::Failed { .. }
+        ));
+        assert!(matches!(
+            peer.command_result(2, native_exit),
+            CommandOutcome::Failed { .. }
+        ));
+        owner.detach();
+        assert!(matches!(
+            peer.command_result(3, stop),
+            CommandOutcome::Failed { .. }
+        ));
+        peer.quit_and_retain(4);
+        let resumed = interactive(&server, "resumed");
+        assert_eq!(resumed.workspace_view, Some(view));
+    }
+}
+
+#[test]
+fn a_replayed_publish_does_not_consume_a_later_identical_review_draft() {
+    let server = Server::start("keep");
+    let mut first = interactive(&server, "first");
+    let view = review_queue("Check this");
+    first.save_view(view.clone());
+    first.detach();
+    assert!(matches!(
+        server.status(),
+        ServerMessage::Status { modified: true, .. }
+    ));
+
+    let mut owner = interactive(&server, "owner");
+    assert_eq!(owner.workspace_view.as_ref(), Some(&view));
+    assert!(owner.restart(RestartTarget::Session).is_none());
+    let publish = ClientMessage::Command {
+        request_id: RequestId(1),
+        server_instance: owner.server_instance.clone(),
+        action: CommandAction::PublishReview {
+            drafts: view.review_drafts.clone(),
+        },
+    };
+    framing::write(&mut owner.stream, &publish).unwrap();
+    owner.expect_applied();
+    owner.detach();
+    assert!(matches!(
+        server.status(),
+        ServerMessage::Status {
+            modified: false,
+            ..
+        }
+    ));
+
+    let mut resumed = interactive(&server, "owner");
+    assert!(
+        resumed
+            .workspace_view
+            .as_ref()
+            .unwrap()
+            .review_drafts
+            .is_empty()
+    );
+    resumed.expect_applied();
+    resumed.save_view(view);
+    framing::write(&mut resumed.stream, &publish).unwrap();
+    resumed.expect_applied();
+    assert!(matches!(
+        server.status(),
+        ServerMessage::Status { modified: true, .. }
+    ));
 }
 
 #[test]

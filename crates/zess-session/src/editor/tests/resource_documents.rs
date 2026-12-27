@@ -320,7 +320,7 @@ fn an_open_outline_refreshes_after_syntax_catches_up_to_document_edits() {
         },
     });
     session.take_resource_updates();
-    session.tick_resources(false);
+    session.tick_resources(false, false);
     assert!(session.take_resource_updates().is_empty());
 
     let deadline = Instant::now() + Duration::from_secs(5);

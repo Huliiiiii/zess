@@ -203,6 +203,22 @@ impl Connection {
         Ok(())
     }
 
+    fn finish_plugin_call(&mut self, result: Result<serde_json::Value>) -> Result<()> {
+        let message = match result {
+            Ok(value) => ServerMessage::PluginResult { value },
+            Err(error) => ServerMessage::Rejected {
+                reason: format!("{error:#}"),
+            },
+        };
+        let bytes = framing::encode(&message)?;
+        if bytes.len() > MAX_INPUT_BYTES {
+            return self.reject("plugin result exceeds the management message limit (1 MiB)");
+        }
+        self.output.push_back(bytes);
+        self.close_after_flush();
+        Ok(())
+    }
+
     fn send(&mut self, message: &ServerMessage) -> Result<()> {
         let bytes = framing::encode(message)?;
         if matches!(
@@ -818,6 +834,9 @@ impl SessionServer {
                             action,
                         )
                     }
+                    ClientMessage::Detach if self.pending.is_none() => {
+                        self.detach(connection, &client, has_attached_connection(earlier, later))
+                    }
                     message => self.handle_terminal_message(
                         connection,
                         &client,
@@ -830,6 +849,22 @@ impl SessionServer {
             | ConnectionRole::RestartingClient { .. }
             | ConnectionRole::Closing { .. } => Ok(MessageOutcome::Disconnect),
         }
+    }
+
+    fn detach(
+        &mut self,
+        connection: &mut Connection,
+        client: &str,
+        another_attached: bool,
+    ) -> Result<MessageOutcome> {
+        let offers_page_editor = !another_attached && self.terminals.has_page_editor(client);
+        self.session
+            .detach_workspace_drafts(client, offers_page_editor);
+        connection.send(&ServerMessage::Detached {
+            disposition: zess_protocol::ClientExitDisposition::Retained,
+        })?;
+        connection.close_after_flush();
+        Ok(MessageOutcome::EndBatch)
     }
 
     fn restart(
@@ -1003,6 +1038,22 @@ impl SessionServer {
                 connection.close_after_flush();
                 return Ok(MessageOutcome::EndBatch);
             }
+            ClientMessage::PluginCall {
+                expected_instance,
+                call,
+            } => {
+                if expected_instance != &self.published.server_instance
+                    || call.session_id != self.published.session_id
+                {
+                    connection.reject("session identity changed before the plugin call")?;
+                } else {
+                    let result =
+                        self.session
+                            .call_cli(&call.namespace, &call.args, call.stdin.as_deref());
+                    connection.finish_plugin_call(result)?;
+                }
+                return Ok(MessageOutcome::EndBatch);
+            }
             ClientMessage::ClaimPendingSession { .. } => {
                 connection.reject("session is unavailable for first attachment")?;
                 return Ok(MessageOutcome::EndBatch);
@@ -1010,7 +1061,7 @@ impl SessionServer {
             ClientMessage::Stop { force } => {
                 if !*force && self.session.modified() {
                     connection.reject(
-                        "unsaved buffers; save them first or use --force to discard them",
+                        "unsaved changes; save or publish them first or use --force to discard them",
                     )?;
                 } else {
                     self.start_draining();
@@ -1050,13 +1101,26 @@ impl SessionServer {
                 }
 
                 let server_instance = &self.published.server_instance;
-                let terminal = self.terminals.attach(
+                let Some(terminal) = self.terminals.attach(
                     &mut self.session,
                     client_id,
                     server_instance,
                     another_attached,
-                );
+                    *initial_documents,
+                ) else {
+                    connection.reject("restoring this draft requires an interactive terminal")?;
+                    return Ok(MessageOutcome::EndBatch);
+                };
                 self.session.select_client(client_id, None);
+                if !self
+                    .session
+                    .attach_review_drafts(*initial_documents, terminal.workspace_view.as_ref())
+                {
+                    connection.reject(
+                        "this terminal has a review draft and must restore its documents",
+                    )?;
+                    return Ok(MessageOutcome::EndBatch);
+                }
                 if let Some(attached) = attachment {
                     attached.detach_resources(
                         &mut self.session,
@@ -1095,7 +1159,9 @@ impl SessionServer {
                 connection.send(&ServerMessage::Attached {
                     server_instance: server_instance.clone(),
                     context_epoch: terminal.context_epoch,
-                    workspace_view: terminal.workspace_view.clone(),
+                    workspace_view: self
+                        .session
+                        .restored_workspace_view(terminal.workspace_view.as_ref()),
                     documents,
                 })?;
                 connection.send(&published.snapshot(&self.session))?;
@@ -1112,7 +1178,7 @@ impl SessionServer {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "The attached message dispatch shares one terminal and server instance across command completion, resynchronization, and detach handling."
+        reason = "The attached message dispatch shares one terminal and server instance across command completion, resynchronization, and document updates."
     )]
     fn handle_terminal_message(
         &mut self,
@@ -1176,7 +1242,14 @@ impl SessionServer {
                     .map_err(|error| zess_error::ErrorReport::capture(&error));
                 connection.send(&ServerMessage::FormattedStatusline { id, result })?;
             }
-            ClientMessage::SaveWorkspaceView { view } => {
+            ClientMessage::SaveWorkspaceView { mut view } => {
+                match self.session.save_workspace_drafts(client, &mut view) {
+                    Ok(changed) => *refresh_documents |= changed,
+                    Err(error) => {
+                        connection.reject(&error.to_string())?;
+                        return Ok(MessageOutcome::EndBatch);
+                    }
+                }
                 terminal.workspace_view = Some(view);
                 connection.send(&ServerMessage::WorkspaceViewSaved)?;
             }
@@ -1257,13 +1330,6 @@ impl SessionServer {
                     terminal.published.publish(&mut self.session, connection)?;
                 }
             }
-            ClientMessage::Detach if self.pending.is_none() => {
-                connection.send(&ServerMessage::Detached {
-                    disposition: zess_protocol::ClientExitDisposition::Retained,
-                })?;
-                connection.close_after_flush();
-                return Ok(MessageOutcome::EndBatch);
-            }
             _ => return Ok(MessageOutcome::Disconnect),
         }
         Ok(MessageOutcome::Handled)
@@ -1278,16 +1344,16 @@ impl SessionServer {
         expected: &ServerInstanceId,
         action: CommandAction,
     ) -> Result<MessageOutcome> {
-        let terminal = self
-            .terminals
-            .get_mut(client)
-            .expect("an attached client should have terminal state");
-        let published = &mut terminal.published;
-        let server_instance = &self.published.server_instance;
         let client_exit = matches!(
             &action,
             CommandAction::ClientExit { .. } | CommandAction::ForceClientExit { .. }
         );
+        let another_draft = client_exit && self.session.other_drafts(client);
+        let terminal = self
+            .terminals
+            .get_mut(client)
+            .expect("an attached client should have terminal state");
+        let server_instance = &self.published.server_instance;
         let page_command = matches!(
             &action,
             CommandAction::PagePrompt { .. }
@@ -1300,7 +1366,7 @@ impl SessionServer {
                     ..
                 }
         );
-        let exit_policy = if another_attached {
+        let exit_policy = if another_attached || another_draft {
             zess_plugin::OnClientExit::Keep
         } else {
             self.session.on_client_exit()
@@ -1311,7 +1377,7 @@ impl SessionServer {
                 request_id,
                 action,
                 &mut self.session,
-                published,
+                terminal,
                 exit_policy,
             );
             if let Some(delta) = delta {
@@ -1325,7 +1391,7 @@ impl SessionServer {
             connection.last_clipboard_read = None;
         }
         connection.send_clipboard_effects(&mut self.session)?;
-        published.publish(&mut self.session, connection)?;
+        terminal.published.publish(&mut self.session, connection)?;
         // The client releases its pending edit when the result arrives.
         // Publish the model's modified flag first, even when no navigation occurred.
         if page_command

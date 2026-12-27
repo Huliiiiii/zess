@@ -4,6 +4,7 @@ mod command_order;
 mod document_reload;
 mod page_yank;
 mod restart;
+mod review;
 mod theme_preview;
 mod workspace_view;
 

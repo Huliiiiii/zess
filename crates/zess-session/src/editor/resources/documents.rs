@@ -3,6 +3,7 @@ use zess_git::{
     ComparisonContent, DiffSide, DiffTarget, IndexSnapshot, LineChange, StagedDiff,
     patch::{LineKind, RawPatch},
 };
+use zess_plugin::review::IndexRepresentation;
 use zess_protocol::resource::{
     GitComparison, GitComparisonDocument, GitComparisonOutcome, GitComparisonUnavailable,
     StagedHunk,
@@ -185,12 +186,12 @@ impl Session {
             }
         }
         let index = FileSnapshot {
-            id: zess_plugin::SnapshotId {
-                repository: self.workspace.to_string_lossy().into_owned(),
-                commit: "index".into(),
-                path: target.path.clone(),
-                blob: snapshot.staged_oid,
-            },
+            id: zess_plugin::SnapshotId::index(
+                self.workspace.to_string_lossy().into_owned(),
+                target.path.clone(),
+                snapshot.staged_oid,
+                IndexRepresentation::Blob,
+            ),
             text: snapshot.staged,
         };
         let buffer_id = self.comparison_snapshot(index);

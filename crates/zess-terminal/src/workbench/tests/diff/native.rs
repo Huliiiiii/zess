@@ -1,4 +1,141 @@
 use super::*;
+use zess_plugin::review::{IndexRepresentation, ReviewQuote, ReviewSource};
+
+#[test]
+fn review_quotes_of_index_snapshots_keep_the_original_line_ending_representation() {
+    for (representation, code) in [
+        (IndexRepresentation::Blob, "index\n"),
+        (IndexRepresentation::Worktree, "index\r\n"),
+    ] {
+        let (mut workbench, state) = browser();
+        let id = zess_plugin::SnapshotId::index(
+            "/repo".into(),
+            "note.txt".into(),
+            "b".repeat(40),
+            representation,
+        );
+        let snapshot = zess_plugin::FileSnapshot {
+            id,
+            text: code.into(),
+        };
+        publish(
+            &mut workbench,
+            &state,
+            PreviewContent::Snapshot { snapshot },
+            true,
+        );
+        assert_eq!(
+            workbench.review_quote(&state).unwrap(),
+            ReviewQuote {
+                source: ReviewSource::Index {
+                    path: "note.txt".into(),
+                    representation
+                },
+                start_line: 1,
+                end_line: 1,
+                code: code.into(),
+            }
+        );
+    }
+}
+
+#[test]
+fn review_quotes_from_raw_patches_use_index_blobs_on_either_side() {
+    for (side, marker) in [(DiffSide::Staged, "after"), (DiffSide::Unstaged, "before")] {
+        let (mut workbench, state) = browser();
+        text_bindings(&mut workbench);
+        let diff = GitDiff {
+            source: DiffSource::Changes { side },
+            files: vec![file("note.txt", "@@ -1 +1 @@\n-before\n+after\n")],
+            commit_parent: None,
+        };
+        publish(
+            &mut workbench,
+            &state,
+            PreviewContent::GitDiff { diff },
+            true,
+        );
+        let frame = workbench.render(&state, 160, 16).unwrap();
+        mouse(&mut workbench, &state, &frame, MouseKind::Press, marker);
+        assert_eq!(
+            workbench.review_quote(&state).unwrap(),
+            ReviewQuote {
+                source: ReviewSource::Index {
+                    path: "note.txt".into(),
+                    representation: IndexRepresentation::Blob
+                },
+                start_line: 1,
+                end_line: 1,
+                code: format!("{marker}\n"),
+            }
+        );
+    }
+}
+
+#[test]
+fn review_quotes_retain_both_revisions_of_a_renamed_file_and_their_line_endings() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let mut renamed = file(
+        "new.txt",
+        "@@ -7 +12 @@\n-\tbefore\r\n+  after\n\\ No newline at end of file\n",
+    );
+    renamed.target.original_path = Some("old.txt".into());
+    publish(
+        &mut workbench,
+        &state,
+        PreviewContent::GitDiff {
+            diff: GitDiff {
+                source: DiffSource::Commit {
+                    commit: "a".repeat(40),
+                },
+                files: vec![renamed],
+                commit_parent: Some("b".repeat(40)),
+            },
+        },
+        true,
+    );
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    for (marker, path, commit, line, code) in [
+        ("before", "old.txt", "b", 7, "\tbefore\r\n"),
+        ("after", "new.txt", "a", 12, "  after"),
+    ] {
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            mouse(&mut workbench, &state, &frame, kind, marker);
+        }
+        assert_eq!(
+            workbench.review_quote(&state).unwrap(),
+            ReviewQuote {
+                source: ReviewSource::Commit {
+                    path: path.into(),
+                    commit: commit.repeat(40)
+                },
+                start_line: line,
+                end_line: line,
+                code: code.into(),
+            }
+        );
+    }
+}
+
+#[test]
+fn review_quotes_use_the_live_document_before_edits_are_sent() {
+    let (mut workbench, state, pane) = workbench_with_a_modified_document();
+    let text = workbench.documents.text_mut(pane.buffer_id).unwrap();
+    text.set_mode(pane.view_id, "insert").unwrap();
+    text.paste_text(pane.view_id, "unsaved ").unwrap();
+    assert_eq!(
+        workbench.review_quote(&state).unwrap(),
+        ReviewQuote {
+            source: ReviewSource::Document {
+                path: "note.txt".into()
+            },
+            start_line: 1,
+            end_line: 1,
+            code: "unsaved worktree\n".into(),
+        }
+    );
+}
 
 fn history(file: FileDiff) -> PreviewContent {
     PreviewContent::GitDiff {

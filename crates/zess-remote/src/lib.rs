@@ -119,6 +119,9 @@ pub enum SessionOpening {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case")]
 pub enum ProxyOperation {
+    PluginCall {
+        call: zess_protocol::PluginCall,
+    },
     AttachSession {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

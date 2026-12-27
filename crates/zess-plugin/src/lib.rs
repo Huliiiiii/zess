@@ -51,6 +51,8 @@ pub use file_tree::{
 
 pub mod git_tree;
 
+pub mod review;
+
 mod workspace_search;
 pub use workspace_search::{SearchCursor, SearchMatch, SearchPage, SearchPageUpdate};
 
@@ -135,7 +137,11 @@ pub trait BufferPlugin {
 
 pub type BufferPluginHandle = Rc<RefCell<dyn BufferPlugin>>;
 
+pub type CliHandler = Rc<dyn Fn(&[String], Option<&str>) -> Result<serde_json::Value>>;
+
 pub trait PluginRegistrar {
+    /// Exposes this namespace to external callers through `zess session call`.
+    fn register_cli(&mut self, namespace: &str, handler: CliHandler);
     fn buffer(&mut self, kind: &str, backend: BufferPluginHandle);
     fn view_defaults(&mut self, kind: &str, options: serde_json::Map<String, serde_json::Value>);
     fn scope(&mut self, id: &str, label: &str);

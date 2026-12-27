@@ -285,6 +285,11 @@ fn register_editor_options(engine: &mut Engine, id: usize) {
                             SteelErr::new(ErrorKind::TypeMismatch, "mouse must be a boolean".into())
                         })?;
                     }
+                    "review-notifications" => {
+                        configured.review_notifications = bool::from_steelval(&value).map_err(|_| {
+                            SteelErr::new(ErrorKind::TypeMismatch, "review-notifications must be a boolean".into())
+                        })?;
+                    }
                     "scroll-lines" => {
                         configured.scroll_lines = unsigned_integer(&value)
                             .and_then(|value| usize::try_from(value).ok())

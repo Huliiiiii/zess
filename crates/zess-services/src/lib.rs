@@ -22,7 +22,9 @@ pub use project_symbols::{
     ProjectSymbolSource, ProjectSymbolTask, ScannedSymbol, SymbolSourceText, SymbolValidationTask,
 };
 mod query;
+mod review;
 pub use query::{ComparisonFile, FileRead, IndexDocument, QueryPoll, QueryRequest, QueryResult};
+pub use review::{ReviewLocation, ReviewSourceTask};
 pub use zess_plugin::{SearchCursor, SearchMatch};
 mod jobs;
 mod script_jobs;

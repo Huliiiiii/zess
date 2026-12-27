@@ -628,6 +628,16 @@ impl Session {
         let mut status = self.client_state.status.clone();
         if let Some(pending) = &self.client_state.git_command {
             status.message.clone_from(&pending.message);
+        } else if status.is_empty()
+            && self
+                .scripts
+                .as_ref()
+                .is_some_and(|runtime| runtime.editor_options().review_notifications)
+        {
+            let unread = self.builtins.review.borrow().unread_count();
+            if unread > 0 {
+                status.message = format!("Review · {unread} unread");
+            }
         }
         status
     }
@@ -756,6 +766,7 @@ impl Session {
             ),
             Buffer::Snapshot { id, .. } => (
                 zess_protocol::BufferKind::Snapshot {
+                    id: id.clone(),
                     title: Some(snapshot_title(id)),
                 },
                 false,

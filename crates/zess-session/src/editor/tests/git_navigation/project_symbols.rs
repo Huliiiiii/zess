@@ -70,7 +70,7 @@ fn select_symbol(
     loop {
         // Deliberately leave the ordinary file watcher out of this interleaving.
         session.services.borrow_mut().poll_changes().unwrap();
-        session.tick_resources(false);
+        session.tick_resources(false, false);
         for update in session.take_resource_updates() {
             if update.subscription_id == 1
                 && update.generation == generation

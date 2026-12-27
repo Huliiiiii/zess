@@ -1,8 +1,10 @@
 use std::{ops::Range, path::Path};
 
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use zess_git::{DiffSide, DiffSource, patch::LineKind};
 use zess_plugin::PreviewArea;
+use zess_plugin::review::{IndexRepresentation, ReviewQuote, ReviewSource};
 use zess_text::{
     PreviewViewport, RenderResult, TextBuffer,
     diff::{Diff, Selection},
@@ -371,6 +373,94 @@ impl DiffText {
         let start = cursor.row.min(cursor.anchor_row);
         let end = cursor.row.max(cursor.anchor_row);
         self.source().raw.get(start..=end)
+    }
+
+    pub(super) fn review_quote(&self, diff: &Diff, selection: &Selection) -> Result<ReviewQuote> {
+        if self.patch_selected() {
+            let row = selection.row().context("Select a source line to comment")?;
+            // The default block highlight follows the cursor without extending its selection.
+            if matches!(selection, Selection::Range { .. }) {
+                let range = selection
+                    .rows(&diff.index)
+                    .context("Select a source range")?;
+                return self.quote_rows(
+                    diff,
+                    range.filter(|&row| selection.contains(&diff.index, row)),
+                );
+            }
+            return self.quote_rows(diff, std::iter::once(row));
+        }
+        let lines = self.buffer().selected_line_range(PREVIEW_VIEW)?;
+        let rows = self
+            .source()
+            .raw
+            .get(lines)
+            .context("Select source lines to comment")?;
+        self.quote_rows(diff, rows.iter().copied())
+    }
+
+    fn quote_rows(
+        &self,
+        diff: &Diff,
+        mut rows: impl Iterator<Item = usize>,
+    ) -> Result<ReviewQuote> {
+        let first = rows.next().context("Select a source line to comment")?;
+        let source = match diff.source.as_ref().context("No Git source revision")? {
+            DiffSource::Commit { .. } => {
+                let line = diff
+                    .commit_line(first, Some(self.side))
+                    .context("No source for this revision")?;
+                ReviewSource::Commit {
+                    path: line.path.into(),
+                    commit: line.commit.into(),
+                }
+            }
+            DiffSource::Changes { side } => {
+                let path = diff
+                    .source_path(first, Some(self.side))
+                    .context("No Git source path")?
+                    .into();
+                match (side, self.side) {
+                    (DiffSide::Staged, SectionSource::Baseline) => ReviewSource::Head { path },
+                    (DiffSide::Staged, SectionSource::Current)
+                    | (DiffSide::Unstaged, SectionSource::Baseline) => ReviewSource::Index {
+                        path,
+                        representation: IndexRepresentation::Blob,
+                    },
+                    (DiffSide::Unstaged, SectionSource::Current) => ReviewSource::Worktree { path },
+                }
+            }
+        };
+        let line = |row: usize| match self.side {
+            SectionSource::Baseline => diff.index.rows[row].old_line,
+            SectionSource::Current => diff.index.rows[row].new_line,
+        };
+        let start_line = line(first).context("No source on this side of the diff")?;
+        let mut quote = ReviewQuote {
+            source,
+            start_line,
+            end_line: start_line,
+            code: String::new(),
+        };
+        for (offset, row) in std::iter::once(first).chain(rows).enumerate() {
+            ensure!(offset < ReviewQuote::MAX_LINES, "Too many lines to quote");
+            ensure!(
+                diff.file_index(row) == diff.file_index(first)
+                    && line(row) == Some(start_line + offset),
+                "Select consecutive lines from one file and one side of the diff"
+            );
+            let text = diff
+                .source_text(row)
+                .context("No source text on this row")?;
+            ensure!(
+                quote.code.len() + text.len() <= ReviewQuote::MAX_BYTES,
+                "Selection is too large to quote"
+            );
+            quote.end_line = start_line + offset;
+            quote.code.push_str(text);
+        }
+        quote.validate()?;
+        Ok(quote)
     }
 
     pub(super) fn cursor_raw_row(&self) -> Option<usize> {

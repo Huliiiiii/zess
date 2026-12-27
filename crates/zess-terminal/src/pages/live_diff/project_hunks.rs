@@ -132,7 +132,7 @@ impl ProjectHunks {
         ensure!(
             matches!(unstaged.source, Source::Worktree(_))
                 && unstaged.section_layout_ready(documents)
-                && unstaged.worktree_action_ready(),
+                && unstaged.baseline_confirmed(),
             "wait for the Git comparison to finish"
         );
         for change in self.stage.iter().rev() {

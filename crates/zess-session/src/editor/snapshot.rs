@@ -409,6 +409,10 @@ impl Session {
         exit_policy: zess_plugin::OnClientExit,
     ) -> CommandOutcome {
         let result = match action {
+            CommandAction::PublishReview { drafts } => self
+                .publish_review(drafts)
+                .map(|()| CommandOutcome::Applied),
+            CommandAction::OpenReviewSource { thread } => self.start_review_jump(*thread),
             CommandAction::Observe { source, event } => self.observe(source, event),
             CommandAction::ClosePageDocument { buffer_id, force } => self
                 .finish_file_layer(*buffer_id, *force)

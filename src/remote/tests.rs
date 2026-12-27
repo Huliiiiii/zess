@@ -61,7 +61,11 @@ struct RoutedIpc {
 
 impl LocalIpc for RoutedIpc {
     fn discover(&self) -> Result<Vec<SocketPath>> {
-        Ok(Vec::new())
+        if self.is_present(&self.logical)? {
+            Ok(vec![self.logical.clone()])
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     fn by_id(&self, _: ServerId) -> Result<SocketPath> {
@@ -82,6 +86,124 @@ impl LocalIpc for RoutedIpc {
     }
 }
 
+fn reply_with_remote_session(listener: &Listener) -> Result<()> {
+    let mut peer = listener.accept_timeout(Duration::from_secs(5))?;
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+    let mut input = BufReader::new(peer.try_clone()?);
+    let request: ClientMessage = zess_remote::read_request(&mut input)?;
+    assert!(matches!(request, zess_protocol::ClientMessage::Status));
+    zess_remote::write_request(
+        &mut peer,
+        &zess_protocol::ServerMessage::Status {
+            version: VersionInfo::new("remote-build"),
+            session_id: zess_protocol::SessionId("actual-session".into()),
+            name: None,
+            server_instance: zess_protocol::ServerInstanceId("instance".into()),
+            state_revision: 0,
+            pid: 1,
+            workspace: "/".into(),
+            attached: false,
+            modified: false,
+            pending: false,
+            stop_for_replacement: false,
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn proxy_forwards_plugin_calls_and_does_not_retry_rejections() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let physical = SocketPath::private(fixture.path().join("session.sock"));
+    let logical = physical.clone();
+    let session = NativeLocalIpc.bind(&physical)?;
+    let manager = SessionManager::new(
+        Arc::new(NativeFileSystem),
+        Arc::new(RoutedIpc { logical, physical }),
+        Arc::new(NativeDaemonControl),
+        Arc::new(NativePlatform),
+    );
+    let endpoint = SocketPath::private(fixture.path().join("proxy.sock"));
+    let proxy = NativeLocalIpc.bind(&endpoint)?;
+    let timeout = Duration::from_secs(5);
+    let server = std::thread::spawn(move || -> Result<()> {
+        for _ in 0..2 {
+            let stream = proxy.accept_timeout(timeout)?;
+            stream.set_read_timeout(Some(timeout))?;
+            serve_proxy_stream(
+                stream.try_clone()?,
+                stream,
+                &manager,
+                &NativeFileSystem,
+                &NativePlatform,
+            )?;
+        }
+        Ok(())
+    });
+
+    let worker = std::thread::spawn(move || -> Result<()> {
+        for response in [
+            ServerMessage::Rejected {
+                reason: "invalid input".into(),
+            },
+            ServerMessage::PluginResult {
+                value: serde_json::json!({"accepted": true}),
+            },
+        ] {
+            reply_with_remote_session(&session)?;
+            let mut peer = session.accept_timeout(timeout)?;
+            peer.set_read_timeout(Some(timeout))?;
+            let mut reader = BufReader::new(peer.try_clone()?);
+            let ClientMessage::Hello { version } = zess_remote::read_request(&mut reader)? else {
+                panic!("expected a management handshake");
+            };
+            zess_remote::write_request(&mut peer, &ServerMessage::Hello { version })?;
+            let ClientMessage::PluginCall {
+                expected_instance,
+                call,
+            } = zess_remote::read_request(&mut reader)?
+            else {
+                panic!("expected a plugin call without a terminal attachment");
+            };
+            assert_eq!(expected_instance.0, "instance");
+            assert_eq!(call.session_id.0, "actual-session");
+            assert_eq!(call.namespace, "example");
+            assert_eq!(call.args, ["write", "--flag"]);
+            assert_eq!(call.stdin.as_deref(), Some("  {}\n"));
+            zess_remote::write_request(&mut peer, &response)?;
+        }
+        Ok(())
+    });
+
+    let mut target = SshTarget::new("unused".into());
+    target.request_deadline = Some(Instant::now() + timeout);
+    let remote = RemoteOptions {
+        target,
+        bootstrap: Arc::new(zess_remote::InstalledSshBootstrap),
+    };
+    let request = || {
+        let operation = ProxyOperation::PluginCall {
+            call: zess_protocol::PluginCall {
+                session_id: SessionId("actual-session".into()),
+                namespace: "example".into(),
+                args: vec!["write".into(), "--flag".into()],
+                stdin: Some("  {}\n".into()),
+            },
+        };
+        remote.request_on(NativeLocalIpc.connect(&endpoint).unwrap(), operation)
+    };
+    let rejection = request();
+    let accepted = request();
+    worker.join().unwrap()?;
+    server.join().unwrap()?;
+    assert!(matches!(rejection, Err(error) if !error.is_retriable()));
+    let ProxyResponse::PluginResult { value } = accepted? else {
+        panic!("expected the plugin's structured result");
+    };
+    assert_eq!(value, serde_json::json!({"accepted": true}));
+    Ok(())
+}
+
 #[test]
 fn attaching_a_remote_session_uses_the_managers_ipc_route() -> Result<()> {
     let fixture = tempfile::tempdir()?;
@@ -95,27 +217,7 @@ fn attaching_a_remote_session_uses_the_managers_ipc_route() -> Result<()> {
         Arc::new(NativePlatform),
     );
     let worker = std::thread::spawn(move || -> Result<()> {
-        let mut peer = listener.accept()?;
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
-        let mut input = BufReader::new(peer.try_clone()?);
-        let request: zess_protocol::ClientMessage = zess_remote::read_request(&mut input)?;
-        assert!(matches!(request, zess_protocol::ClientMessage::Status));
-        zess_remote::write_request(
-            &mut peer,
-            &zess_protocol::ServerMessage::Status {
-                version: VersionInfo::new("remote-build"),
-                session_id: zess_protocol::SessionId("actual-session".into()),
-                name: None,
-                server_instance: zess_protocol::ServerInstanceId("instance".into()),
-                state_revision: 0,
-                pid: 1,
-                workspace: "/".into(),
-                attached: false,
-                modified: false,
-                pending: false,
-                stop_for_replacement: false,
-            },
-        )?;
+        reply_with_remote_session(&listener)?;
         let mut peer = listener.accept()?;
         peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
         let mut bytes = [0; 19];

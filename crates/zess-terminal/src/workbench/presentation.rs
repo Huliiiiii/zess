@@ -93,7 +93,9 @@ pub(super) fn document_title<'a>(
                 relative_title(path, &state.workspace_root)
                     .map_or_else(|| display_absolute_path(path), Cow::Borrowed),
             ),
-            BufferKind::Snapshot { title: Some(title) } => Some(Cow::Borrowed(title)),
+            BufferKind::Snapshot {
+                title: Some(title), ..
+            } => Some(Cow::Borrowed(title)),
             _ => None,
         })
         .unwrap_or(Cow::Borrowed("[scratch]"))

@@ -305,6 +305,84 @@ fn open_explicit_staged_comparison(remaining: bool) -> (Workbench, SessionSnapsh
 }
 
 #[test]
+fn review_quotes_use_head_and_index_in_the_explicit_staged_comparison() {
+    use zess_plugin::review::{IndexRepresentation, ReviewQuote, ReviewSource};
+    let (mut workbench, state, _) = open_explicit_staged_comparison(true);
+    let frame = workbench.render(&state, 100, 20).unwrap();
+    for (marker, source, code) in [
+        (
+            "old second",
+            ReviewSource::Head {
+                path: "note.txt".into(),
+            },
+            "old second\n",
+        ),
+        (
+            "new second",
+            ReviewSource::Index {
+                path: "note.txt".into(),
+                representation: IndexRepresentation::Blob,
+            },
+            "new second\n",
+        ),
+    ] {
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            mouse(&mut workbench, &state, &frame, kind, marker);
+        }
+        assert_eq!(
+            workbench.review_quote(&state).unwrap(),
+            ReviewQuote {
+                source,
+                start_line: 4,
+                end_line: 4,
+                code: code.into()
+            }
+        );
+    }
+}
+
+#[test]
+fn review_quotes_in_a_combined_comparison_skip_the_intermediate_index() {
+    use zess_plugin::review::{ReviewQuote, ReviewSource};
+    let (mut workbench, state, _) = open_combined_project_diff();
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &unstaged, 7, "index\n", "live\n");
+    workbench.render(&state, 100, 20).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_staged_first_line(&mut workbench, &state, &staged, "original\n", "index\n");
+    let frame = project_frame_with_deletion(&mut workbench, &state, "original");
+    for (marker, source, code) in [
+        (
+            "original",
+            ReviewSource::Head {
+                path: "note.txt".into(),
+            },
+            "original\n",
+        ),
+        (
+            "live",
+            ReviewSource::Document {
+                path: "note.txt".into(),
+            },
+            "live\n",
+        ),
+    ] {
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            mouse(&mut workbench, &state, &frame, kind, marker);
+        }
+        assert_eq!(
+            workbench.review_quote(&state).unwrap(),
+            ReviewQuote {
+                source,
+                start_line: 1,
+                end_line: 1,
+                code: code.into()
+            }
+        );
+    }
+}
+
+#[test]
 fn unstaging_from_the_explicit_staged_comparison_keeps_the_visible_selections() {
     let cursors = [1, 3].map(|row| zess_text::Cursor {
         row,

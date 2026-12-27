@@ -117,7 +117,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn read_index_document(
+    pub(crate) fn read_index_document(
         &self,
         path: &Path,
         cancellation: &Cancellation,
@@ -154,7 +154,7 @@ impl Workspace {
         Ok(file)
     }
 
-    fn read_comparison_file(
+    pub(crate) fn read_comparison_file(
         &self,
         path: &Path,
         cancellation: &Cancellation,
@@ -200,7 +200,7 @@ impl Workspace {
         )
     }
 
-    fn read_historical_snapshot(
+    pub(crate) fn read_historical_snapshot(
         &self,
         commit: &str,
         path: &str,

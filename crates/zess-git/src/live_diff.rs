@@ -45,6 +45,12 @@ pub struct IndexIdentity {
     entry: Option<IndexEntry>,
 }
 
+impl IndexIdentity {
+    pub fn blob_oid(&self) -> Option<&str> {
+        self.entry.as_ref().map(|entry| entry.oid.as_str())
+    }
+}
+
 pub struct GitIndexVersion {
     pub path: PathBuf,
     contents: Option<(u64, std::time::SystemTime)>,

@@ -17,7 +17,7 @@ use steel::{
 };
 use zess_platform::{FileSystem, NativeFileSystem};
 use zess_plugin::{
-    BufferBackend, BufferPluginHandle, CommandCatalog, CommandImplementation, Keymap,
+    BufferBackend, BufferPluginHandle, CliHandler, CommandCatalog, CommandImplementation, Keymap,
     PluginRegistrar, Registry,
 };
 use zess_plugin::{
@@ -417,16 +417,16 @@ impl ScriptRuntime {
         }
     }
 
+    pub fn uses_native_buffer(&self, kind: &str, backend: &BufferPluginHandle) -> bool {
+        matches!(
+            self.registry.borrow().plugins.buffer_backend(kind),
+            Some(BufferBackend::Native(current)) if Rc::ptr_eq(current, backend)
+        )
+    }
+
     pub fn shares_native_buffer(&self, other: &Self, kind: &str) -> bool {
-        let current = self.registry.borrow();
-        let other = other.registry.borrow();
-        match (
-            current.plugins.buffer_backend(kind),
-            other.plugins.buffer_backend(kind),
-        ) {
-            (Some(BufferBackend::Native(current)), Some(BufferBackend::Native(other))) => {
-                Rc::ptr_eq(current, other)
-            }
+        match other.registry.borrow().plugins.buffer_backend(kind) {
+            Some(BufferBackend::Native(backend)) => self.uses_native_buffer(kind, backend),
             _ => false,
         }
     }
@@ -540,6 +540,11 @@ impl ScriptRuntime {
             .borrow_mut()
             .plugins
             .register_command_alias(alias, name);
+    }
+
+    pub fn call_cli(&self, namespace: &str, args: &[String], stdin: Option<&str>) -> Result<Value> {
+        let handler = self.registry.borrow().plugins.cli_handler(namespace)?;
+        handler(args, stdin)
     }
 
     pub fn command(&mut self, name: &str, argument: &Value) -> Result<CommandOutput> {
@@ -683,6 +688,7 @@ impl ScriptRuntime {
     /// Validate declarations before publishing them and close the configuration
     /// phase so an event handler cannot change settings after validation.
     pub fn finish_configuration(&mut self) -> Result<()> {
+        self.registry.borrow().plugins.validate_cli()?;
         self.validate_bindings()?;
         self.validate_view_options()?;
         self.validate_statusline_layouts()?;
@@ -951,6 +957,13 @@ const HELPERS: &str = r#"
 "#;
 
 impl PluginRegistrar for ScriptRuntime {
+    fn register_cli(&mut self, namespace: &str, handler: CliHandler) {
+        self.registry
+            .borrow_mut()
+            .plugins
+            .register_cli(namespace, handler);
+    }
+
     fn view_defaults(&mut self, kind: &str, options: serde_json::Map<String, Value>) {
         self.registry
             .borrow_mut()

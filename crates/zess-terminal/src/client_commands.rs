@@ -33,6 +33,7 @@ pub(super) enum OperationCompletion {
     None,
     FinishFileLayer,
     Theme,
+    PublishReview,
     GitSidebarStage {
         subscription_id: u64,
         next_file: String,
@@ -70,6 +71,7 @@ impl OperationCompletion {
     pub(super) fn for_action(action: &CommandAction, workbench: &workbench::Workbench) -> Self {
         match action {
             CommandAction::SetTheme { .. } => Self::Theme,
+            CommandAction::PublishReview { .. } => Self::PublishReview,
             CommandAction::ClosePageDocument { buffer_id, .. }
                 if workbench
                     .file_layer()
@@ -145,6 +147,7 @@ impl OperationCompletion {
                 workbench.editor.finish_theme_preview(interaction);
             }
             Self::SavePage { model } => workbench.stack_page_saved(*model, false),
+            Self::PublishReview => workbench.review_result(false),
             Self::PagePrompt {
                 subscription_id,
                 purpose,
@@ -287,6 +290,8 @@ impl CommandScope {
             | CommandAction::RestoreWorktreeDeletion { .. }
             | CommandAction::PagePrompt { .. }
             | CommandAction::OpenDocument { .. }
+            | CommandAction::PublishReview { .. }
+            | CommandAction::OpenReviewSource { .. }
             | CommandAction::OpenFileReferences { .. } => CommandScope::Independent,
         }
     }
@@ -640,9 +645,19 @@ impl ClientCommands {
         self.queued.len() != before
     }
 
-    fn ready_command(&mut self, workbench: &workbench::Workbench) -> Option<QueuedCommand> {
+    fn ready_command(
+        &mut self,
+        workbench: &workbench::Workbench,
+        positions: &mut crate::workspace_view::WorkspaceViewSync,
+    ) -> Option<QueuedCommand> {
         let mut waiting_for_workspace = false;
         for (index, command) in self.queued.iter().enumerate() {
+            if let QueuedAction::Command(CommandAction::PublishReview { drafts }, _) =
+                &command.action
+                && !positions.begin_review_publication(drafts)
+            {
+                continue;
+            }
             match command.scope {
                 // Only pending index changes must finish. An active Git editor
                 // still needs to be able to save and close its message buffer.
@@ -728,11 +743,12 @@ impl ClientCommands {
         &mut self,
         server: &ServerInstanceId,
         active: &mut Connection,
+        positions: &mut crate::workspace_view::WorkspaceViewSync,
         workbench: &mut workbench::Workbench,
         ui: &mut ClientUiState,
         effects: &mut VecDeque<workbench::Effect>,
     ) -> Result<()> {
-        while let Some(command) = self.ready_command(workbench) {
+        while let Some(command) = self.ready_command(workbench, positions) {
             if matches!(command.scope, CommandScope::WorkspaceEdit(_))
                 && !workbench.documents.workspace_command_ready()
             {
@@ -779,7 +795,11 @@ impl ClientCommands {
                 server_instance: server.clone(),
                 action,
             };
-            if framing::encode(&message)?.len() > MAX_INPUT_BYTES {
+            // A review contains multiple independently bounded excerpts and comments.
+            // Keep the batch atomic through the same chunked transport as its saved view.
+            if !matches!(completion, OperationCompletion::PublishReview)
+                && framing::encode(&message)?.len() > MAX_INPUT_BYTES
+            {
                 ui.dirty |= workbench.finish_git_command(request_id, None);
                 let reason = "Command exceeds the input byte limit";
                 completion.not_submitted(workbench, command.interaction, reason);
@@ -789,6 +809,13 @@ impl ClientCommands {
                     break;
                 }
                 continue;
+            }
+            if let ClientMessage::Command {
+                action: CommandAction::PublishReview { drafts },
+                ..
+            } = &message
+            {
+                workbench.review_submitted(drafts.len());
             }
             if let OperationCompletion::Reload { buffer_id } = &completion {
                 workbench.documents.reload_submitted(*buffer_id);
@@ -862,6 +889,7 @@ impl ClientCommands {
                         | OperationCompletion::GitPatch
                         | OperationCompletion::GitSidebarStage { .. }
                         | OperationCompletion::PagePrompt { .. }
+                        | OperationCompletion::PublishReview
                         | OperationCompletion::Reload { .. }
                 )
             {
@@ -932,6 +960,13 @@ impl ClientCommands {
                 }
             }
             OperationCompletion::GitPatch => ui.dirty |= advance,
+            OperationCompletion::PublishReview => {
+                let published = matches!(outcome, CommandOutcome::Applied);
+                workbench.review_result(published);
+                if published && operation.interaction == self.interaction {
+                    ui.show_notice("Review published");
+                }
+            }
             OperationCompletion::Theme => {
                 ui.dirty |= workbench.editor.finish_theme_preview(operation.interaction);
             }
@@ -974,7 +1009,10 @@ impl ClientCommands {
             }
             OperationCompletion::DocumentJump(source) => {
                 if operation.interaction == self.interaction {
-                    ui.dirty |= workbench.complete_document_jump(source, outcome, state)?;
+                    match workbench.complete_document_jump(source, outcome, state) {
+                        Ok(changed) => ui.dirty |= changed,
+                        Err(error) => ui.show_error(zess_error::ErrorReport::capture(&error)),
+                    }
                 }
             }
             OperationCompletion::None
@@ -1108,6 +1146,7 @@ impl ClientCommands {
                 workbench.documents.reload_result(buffer_id, None);
             }
             OperationCompletion::SavePage { model } => workbench.stack_page_saved(model, false),
+            OperationCompletion::PublishReview => workbench.review_result(false),
             OperationCompletion::PagePrompt {
                 subscription_id,
                 purpose,
@@ -1158,6 +1197,7 @@ impl ClientCommands {
                 outcome:
                     CommandOutcome::DocumentOpened { .. }
                     | CommandOutcome::DocumentLocationOpened { .. }
+                    | CommandOutcome::ReviewSourceOpened { .. }
                     | CommandOutcome::DefinitionFound { .. }
                     | CommandOutcome::ProjectEdited { .. }
                     | CommandOutcome::ProjectHistoryChanged { .. }

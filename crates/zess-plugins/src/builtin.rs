@@ -11,6 +11,8 @@ mod browser;
 mod file_actions;
 mod files;
 mod git;
+mod review;
+pub use review::Review;
 mod schedule;
 mod search;
 
@@ -166,6 +168,7 @@ impl Event {
 }
 
 pub struct BuiltinPlugins {
+    pub review: Rc<RefCell<Review>>,
     files: BufferPluginHandle,
     git_sidebar: BufferPluginHandle,
     git_gutter: BufferPluginHandle,
@@ -177,6 +180,7 @@ pub struct BuiltinPlugins {
 impl BuiltinPlugins {
     pub fn new(services: Services) -> Self {
         Self {
+            review: Rc::default(),
             files: Rc::new(RefCell::new(files::Files::new(services.clone()))),
             git_sidebar: Rc::new(RefCell::new(git::Git::new(
                 services.clone(),
@@ -196,6 +200,7 @@ impl BuiltinPlugins {
     }
 
     pub fn register(&self, registry: &mut dyn PluginRegistrar) {
+        review::register(registry, &self.review);
         search::register(registry, &self.search);
         self.register_browsers(registry);
         Self::register_git_sidebar(registry);

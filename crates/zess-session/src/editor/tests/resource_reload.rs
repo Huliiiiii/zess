@@ -59,6 +59,82 @@ fn page_input() -> PageInput {
     }
 }
 
+fn add_review_comment(session: &mut Session) {
+    let input = json!({
+        "source": {"kind": "document", "path": "note"},
+        "start_line": 1, "end_line": 1, "code": "line",
+        "body": "Check this", "model": "test", "role": "reviewer"
+    });
+    session
+        .call_cli("review", &["add".into()], Some(&input.to_string()))
+        .unwrap();
+}
+
+#[test]
+fn review_updates_reach_both_subscribed_terminals_and_survive_configuration_reload() {
+    let fixture = Fixture::new();
+    let config = fixture.write("init.w", "");
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    for client in ["left", "right"] {
+        session.select_client(client, None);
+        subscribe(&mut session, 1, 1, "review", page_input());
+    }
+
+    add_review_comment(&mut session);
+    let changes = session.poll_shared_changes();
+    for client in ["left", "right"] {
+        session.select_client(client, None);
+        assert!(session.tick_client(&changes));
+        let (replaceable, update) = session
+            .take_resource_publications(false)
+            .find(|(_, update)| update.subscription_id == 1)
+            .unwrap();
+        assert!(replaceable);
+        let display = update.output.display.unwrap();
+        assert_eq!(display.rows.len(), 1);
+        assert_eq!(display.rows[0].id, "C1");
+        assert_eq!(session.snapshot().status.message, "Review · 1 unread");
+    }
+
+    session.client_state.status = "busy".into();
+    assert_eq!(session.snapshot().status.message, "busy");
+    session.client_state.status = SessionStatus::default();
+
+    fixture.write(
+        "init.w",
+        "configure\n  editor\n    review-notifications #f\n",
+    );
+    session.reload().unwrap();
+    assert!(session.snapshot().status.is_empty());
+    let result = session.call_cli("review", &["list".into()], None).unwrap();
+    assert_eq!(result["threads"][0]["unread"], true);
+}
+
+#[test]
+fn review_refresh_follows_the_registered_instance_across_buffer_names() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use zess_plugin::PluginRegistrar;
+    use zess_plugins::builtin::Review;
+
+    let fixture = Fixture::new();
+    let mut session = Session::new(fixture.0.clone(), &[], None).unwrap();
+    let runtime = session.scripts.as_mut().unwrap();
+    runtime.buffer("inbox", session.builtins.review.clone());
+    runtime.buffer("review", Rc::new(RefCell::new(Review::default())));
+    for (id, kind) in [(1, "inbox"), (2, "review")] {
+        let initial = subscribe(&mut session, id, id, kind, page_input());
+        assert!(initial[0].output.display.is_some());
+    }
+
+    add_review_comment(&mut session);
+    session.tick();
+    let updates = session.take_resource_updates();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].subscription_id, 1);
+    assert_eq!(updates[0].output.display.as_ref().unwrap().rows[0].id, "C1");
+}
+
 #[test]
 fn native_plugins_publish_directory_cache_entries_by_policy() {
     use std::{cell::RefCell, rc::Rc};
@@ -280,7 +356,7 @@ fn workspace_files_publishes_stage_paths_without_directory_rows() {
         worktree: TrackedChange::Unmodified,
     };
     session.services.borrow_mut().observe_git_worktree(&staged);
-    session.tick_resources(false);
+    session.tick_resources(false, false);
     let [update] = session.take_resource_updates().try_into().unwrap();
     assert!(update.output.workspace_files.is_none());
     assert!(update.cache.directories.is_empty());

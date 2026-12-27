@@ -1723,6 +1723,13 @@ impl Pages {
         }
     }
 
+    pub(crate) fn review_quote(&self) -> anyhow::Result<zess_plugin::review::ReviewQuote> {
+        let Some(page) = self.stack.last().filter(|page| page.subscription.is_some()) else {
+            anyhow::bail!("No source preview available");
+        };
+        page.previews.review_quote(&self.workspace)
+    }
+
     pub(crate) fn file_references(&self) -> Option<(Option<String>, Vec<String>)> {
         self.stack
             .last()

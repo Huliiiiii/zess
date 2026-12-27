@@ -58,6 +58,7 @@ pub enum DirectoryPage {
 pub struct EditorOptions {
     pub directory_page: DirectoryPage,
     pub mouse: bool,
+    pub review_notifications: bool,
     pub scroll_lines: usize,
     pub preview_debounce: Duration,
 }
@@ -67,6 +68,7 @@ impl Default for EditorOptions {
         Self {
             directory_page: DirectoryPage::default(),
             mouse: true,
+            review_notifications: true,
             scroll_lines: 3,
             preview_debounce: DEFAULT_PREVIEW_DEBOUNCE,
         }

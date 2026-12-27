@@ -134,6 +134,13 @@ impl ClientDetach {
         matches!(self, Self::Sent(_))
     }
 
+    pub(super) const fn awaiting_detach_reply(&self) -> bool {
+        matches!(
+            self,
+            Self::Sent(LeaveTarget::Detach | LeaveTarget::Switch(_))
+        )
+    }
+
     pub(super) const fn blocks_input(&self) -> bool {
         self.sent_on_connection() || self.restart_deadline().is_some() || self.recovering()
     }

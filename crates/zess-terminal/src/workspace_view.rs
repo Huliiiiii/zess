@@ -20,6 +20,20 @@ impl WorkspaceViewSync {
         matches!(self, Self::Saved(saved) if saved == current)
     }
 
+    // Publication removes the corresponding prefix from the session's saved view.
+    // Invalidate the local copy even if later drafts have identical text.
+    pub(crate) fn begin_review_publication(
+        &mut self,
+        drafts: &[zess_plugin::review::ReviewDraft],
+    ) -> bool {
+        if matches!(self, Self::Saved(saved) if saved.review_drafts.starts_with(drafts)) {
+            *self = Self::Unsaved;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns the current view only after the session has confirmed it.
     pub(crate) fn synchronize(
         &mut self,

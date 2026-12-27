@@ -242,10 +242,7 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
-        if self.finish_draft(
-            matches!(command, WriteOrQuit::Quit { force: true }),
-            effects,
-        ) {
+        if self.finish_draft(&command, effects)? {
             return Ok(true);
         }
         let fullscreen = match self.active_surface() {

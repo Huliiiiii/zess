@@ -1,5 +1,6 @@
 use std::{
     fs::File,
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -800,6 +801,19 @@ fn print_sessions(sessions: &[server::SessionInfo]) {
     }
 }
 
+fn read_plugin_input(input: impl Read) -> Result<String> {
+    let mut text = String::new();
+    input
+        .take(zess_protocol::MAX_INPUT_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .context("read UTF-8 plugin input")?;
+    anyhow::ensure!(
+        text.len() <= zess_protocol::MAX_INPUT_BYTES,
+        "plugin input exceeds the 1 MiB limit"
+    );
+    Ok(text)
+}
+
 fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
     match cli::parse(initial)? {
         Command::Clipboard(operation) => zess_terminal::run_clipboard_helper(&operation),
@@ -821,9 +835,36 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
             selection,
             files,
         }) => connect_remote(remote_options(target)?, selection, &files),
+        Command::SessionCall {
+            session_id,
+            target,
+            json,
+            stdin,
+            namespace,
+            args,
+        } => {
+            let call = zess_protocol::PluginCall {
+                session_id,
+                namespace,
+                args,
+                stdin: stdin
+                    .then(|| read_plugin_input(std::io::stdin().lock()))
+                    .transpose()?,
+            };
+            let result = match target {
+                Some(target) => remote_options(target)?.call_plugin(call)?,
+                None => server::SessionManager::native().call_plugin(call)?,
+            };
+            if json {
+                println!("{result}");
+            } else {
+                println!("{result:#}");
+            }
+            Ok(())
+        }
         Command::Help => {
             println!(
-                "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       {SSH_USAGE}\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session manager [--workspace DIR] [--config FILE]\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nSee zess ssh --help for SSH connection options.\nCtrl-z detaches. :q exits from the last editor pane if all buffers are saved.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
+                "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       {SSH_USAGE}\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session manager [--workspace DIR] [--config FILE]\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session call --session ID [--ssh HOST] [--json] [--stdin] NAMESPACE [ARGS...]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nSession calls require session_id from session list --json. --stdin forwards UTF-8 input. Each encoded request and result must fit in 1 MiB.\nSee zess ssh --help for SSH connection options.\nCtrl-z detaches. :q exits from the last editor pane if all buffers are saved.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
             );
             Ok(())
         }
@@ -857,8 +898,6 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
 }
 
 fn run_git_editor(path: &Path) -> Result<()> {
-    use std::io::Read;
-
     let expected = std::env::var_os("ZESS_GIT_MESSAGE_PATH").context("missing Git message path")?;
     anyhow::ensure!(
         path.canonicalize()? == Path::new(&expected).canonicalize()?,

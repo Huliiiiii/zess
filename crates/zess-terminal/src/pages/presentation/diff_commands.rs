@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use zess_git::{DiffSide, DiffSource};
+use zess_plugin::review::{ReviewQuote, ReviewSource};
 
 use super::diff_preview::DiffPreview;
 use super::{Content, Pane, PreviewPublication, Previews};
@@ -27,6 +28,40 @@ impl Previews {
             "wait for the current preview to finish loading"
         );
         Ok(pane)
+    }
+
+    pub(in crate::pages) fn review_quote(&self, workspace: &str) -> Result<ReviewQuote> {
+        ensure!(
+            self.has_interactive_focus(),
+            "Focus the source preview to comment"
+        );
+        let pane = self.current()?;
+        match &pane.content {
+            Content::Text {
+                buffer,
+                snapshot: Some(id),
+            } => buffer.quote_snapshot(super::PREVIEW_VIEW, id),
+            Content::Text {
+                buffer,
+                snapshot: None,
+            } => {
+                let path =
+                    crate::documents::workspace_relative_document_path(workspace, &pane.path)
+                        .unwrap_or_else(|| pane.path.as_str().into());
+                let source = ReviewSource::Worktree {
+                    path: path.into_owned().into(),
+                };
+                buffer.review_quote(super::PREVIEW_VIEW, source, None)
+            }
+            Content::Diff(preview) => {
+                let text = preview
+                    .text
+                    .as_ref()
+                    .context("No Git source text available")?;
+                text.review_quote(&preview.diff, &preview.selection)
+            }
+            Content::Rows { .. } => anyhow::bail!("This preview has no source text"),
+        }
     }
 
     pub(in crate::pages) fn file_references(&self) -> Option<(Option<String>, Vec<String>)> {

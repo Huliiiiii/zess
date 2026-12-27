@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
-use zess_plugin::ItemSelection;
+use zess_plugin::{
+    ItemSelection,
+    review::{ReviewDraft, ReviewDraftTarget},
+};
 
 use crate::{ProjectTransaction, ProjectTransactionId, TextRange, resource::PageId};
 
@@ -195,10 +198,15 @@ pub struct Layer {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WorkspaceDraftTarget {
+    Page { purpose: String, inline: bool },
+    Review(ReviewDraftTarget),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceDraft {
-    pub purpose: String,
+    pub target: WorkspaceDraftTarget,
     pub text: String,
-    pub inline: bool,
     pub position: DocumentViewState,
 }
 
@@ -236,6 +244,8 @@ pub struct WorkspaceView {
     pub page_document: Option<DocumentLayer>,
     pub page_document_position: Option<DocumentViewState>,
     pub draft: Option<WorkspaceDraft>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_drafts: Vec<ReviewDraft>,
 }
 
 impl WorkspaceView {

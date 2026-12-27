@@ -96,7 +96,7 @@ impl ComparisonContent<String> {
 pub mod ignore;
 mod live_diff;
 mod staged_diff;
-pub use staged_diff::StagedDiff;
+pub use staged_diff::{IndexBlob, StagedDiff};
 pub mod mutation;
 pub mod patch;
 mod renderer;
@@ -662,7 +662,7 @@ impl Repository {
         })
     }
 
-    fn head_oid(&self, execution: &impl Execution) -> Result<Option<String>> {
+    pub fn head_oid(&self, execution: &impl Execution) -> Result<Option<String>> {
         let output = self.git(&["rev-parse", "--quiet", "--verify", "HEAD"], execution)?;
         git_query_output(output, "git rev-parse HEAD")?
             .map(|bytes| Ok(commit_oid(std::str::from_utf8(&bytes)?.trim_end())?.to_owned()))

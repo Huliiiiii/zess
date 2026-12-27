@@ -34,6 +34,13 @@ impl Terminals {
         self.clients.get_mut(client)
     }
 
+    pub(super) fn has_page_editor(&self, client: &str) -> bool {
+        self.clients[client]
+            .workspace_view
+            .as_ref()
+            .is_some_and(|view| view.draft.is_some())
+    }
+
     pub(super) fn draft_owners(&self) -> impl Iterator<Item = &str> {
         self.clients.iter().filter_map(|(client, terminal)| {
             terminal.workspace_view.as_ref()?.draft.as_ref()?;
@@ -62,14 +69,23 @@ impl Terminals {
         client: &str,
         server_instance: &ServerInstanceId,
         another_attached: bool,
-    ) -> &mut Terminal {
+        initial_documents: bool,
+    ) -> Option<&mut Terminal> {
+        if !session.resume_page_editor(client, initial_documents) {
+            return None;
+        }
         let previous = self.last_workspace_client.take();
         let workspace_view = if another_attached || self.clients.contains_key(client) {
             None
         } else {
-            previous.and_then(|owner| self.inherit_workspace_view(&owner))
+            let owner = if initial_documents {
+                session.claim_page_editor(client).or(previous)
+            } else {
+                previous
+            };
+            owner.and_then(|owner| self.inherit_workspace_view(&owner))
         };
-        self.clients.entry(client.to_owned()).or_insert_with(|| {
+        Some(self.clients.entry(client.to_owned()).or_insert_with(|| {
             let restore_buffer = workspace_view
                 .as_ref()
                 .and_then(|view| view.text_panes.as_ref())
@@ -83,7 +99,7 @@ impl Terminals {
             };
             self.next_context_epoch += 1;
             terminal
-        })
+        }))
     }
 
     #[expect(
@@ -102,11 +118,13 @@ impl Terminals {
         };
         session.select_client(client, None);
         session.cancel_commit_editor();
+        session.cancel_review_jump();
         let workspace_view = self.clients[client].workspace_view.as_ref();
         connection.detach_resources(session, workspace_view, |id| {
             operations.retains_page_document(id)
         });
         if !matches!(connection.role, ConnectionRole::RestartingClient { .. })
+            && !session.has_deferred_page_editor(client)
             && !remaining.iter().any(|other| other.role.attached())
         {
             self.last_workspace_client = Some(client.clone());

@@ -8,6 +8,7 @@ mod fixtures;
 mod inlay_hints;
 mod pointer;
 mod rendering;
+mod review;
 mod stack;
 
 pub(super) fn confirmation_registry(confirm: &str) -> zess_plugin::Registry<()> {

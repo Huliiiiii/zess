@@ -1,5 +1,5 @@
 use super::*;
-use zess_plugin::{PageCachePolicy, PluginOutput, SymbolSourceFingerprint};
+use zess_plugin::{BufferPluginHandle, PageCachePolicy, PluginOutput, SymbolSourceFingerprint};
 use zess_protocol::resource::{
     FilterKind, PageCacheEntry, PageCommandInput, PageDocument, PageId, PageInput, PageMetadata,
     PageSource, PageSplit, ResourceCacheInvalidation, ResourceEvent, ResourceRequest,
@@ -1586,7 +1586,7 @@ impl Session {
         failure.map_or(Ok(()), Err)
     }
 
-    pub(super) fn tick_resources(&mut self, filesystem_changed: bool) {
+    pub(super) fn tick_resources(&mut self, filesystem_changed: bool, review_changed: bool) {
         self.poll_project_symbols();
         self.poll_symbol_validations();
         self.client_state.resources.cache.poll();
@@ -1597,7 +1597,13 @@ impl Session {
         let git_worktree = inventory.map(|snapshot| (snapshot.scan, snapshot.line_counts));
         let mut events = Vec::new();
         let mut file_badge_updates = Vec::new();
+        let review = review_changed.then(|| -> BufferPluginHandle { self.builtins.review.clone() });
         for (&id, page) in &mut self.client_state.resources.active {
+            if let (Some(review), Some(runtime)) = (&review, &self.scripts)
+                && runtime.uses_native_buffer(page.source.kind.as_str(), review)
+            {
+                events.push((id, "refresh", Value::Null.into()));
+            }
             if let Some(publication) = &mut page.files_git
                 && let Some(snapshot) = inventory
                 && page

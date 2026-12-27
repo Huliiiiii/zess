@@ -435,6 +435,7 @@ impl<C: Clipboard> ClientSession<C> {
             self.commands.submit_ready(
                 &remote.server_instance,
                 active,
+                &mut self.positions,
                 &mut self.workbench,
                 ui,
                 &mut self.effects,

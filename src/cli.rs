@@ -8,6 +8,8 @@ use zess_session::SessionLifetime;
 use crate::remote;
 
 #[cfg(test)]
+mod plugin_call_tests;
+#[cfg(test)]
 mod ssh_cli_tests;
 
 #[derive(Default)]
@@ -79,6 +81,38 @@ pub(super) struct SshCommand {
     pub(super) files: Vec<PathBuf>,
 }
 
+fn ssh_target(mut options: SshOptions, destination: &str) -> Result<SshTarget> {
+    let host = if let Some((user, host)) = destination.split_once('@') {
+        if user.is_empty() || user.contains(':') {
+            bail!("SSH destination needs a user name before @");
+        }
+        if options
+            .user
+            .as_deref()
+            .is_some_and(|explicit| explicit != user)
+        {
+            bail!("SSH destination user conflicts with --ssh-user");
+        }
+        options.user = Some(user.to_owned());
+        host
+    } else {
+        destination
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.contains(['@', '/', '\0'])
+        || host.chars().any(char::is_whitespace)
+    {
+        bail!("SSH destination needs a host name or SSH config alias");
+    }
+
+    Ok(options.target(host.to_owned()))
+}
+
 fn parse_ssh_command(mut arguments: impl Iterator<Item = String>) -> Result<SshCommand> {
     let mut options = SshOptions::default();
     let mut destination = None;
@@ -114,33 +148,7 @@ fn parse_ssh_command(mut arguments: impl Iterator<Item = String>) -> Result<SshC
     }
 
     let destination = destination.with_context(|| format!("usage: {SSH_USAGE}"))?;
-    let host = if let Some((user, host)) = destination.split_once('@') {
-        if user.is_empty() || user.contains(':') {
-            bail!("SSH destination needs a user name before @");
-        }
-        if options
-            .user
-            .as_deref()
-            .is_some_and(|explicit| explicit != user)
-        {
-            bail!("SSH destination user conflicts with --ssh-user");
-        }
-        options.user = Some(user.to_owned());
-        host
-    } else {
-        &destination
-    };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    if host.is_empty()
-        || host.starts_with('-')
-        || host.contains(['@', '/', '\0'])
-        || host.chars().any(char::is_whitespace)
-    {
-        bail!("SSH destination needs a host name or SSH config alias");
-    }
+    let target = ssh_target(options, &destination)?;
 
     let selection = if let Some(session) = session {
         if new_session.is_some() {
@@ -167,7 +175,7 @@ fn parse_ssh_command(mut arguments: impl Iterator<Item = String>) -> Result<SshC
         }
     };
     Ok(SshCommand {
-        target: options.target(host.to_owned()),
+        target,
         selection,
         files: arguments.map(PathBuf::from).collect(),
     })
@@ -215,11 +223,71 @@ pub(super) enum Command {
     Help,
     SshHelp,
     Version,
+    SessionCall {
+        session_id: zess_protocol::SessionId,
+        target: Option<SshTarget>,
+        json: bool,
+        stdin: bool,
+        namespace: String,
+        args: Vec<String>,
+    },
     SessionManager {
         workspace: Option<PathBuf>,
         config: Option<PathBuf>,
     },
     Editor(EditorArgs),
+}
+
+fn parse_session_call(mut arguments: impl Iterator<Item = String>) -> Result<Command> {
+    let mut session_id = None;
+    let mut destination = None;
+    let mut options = SshOptions::default();
+    let mut json = false;
+    let mut stdin = false;
+    let namespace = loop {
+        let token = arguments
+            .next()
+            .context("session call needs a plugin namespace")?;
+        match token.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--session" => {
+                let id = arguments
+                    .next()
+                    .filter(|id| !id.is_empty() && !id.starts_with('-'))
+                    .context("--session needs an ID")?;
+                if session_id.replace(zess_protocol::SessionId(id)).is_some() {
+                    bail!("select a session once");
+                }
+            }
+            "--ssh" => {
+                let host = arguments
+                    .next()
+                    .context("--ssh needs a host or SSH alias")?;
+                if destination.replace(host).is_some() {
+                    bail!("select an SSH destination once");
+                }
+            }
+            "--json" => json = true,
+            "--stdin" => stdin = true,
+            option if options.parse(option, &mut arguments)? => {}
+            _ if token.starts_with('-') => bail!("unknown session call option {token}"),
+            "" => bail!("session call needs a plugin namespace"),
+            _ => break token,
+        }
+    };
+    let target = match destination {
+        Some(host) => Some(ssh_target(options, &host)?),
+        None if options.is_empty() => None,
+        None => bail!("SSH options require --ssh"),
+    };
+    Ok(Command::SessionCall {
+        session_id: session_id.context("session call requires --session ID")?,
+        target,
+        json,
+        stdin,
+        namespace,
+        args: arguments.collect(),
+    })
 }
 
 fn merge_ssh_address(
@@ -315,6 +383,7 @@ pub(super) fn parse(initial: Vec<String>) -> Result<Command> {
             Some("attach") => Mode::Attach,
             Some("session") => match arguments.next().as_deref() {
                 Some("list") => Mode::List,
+                Some("call") => return parse_session_call(arguments),
                 Some("manager") => Mode::Manager,
                 Some("new") => Mode::New,
                 Some("attach") => {
@@ -323,7 +392,9 @@ pub(super) fn parse(initial: Vec<String>) -> Result<Command> {
                 }
                 Some("stop") => Mode::Stop,
                 Some("restart") => Mode::Restart,
-                _ => bail!("usage: zess session manager|list|new|attach|stop|restart [OPTIONS]"),
+                _ => {
+                    bail!("usage: zess session manager|list|call|new|attach|stop|restart [OPTIONS]")
+                }
             },
             _ => unreachable!(),
         };

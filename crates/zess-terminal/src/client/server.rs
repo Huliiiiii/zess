@@ -176,6 +176,7 @@ impl<C: Clipboard> ClientSession<C> {
                     return Ok(ControlFlow::Break(ClientExit::Quit));
                 }
                 ServerMessage::Status { .. } => anyhow::bail!("unexpected server status response"),
+                ServerMessage::PluginResult { .. } => anyhow::bail!("unexpected plugin response"),
             }
         }
         Ok(ControlFlow::Continue(connection))
@@ -246,6 +247,10 @@ impl<C: Clipboard> ClientSession<C> {
                 let previous_epoch = self.workbench.pages.attach(epoch, &remote.server_instance);
                 if reconnecting {
                     self.workbench.reconnect();
+                    if previous_epoch == epoch && self.detach.awaiting_detach_reply() {
+                        self.workbench
+                            .reconcile_detached_drafts(workspace_view.as_ref());
+                    }
                     if let Some(saved) = &workspace_view {
                         self.workbench
                             .pages

@@ -1,14 +1,14 @@
 use super::*;
-use zess_protocol::workspace_view::WorkspaceDraft;
+use zess_plugin::review::{ReviewDraft, ReviewDraftTarget};
+use zess_protocol::workspace_view::{WorkspaceDraft, WorkspaceDraftTarget};
 use zess_text::TextBuffer;
 use zess_ui::{CursorShape, Frame, MouseKind};
 
 pub(super) const VIEW: u64 = 1;
 
 pub(super) struct Draft {
-    purpose: String,
+    pub(super) target: WorkspaceDraftTarget,
     pub(super) text: TextBuffer,
-    inline: bool,
     origin_y: usize,
     positions: Vec<Vec<usize>>,
     dragging: bool,
@@ -17,9 +17,8 @@ pub(super) struct Draft {
 impl Draft {
     pub(super) fn snapshot(&self) -> WorkspaceDraft {
         WorkspaceDraft {
-            purpose: self.purpose.clone(),
+            target: self.target.clone(),
             text: self.text.text(),
-            inline: self.inline,
             position: self.text.view(VIEW).workspace_state(),
         }
     }
@@ -31,15 +30,18 @@ impl Draft {
 
 impl Workbench {
     pub(super) fn open_layer(&mut self, purpose: String, value: &str, inline: bool) -> Result<()> {
+        self.open_draft(WorkspaceDraftTarget::Page { purpose, inline }, value)
+    }
+
+    pub(super) fn open_draft(&mut self, target: WorkspaceDraftTarget, value: &str) -> Result<()> {
         ensure!(self.draft.is_none(), "view already has a layer");
         let mut text = self.documents.draft(value);
         text.execute(VIEW, TextCommand::Insert)?;
         self.pages.focus_changed();
         self.editor.reset_input();
         self.draft = Some(Draft {
-            purpose,
+            target,
             text,
-            inline,
             origin_y: 0,
             positions: Vec::new(),
             dragging: false,
@@ -48,7 +50,7 @@ impl Workbench {
     }
 
     pub(super) fn restore_draft(&mut self, saved: &WorkspaceDraft) -> Result<()> {
-        self.open_layer(saved.purpose.clone(), &saved.text, saved.inline)?;
+        self.open_draft(saved.target.clone(), &saved.text)?;
         let position = &saved.position;
         self.draft.as_mut().unwrap().text.restore_view(
             VIEW,
@@ -58,6 +60,17 @@ impl Workbench {
             position.scroll,
             position.horizontal_scroll,
         )
+    }
+
+    pub(crate) fn reconcile_detached_drafts(&mut self, saved: Option<&WorkspaceView>) {
+        // Detach was sent after the last checkpoint. The editor and review queue
+        // may have changed owners independently before this terminal reattached.
+        if saved.is_none_or(|view| view.draft.is_none()) && self.draft.take().is_some() {
+            self.editor.reset_input();
+        }
+        if saved.is_none_or(|view| view.review_drafts.is_empty()) {
+            self.review.drafts.clear();
+        }
     }
 
     pub(super) fn layer_command(&mut self, name: &str, effects: &mut Vec<Effect>) -> Result<bool> {
@@ -72,13 +85,41 @@ impl Workbench {
         Ok(false)
     }
 
-    pub(super) fn finish_draft(&mut self, cancel: bool, effects: &mut Vec<Effect>) -> bool {
+    pub(super) fn finish_draft(
+        &mut self,
+        command: &WriteOrQuit<'_>,
+        effects: &mut Vec<Effect>,
+    ) -> Result<bool> {
         let Some(draft) = &self.draft else {
-            return false;
+            return Ok(false);
         };
-        if let Some(action) =
-            self.pages
-                .submit_input(&draft.purpose, None, &draft.text.text(), cancel)
+        let cancel = matches!(command, WriteOrQuit::Quit { force: true });
+        let purpose = match &draft.target {
+            WorkspaceDraftTarget::Page { purpose, .. } => purpose,
+            WorkspaceDraftTarget::Review(target) => {
+                if !cancel {
+                    ensure!(
+                        matches!(command, WriteOrQuit::Write { path: None, .. }),
+                        "Save the review draft with :w or discard it with :q!"
+                    );
+                    let review = ReviewDraft {
+                        target: target.clone(),
+                        body: draft.text.text(),
+                    };
+                    review.validate()?;
+                    self.review.drafts.push(review);
+                    effects.push(Effect::Notice(
+                        "Draft saved. Use :review-send to publish.".into(),
+                    ));
+                }
+                self.draft = None;
+                self.editor.reset_input();
+                return Ok(true);
+            }
+        };
+        if let Some(action) = self
+            .pages
+            .submit_input(purpose, None, &draft.text.text(), cancel)
             && let CommandAction::PagePrompt {
                 subscription_id,
                 purpose,
@@ -88,7 +129,7 @@ impl Workbench {
             self.submitted_prompt = Some((*subscription_id, purpose.clone()));
             effects.push(Effect::Command(action));
         }
-        true
+        Ok(true)
     }
 
     pub(super) fn layer_pending(&mut self, key: &str, effects: &mut Vec<Effect>) -> Result<bool> {
@@ -161,10 +202,13 @@ impl Workbench {
     pub(super) fn render_layer(&mut self, frame: &mut Frame) {
         let Some(draft) = &mut self.draft else { return };
         let height = usize::from(frame.height.saturating_sub(1));
-        let rows = if draft.inline {
-            draft.text.line_count().min(height)
-        } else {
+        let rows = if matches!(
+            draft.target,
+            WorkspaceDraftTarget::Page { inline: false, .. }
+        ) {
             height
+        } else {
+            draft.text.line_count().min(height)
         };
         let rendered = draft
             .text
@@ -178,7 +222,21 @@ impl Workbench {
             .cursor
             .and_then(|(x, y)| Some((x, u16::try_from(usize::from(y) + draft.origin_y).ok()?)));
         frame.cursor_shape = CursorShape::for_mode(draft.mode());
-        frame.status.clone_from(&draft.purpose);
+        match &draft.target {
+            WorkspaceDraftTarget::Page { purpose, .. } => frame.status.clone_from(purpose),
+            WorkspaceDraftTarget::Review(target) => {
+                let label = match target {
+                    ReviewDraftTarget::New(quote) => format!(
+                        "Comment on {}:{}–{}",
+                        quote.source.path().display(),
+                        quote.start_line,
+                        quote.end_line
+                    ),
+                    ReviewDraftTarget::Reply(id) => format!("Reply to {id}"),
+                };
+                frame.status = format!("{label} · :w save draft · :q! discard");
+            }
+        }
     }
 
     pub(crate) fn page_prompt_result(

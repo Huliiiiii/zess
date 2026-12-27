@@ -21,7 +21,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 34;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -445,6 +445,7 @@ pub enum BufferKind {
         name: String,
     },
     Snapshot {
+        id: zess_plugin::SnapshotId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
@@ -756,6 +757,12 @@ pub enum CommandTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommandAction {
+    OpenReviewSource {
+        thread: zess_plugin::review::ThreadId,
+    },
+    PublishReview {
+        drafts: Vec<zess_plugin::review::ReviewDraft>,
+    },
     Observe {
         source: editor_events::EventSource,
         event: editor_events::EditorEvent,
@@ -920,6 +927,12 @@ pub enum CommandOutcome {
     DocumentOpened {
         buffer_id: u64,
     },
+    ReviewSourceOpened {
+        buffer_id: u64,
+        version: u64,
+        start_line: usize,
+        end_line: usize,
+    },
     DocumentLocationOpened {
         buffer_id: u64,
         position: Option<usize>,
@@ -973,9 +986,21 @@ impl CommandOutcome {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PluginCall {
+    pub session_id: SessionId,
+    pub namespace: String,
+    pub args: Vec<String>,
+    pub stdin: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
+    PluginCall {
+        expected_instance: ServerInstanceId,
+        call: PluginCall,
+    },
     Document(document::DocumentRequest),
     CodeActions {
         request: CodeActionRequest,
@@ -1098,6 +1123,9 @@ pub enum RestartPlan {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    PluginResult {
+        value: serde_json::Value,
+    },
     Bindings(bindings::BindingCatalog),
     Document(document::DocumentEvent),
     CodeActions {

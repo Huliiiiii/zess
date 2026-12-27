@@ -175,6 +175,43 @@ Linux 终端普通复制通过 OSC 52 交给终端，需终端支持并允许该
 
 在项目差异里，按 `Space g a` 暂存，按 `Space g u` 取消暂存。无选区时，操作成功后光标移到下一个变更块。当前块已处于目标状态时，光标直接跳到下一块。有选区时，命令作用于选区触及的完整变更块，光标留在原处。
 
+## 评论与 Agent 协作
+
+在文本或 Diff 中，将光标放在要讨论的原始代码行上，或选中同一文件、同一侧的连续代码范围，然后执行 `:comment`。Zess 会冻结当时的引用并打开评论草稿。输入正文后按 `Esc`，执行 `:w` 或 `:wq` 将草稿保存到当前终端的队列并关闭输入层，也可以执行 `:q!` 放弃当前输入。执行 `:review-send` 一次发布队列中所有已保存的评论和回复。主动按 `Ctrl-z` 断开或正常切换 Session 后，未发布的评论交给同一 Session 下一位新接入的交互终端，已有终端看不到这些草稿。意外断线时，草稿留给原终端重连。CLI 看不到草稿，也不会接走草稿。
+
+执行 `:review` 打开讨论收件箱。选择讨论后按 `Enter` 将当时已有的消息标为已读，按 `r` 编辑回复，按 `g f` 定位到引用位置。每次定位都会核对来源、行号和原文，已打开文档的内容有冲突时也会取消跳转。回复同样须先按 `Esc`，用 `:w` 或 `:wq` 保存并关闭输入层，再执行 `:review-send` 发布。后台收到回复时不会抢走焦点。代码位置发生变化时，讨论仍保留原始引用。已发布的讨论只存在于当前 Session，Session 结束后不会保留。
+
+底部空闲时默认显示未读讨论数。要关闭提示，可以在 `init.w` 中加入以下设置。
+
+```wisp
+configure
+  editor
+    review-notifications #f
+```
+
+Agent 可以通过 CLI 读取和发布讨论，无需先断开已连接的终端。先从 JSON 输出中选择目标会话的 `session_id`，再查询讨论。
+
+```sh
+zess session list --json
+SESSION_ID='替换为目标 session_id'
+zess session call --session "$SESSION_ID" --json review list
+zess session call --session "$SESSION_ID" --json review show C1
+```
+
+查询远程会话可执行 `zess session list --ssh HOST --json`。远程 `session call` 也要加 `--ssh HOST`，放在 `review` 之前。`list` 和 `show` 的结果中，`next` 非 `null` 时表示还有下一页。将它作为末尾参数继续查询，例如 `review list 32` 或 `review show C1 32`，直到 `next` 为 `null`。
+
+新讨论按一份原始代码范围独立发布。下面的示例引用工作区文件的第 1 行。发布前将路径、行号和 `code` 换成实际来源及其原文，包括原文的行尾换行。Agent 自行提供摘录，创建讨论时不会读取文件核对原文，每次跳转时才会核对。行号从 1 开始，范围包含首尾两行。`role` 和 `model` 是 Agent 自报身份。`add` 成功后返回讨论 ID，回复时请将示例中的 `C1` 换成返回的 ID，以免回复到已有讨论。
+
+```sh
+printf '%s\n' '{"source":{"kind":"document","path":"src/main.rs"},"start_line":1,"end_line":1,"code":"fn main() {\n","body":"这里需要处理错误。","role":"reviewer","model":"example-model"}' |
+  zess session call --session "$SESSION_ID" --json --stdin review add
+
+printf '%s\n' '{"body":"已确认这个问题。","role":"reviewer","model":"example-model"}' |
+  zess session call --session "$SESSION_ID" --json --stdin review reply C1
+```
+
+`source.kind` 可用 `document`、`worktree`、`index`、`head` 或 `commit`。路径相对于 workspace。`document` 可引用未保存的文档内容，`worktree` 表示磁盘内容。`index` 来源可指定 `representation`。省略或使用 `blob` 时引用原始 blob，使用 `worktree` 时引用应用工作树过滤器后的 Index 内容，原始换行可能因此改变。引用提交中的代码时，`commit` 来源还需提供完整的 Git commit ID，例如 `{"kind":"commit","path":"src/main.rs","commit":"完整提交 ID"}`。每条回复只需提供正文和自报身份。后续可用讨论 ID 查看或回复。
+
 ## SSH
 
 ```sh
