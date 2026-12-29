@@ -37,7 +37,7 @@ impl Workbench {
                 } else {
                     TextPromptKind::SearchForward
                 };
-                let origin = self.jump_location();
+                let origin = self.begin_jump();
                 self.cancel_active_command(state);
                 self.prompt = Some(PromptTarget::ExcerptSearch(kind, origin));
                 self.editor.open_prompt(
@@ -81,31 +81,27 @@ impl Workbench {
         {
             return Ok(false);
         }
-        let origin = command
-            .starts_jump()
-            .then(|| self.jump_location())
-            .flatten();
-        self.apply_excerpt_motion(command, motion, origin)?;
+        let navigation = self.begin_motion(command);
+        self.apply_excerpt_motion(motion, navigation)?;
         Ok(true)
     }
 
     fn apply_excerpt_motion(
         &mut self,
-        command: TextCommand,
         motion: ExcerptMotion,
-        origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
     ) -> Result<()> {
         match self.active_surface() {
             PaneSurface::Excerpts(id) => {
-                self.stack.excerpts.get_mut(&id).unwrap().navigate(
-                    &mut self.documents,
-                    motion,
-                    command.starts_jump(),
-                )?;
-                self.record_jump(origin);
+                self.stack
+                    .excerpts
+                    .get_mut(&id)
+                    .unwrap()
+                    .navigate(&mut self.documents, motion)?;
+                self.finish_navigation(navigation);
                 Ok(())
             }
-            PaneSurface::ProjectDiff => self.start_project_motion(command, motion, origin),
+            PaneSurface::ProjectDiff => self.start_project_motion(motion, navigation),
             _ => Ok(()),
         }
     }
@@ -120,7 +116,7 @@ impl Workbench {
         let Some(PromptTarget::ExcerptSearch(_, origin)) = self.prompt.take() else {
             return;
         };
-        if let Some(location) = &origin
+        if let Some(location) = origin.source()
             && let Err(error) = self.cancel_search_preview(location, state)
         {
             effects.push(Effect::Error(zess_error::ErrorReport::capture(&error)));
@@ -144,9 +140,9 @@ impl Workbench {
                 Err(_) => {}
             }
         }
-        let history = if matches!(event, PromptEvent::Changed) {
+        let navigation = if matches!(event, PromptEvent::Changed) {
             self.prompt = Some(PromptTarget::ExcerptSearch(kind, origin));
-            None
+            CursorNavigation::Move
         } else {
             self.editor.reset_input();
             if matches!(event, PromptEvent::Submit) {
@@ -154,13 +150,8 @@ impl Workbench {
             }
             origin
         };
-        let command = if backward {
-            TextCommand::SearchPrevious
-        } else {
-            TextCommand::SearchNext
-        };
         if let Some(motion) = motion
-            && let Err(error) = self.apply_excerpt_motion(command, motion, history)
+            && let Err(error) = self.apply_excerpt_motion(motion, navigation)
         {
             effects.push(Effect::Error(zess_error::ErrorReport::capture(&error)));
         }

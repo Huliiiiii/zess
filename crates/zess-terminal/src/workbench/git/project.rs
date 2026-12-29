@@ -65,12 +65,12 @@ impl ViewportCursor {
 }
 
 enum SectionEntry {
-    FirstChange,
+    FirstChange(CursorNavigation),
     Row(usize),
     Baseline(usize),
     Vertical { row: usize, column: u32 },
     SourceLine(SectionSource, usize),
-    Symbol(usize),
+    Symbol(usize, CursorNavigation),
 }
 
 type ComparisonKey = (DiffSide, DiffTarget);
@@ -161,7 +161,7 @@ struct PendingSymbolJump {
 enum HunkJumpKind {
     Motion {
         sidebar: bool,
-        origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
     },
     Stage {
         pending: Vec<PatchSource>,
@@ -2037,17 +2037,17 @@ impl ProjectDiff {
         true
     }
 
-    fn enter(&mut self, documents: &mut Documents) -> bool {
+    fn enter(&mut self, documents: &mut Documents) -> Option<CursorNavigation> {
         let layout = self.effective_layout();
         if self.retained(self.active) {
-            return false;
+            return None;
         }
-        if matches!(self.enter_row, Some(SectionEntry::FirstChange)) {
+        if matches!(self.enter_row, Some(SectionEntry::FirstChange(_))) {
             let Some(editor) = self
                 .active_editor_mut()
                 .filter(|editor| editor.section_layout_ready(documents))
             else {
-                return false;
+                return None;
             };
             let first = editor.project_hunks().next().cloned();
             if let Some(change) = first {
@@ -2059,15 +2059,17 @@ impl ProjectDiff {
                 if layout == Layout::Split {
                     editor.follow_split_deletion();
                 }
-                self.enter_row = None;
+                let Some(SectionEntry::FirstChange(navigation)) = self.enter_row.take() else {
+                    unreachable!("the first change was selected above");
+                };
                 self.cursor = ViewportCursor::RevealHunk;
-                return true;
+                return Some(navigation);
             }
             self.enter_row = Some(SectionEntry::Row(0));
         }
         let source_line = match self.enter_row {
             Some(SectionEntry::SourceLine(source, line)) => Some((source, line)),
-            Some(SectionEntry::Symbol(line)) => Some((SectionSource::Current, line)),
+            Some(SectionEntry::Symbol(line, _)) => Some((SectionSource::Current, line)),
             _ => None,
         };
         if let Some((source, line)) = source_line {
@@ -2077,36 +2079,34 @@ impl ProjectDiff {
                 && (file.staged.is_none() || file.unstaged.is_none())
                 && self.combined.contains_key(&file.path)
             {
-                return false;
+                return None;
             }
             let Some(editor) = self
                 .active_editor_mut()
                 .filter(|editor| editor.section_layout_ready(documents))
             else {
-                return false;
+                return None;
             };
             editor.goto_section_source_line(documents, layout, source, line);
-            let pane = editor.pane;
-            if matches!(self.enter_row.take(), Some(SectionEntry::Symbol(_))) {
-                documents
-                    .text_for_view(pane)
-                    .expect("the symbol belongs to a loaded comparison")
-                    .reveal_jump(pane.view_id);
-            } else {
-                self.cursor = ViewportCursor::Last(self.source_cursor(documents));
+            if let Some(SectionEntry::Symbol(_, navigation)) = self.enter_row.take() {
+                self.cursor = ViewportCursor::Last(None);
+                return Some(navigation);
             }
-            return true;
+            self.cursor = ViewportCursor::Last(self.source_cursor(documents));
+            return Some(CursorNavigation::Move);
         }
         let (row, baseline, column) = match self.enter_row {
             Some(SectionEntry::Row(row)) => (row, false, None),
             Some(SectionEntry::Baseline(row)) => (row, true, None),
             Some(SectionEntry::Vertical { row, column }) => (row, false, Some(column)),
             Some(
-                SectionEntry::SourceLine(..) | SectionEntry::Symbol(_) | SectionEntry::FirstChange,
+                SectionEntry::SourceLine(..)
+                | SectionEntry::Symbol(..)
+                | SectionEntry::FirstChange(_),
             ) => {
                 unreachable!("a source line enters above")
             }
-            None => return false,
+            None => return None,
         };
         if let Some(editor) = self.active_editor_mut()
             && editor.section_layout_ready(documents)
@@ -2127,9 +2127,9 @@ impl ProjectDiff {
                     .then(|| self.source_cursor(documents))
                     .flatten(),
             );
-            return true;
+            return Some(CursorNavigation::Move);
         }
-        false
+        None
     }
 
     fn fresh(&self, key: &ComparisonKey) -> bool {
@@ -2161,7 +2161,7 @@ impl ProjectDiff {
         &mut self,
         motion: HunkMotion,
         sidebar_count: Option<usize>,
-        origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
         documents: &mut Documents,
     ) {
         if self.files.is_empty() {
@@ -2188,7 +2188,7 @@ impl ProjectDiff {
         self.hunk_jump = Some(HunkJump {
             kind: HunkJumpKind::Motion {
                 sidebar: sidebar_count.is_some(),
-                origin,
+                navigation,
             },
             motion,
             file,
@@ -2547,9 +2547,7 @@ impl ProjectDiff {
             self.cursor = ViewportCursor::Restore { cursor, offset };
         }
         self.restore_sections(documents);
-        changed
-            | self.update_selection_sources(documents)
-            | self.enter(documents)
+        changed | self.update_selection_sources(documents)
     }
 
     fn poll_sections(&mut self, documents: &mut Documents, awaiting_worktree: bool) -> bool {
@@ -3293,6 +3291,17 @@ impl Workbench {
         }
     }
 
+    pub(in crate::workbench) fn cancel_project_entry(&mut self) {
+        if let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut)
+            && matches!(
+                project.enter_row,
+                Some(SectionEntry::FirstChange(_) | SectionEntry::Symbol(..))
+            )
+        {
+            project.enter_row = None;
+        }
+    }
+
     pub(super) fn poll_git_project_hunk_jump(&mut self) -> bool {
         let sidebar = self.git_sidebar_focused();
         if !sidebar && !self.active_git_project() {
@@ -3311,8 +3320,8 @@ impl Workbench {
         self.focus_git_project_editor();
         self.sync_git_project_sidebar();
         self.activate_git_project();
-        if let HunkJumpKind::Motion { origin, .. } = kind {
-            self.record_jump(origin);
+        if let HunkJumpKind::Motion { navigation, .. } = kind {
+            self.finish_navigation(navigation);
         }
         true
     }
@@ -3350,16 +3359,13 @@ impl Workbench {
         false
     }
 
-    pub(super) fn begin_git_project_hunk_jump(
-        &mut self,
-        motion: HunkMotion,
-        origin: Option<JumpLocation>,
-    ) {
+    pub(super) fn begin_git_project_hunk_jump(&mut self, motion: HunkMotion) {
+        let navigation = self.begin_jump();
         let sidebar_count = self
             .git_sidebar_focused()
             .then(|| std::mem::take(&mut self.page_count).value().unwrap_or(1));
         if let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut) {
-            project.begin_hunk_jump(motion, sidebar_count, origin, &mut self.documents);
+            project.begin_hunk_jump(motion, sidebar_count, navigation, &mut self.documents);
             self.poll_git_project_hunk_jump();
         }
     }
@@ -3540,14 +3546,19 @@ impl Workbench {
         if project.key(file).is_some_and(|key| key.0 != jump.side) {
             project.explicit_comparison = Some((jump.target.path.clone(), jump.side));
         }
-        project.begin_entry(file, SectionEntry::Symbol(jump.selected.position.line));
-        project.enter(&mut self.documents);
         self.pages.close(false);
         if let Err(error) = self.sync_stack_pages() {
             effects.push(Effect::Notice(error.to_string()));
             return;
         }
         self.focus_git_project_editor();
+        let navigation = self.begin_jump();
+        if let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut) {
+            project.begin_entry(
+                file,
+                SectionEntry::Symbol(jump.selected.position.line, navigation),
+            );
+        }
         self.sync_git_project_sidebar();
         self.activate_git_project();
     }
@@ -3825,20 +3836,23 @@ impl Workbench {
         Ok(())
     }
 
-    pub(super) fn project_jump_origin(&mut self) -> Option<JumpLocation> {
+    pub(in crate::workbench) fn project_navigation_pane(&self) -> Option<DocumentPane> {
         let project = self.git.as_ref()?.project()?;
-        self.pane_jump_location(self.panes.as_ref()?.get(project.view_id)?)
+        self.panes.as_ref()?.get(project.view_id)
     }
 
-    pub(super) fn enter_git_project_file(&mut self, state: &SessionSnapshot) {
+    pub(super) fn enter_git_project_file(&mut self, state: &SessionSnapshot) -> Result<()> {
+        let navigation = self.begin_jump();
+        self.reveal_git_target(true, state)?;
         self.select_git_project_file(state);
+        self.focus_git_project_editor();
         if let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut)
             && !project.files.is_empty()
         {
-            project.begin_entry(project.active, SectionEntry::FirstChange);
+            project.begin_entry(project.active, SectionEntry::FirstChange(navigation));
             self.activate_git_project();
         }
-        self.focus_git_project_editor();
+        Ok(())
     }
 
     pub(super) fn select_git_project_file(&mut self, state: &SessionSnapshot) {
@@ -4048,12 +4062,19 @@ impl Workbench {
         }
     }
 
-    pub(in crate::workbench) fn activate_git_project(&mut self) {
+    pub(in crate::workbench) fn activate_git_project(&mut self) -> bool {
         let Some(git) = &mut self.git else {
-            return;
+            return false;
         };
+        let mut changed = false;
+        let mut arrived = Vec::new();
         for project in git.projects.values_mut().filter(|project| project.visible) {
-            project.enter(&mut self.documents);
+            if let Some(navigation) = project.enter(&mut self.documents) {
+                changed = true;
+                if matches!(navigation, CursorNavigation::Jump { .. }) {
+                    arrived.push(navigation);
+                }
+            }
             let Some(editor) = project.active_editor() else {
                 continue;
             };
@@ -4071,6 +4092,10 @@ impl Workbench {
                 pages.set_source_buffer(Some(pane.buffer_id));
             }
         }
+        for navigation in arrived {
+            self.finish_navigation(navigation);
+        }
+        changed
     }
 
     pub(in crate::workbench) fn complete_project_comparison(

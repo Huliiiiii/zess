@@ -211,7 +211,7 @@ impl Workbench {
         }
         match target {
             ReferenceTarget::Open { source, .. } => {
-                self.open_references(source.origin, pages, documents)
+                self.open_references(source.navigation, pages, documents)
             }
             ReferenceTarget::Replace { layer } => self.replace_references(layer, pages, documents),
         }

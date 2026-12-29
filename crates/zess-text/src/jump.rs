@@ -77,7 +77,8 @@ impl TextCommand {
     pub const fn starts_jump(self) -> bool {
         matches!(
             self,
-            Self::GotoFileStart
+            Self::GotoSyntaxObject(..)
+                | Self::GotoFileStart
                 | Self::GotoFileEnd
                 | Self::SearchNext
                 | Self::SearchPrevious

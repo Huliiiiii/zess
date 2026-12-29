@@ -9,7 +9,7 @@ use zess_protocol::{
     workspace_view::{ExcerptPosition, SearchPosition},
 };
 
-use super::{Effect, JumpLocation, PaneSurface, PromptEvent, PromptTarget, Workbench};
+use super::{CursorNavigation, Effect, PaneSurface, PromptEvent, PromptTarget, Workbench};
 use crate::pages::filter::{filter_query, page_filter};
 
 pub(super) struct SearchSource {
@@ -19,7 +19,7 @@ pub(super) struct SearchSource {
 
 enum Target {
     Open {
-        origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
         pane: Option<(u64, Option<u64>)>,
         page: Option<PageId>,
     },
@@ -106,7 +106,7 @@ impl Workbench {
 
     pub(super) fn start_workspace_search(&mut self, pattern: String) -> Result<()> {
         let target = Target::Open {
-            origin: self.jump_location(),
+            navigation: self.begin_jump(),
             pane: self.search_origin(),
             page: self.pages.active_page_id(),
         };
@@ -147,7 +147,9 @@ impl Workbench {
         search.next = next;
         let documents = page.project(&mut search)?;
         let layer = match target {
-            Target::Open { origin, .. } => self.open_search_results(origin, search, documents)?,
+            Target::Open { navigation, .. } => {
+                self.open_search_results(navigation, search, documents)?
+            }
             Target::Replace {
                 layer,
                 filter_after_load,

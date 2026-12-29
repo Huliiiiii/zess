@@ -70,6 +70,21 @@ impl GitPoint {
 }
 
 impl Workbench {
+    pub(in crate::workbench) fn reveal_git_jump_destination(&mut self, pane: DocumentPane) {
+        let Some(editor) = self
+            .git
+            .as_mut()
+            .and_then(|git| git.active_editor_mut(pane))
+        else {
+            return;
+        };
+        if let Some(text) = editor.active_baseline_mut() {
+            text.reveal_jump(BASELINE_VIEW);
+        } else if let Some(text) = self.documents.text_for_view(editor.pane) {
+            text.reveal_jump(editor.pane.view_id);
+        }
+    }
+
     pub(in crate::workbench) fn git_jump_location(
         &mut self,
         pane: DocumentPane,

@@ -622,7 +622,6 @@ impl ComparisonLines {
             });
             if let Some(line) = destination_hunk(rows, motion, count) {
                 select_hunk_line(text, pane.view_id, line);
-                text.reveal_jump(pane.view_id);
             }
             Ok(TextEffect::default())
         })?;

@@ -128,26 +128,26 @@ impl Workbench {
 
     pub(in crate::workbench) fn open_references(
         &mut self,
-        origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
         pages: ReferencePages,
         documents: Vec<DocumentRanges>,
     ) -> Result<()> {
-        self.open_results(origin, ResultSource::References(pages), documents)?;
+        self.open_results(navigation, ResultSource::References(pages), documents)?;
         Ok(())
     }
 
     pub(in crate::workbench) fn open_search_results(
         &mut self,
-        origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
         search: SearchPosition,
         documents: Vec<DocumentRanges>,
     ) -> Result<u64> {
-        self.open_results(origin, ResultSource::Search(search), documents)
+        self.open_results(navigation, ResultSource::Search(search), documents)
     }
 
     fn open_results(
         &mut self,
-        origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
         source: ResultSource,
         documents: Vec<DocumentRanges>,
     ) -> Result<u64> {
@@ -157,7 +157,7 @@ impl Workbench {
             .context("no pane layout for results")?
             .allocate_view();
         let page = ExcerptView::results(view, source, documents, Default::default())?;
-        self.insert_excerpts(page, true, origin)
+        self.insert_excerpts(page, true, navigation)
     }
 
     pub(in crate::workbench) fn excerpt_position(&self, layer: u64) -> Option<ExcerptPosition> {
@@ -243,14 +243,14 @@ impl Workbench {
     }
 
     fn insert_project_edits(&mut self, transaction: ProjectTransaction, focus: bool) -> Result<()> {
-        let origin = focus.then(|| self.jump_location()).flatten();
+        let navigation = self.begin_navigation(focus);
         let view = self
             .panes
             .as_mut()
             .context("no pane layout for project edits")?
             .allocate_view();
         let page = ExcerptView::new(view, transaction, ProjectEditsPosition::default())?;
-        self.insert_excerpts(page, focus, origin)?;
+        self.insert_excerpts(page, focus, navigation)?;
         Ok(())
     }
 
@@ -258,7 +258,7 @@ impl Workbench {
         &mut self,
         mut edits: ExcerptView,
         focus: bool,
-        origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
     ) -> Result<u64> {
         let pane = self.active_pane().context("no active pane for excerpts")?;
         self.capture_stacks();
@@ -284,8 +284,8 @@ impl Workbench {
         if focus {
             self.editor.reset_input();
             self.sync_git_stack();
-            self.record_jump(origin);
         }
+        self.finish_navigation(navigation);
         Ok(id)
     }
 
@@ -332,44 +332,40 @@ impl Workbench {
         let document = document.context("The excerpt is not available at this document version.");
         let count = self.command_count(state).value();
         if let Some((command, _)) = navigation {
-            let origin = self.jump_location();
-            match command {
-                ProjectEditsCommand::Previous | ProjectEditsCommand::Next => {
-                    document?;
-                    self.stack.excerpts.get_mut(&id).unwrap().move_change(
-                        &mut self.documents,
-                        command == ProjectEditsCommand::Next,
-                        count.unwrap_or(1),
-                    )?;
+            if let ProjectEditsCommand::ChangePage { forward } = command {
+                if self.search_position(id).is_some() {
+                    self.change_search_page(id, forward, state)?;
+                    return Ok(true);
                 }
-                ProjectEditsCommand::ChangePage { forward } => {
-                    if self.search_position(id).is_some() {
-                        self.change_search_page(id, forward, state)?;
-                        return Ok(true);
-                    }
-                    return self.reference_page(forward);
-                }
-                ProjectEditsCommand::OpenSource => {
-                    let document = document?;
-                    self.cancel_active_command(state);
-                    let view = self
+                return self.reference_page(forward);
+            }
+            let document = document?;
+            self.jump(|workbench| {
+                if let ProjectEditsCommand::OpenSource = command {
+                    workbench.cancel_active_command(state);
+                    let view = workbench
                         .active_pane()
                         .context("no pane for the full file")?
                         .view_id;
-                    let jump = self
+                    let jump = workbench
                         .documents
                         .text_for_view(document)
                         .context("document is loading")?
                         .track_jump(document.view_id);
-                    self.visit_jump_document(view, document.buffer_id)?;
-                    self.documents.edit(document.buffer_id, view, |text| {
+                    workbench.visit_jump_document(view, document.buffer_id)?;
+                    workbench.documents.edit(document.buffer_id, view, |text| {
                         text.restore_jump(view, &jump);
-                        text.reveal_jump(view);
                         Ok(TextEffect::default())
                     })?;
+                } else {
+                    workbench.stack.excerpts.get_mut(&id).unwrap().move_change(
+                        &mut workbench.documents,
+                        command == ProjectEditsCommand::Next,
+                        count.unwrap_or(1),
+                    )?;
                 }
-            }
-            self.record_jump(origin);
+                Ok(())
+            })?;
             return Ok(true);
         }
         let document = document?;

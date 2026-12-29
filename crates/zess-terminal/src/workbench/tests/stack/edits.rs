@@ -553,7 +553,7 @@ fn returning_to_a_released_reference_document_accepts_its_new_buffer() {
     };
     let workbench = &mut terminal.workbench;
     workbench
-        .open_references(None, pages, vec![document(7)])
+        .open_references(CursorNavigation::Move, pages, vec![document(7)])
         .unwrap();
     native(workbench, &terminal.state, "project-results.previous-page");
     let request = workbench
@@ -588,7 +588,7 @@ fn returning_to_a_released_reference_document_accepts_its_new_buffer() {
 #[test]
 fn references_keep_same_line_matches_and_return_from_the_full_source_to_the_second_document() {
     let mut terminal = terminal();
-    let origin = terminal.workbench.jump_location();
+    let origin = terminal.workbench.begin_jump();
     terminal
         .workbench
         .open_references(
@@ -661,7 +661,7 @@ fn references_keep_same_line_matches_and_return_from_the_full_source_to_the_seco
 #[test]
 fn references_cannot_undo_a_code_action_or_absorb_it_as_an_inline_edit() {
     let mut terminal = with_history("source", 2, Some(ProjectTransactionId(42)));
-    let origin = terminal.workbench.jump_location();
+    let origin = terminal.workbench.begin_jump();
     terminal
         .workbench
         .open_references(

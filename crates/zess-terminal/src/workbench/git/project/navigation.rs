@@ -9,8 +9,7 @@ pub(super) struct PendingMotion {
     mode: TextMode,
     anchor: Option<SelectionAnchor>,
     register: Option<char>,
-    jump: bool,
-    origin: Option<JumpLocation>,
+    navigation: CursorNavigation,
     column: Option<u32>,
 }
 
@@ -87,9 +86,8 @@ impl ProjectDiff {
     pub(super) fn navigate(
         &mut self,
         documents: &mut Documents,
-        command: TextCommand,
         motion: ExcerptMotion,
-        origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
     ) -> Result<()> {
         self.ensure_motion_ready()?;
         if let Some(selection) = &self.text_selection {
@@ -171,18 +169,14 @@ impl ProjectDiff {
             mode,
             anchor,
             register: view.selected_register(),
-            jump: command.starts_jump(),
-            origin,
+            navigation,
             column,
         });
         self.active_editor_mut().unwrap().take_hunk_count(documents);
         Ok(())
     }
 
-    pub(super) fn advance_motion(
-        &mut self,
-        documents: &mut Documents,
-    ) -> Option<Option<JumpLocation>> {
+    pub(super) fn advance_motion(&mut self, documents: &mut Documents) -> Option<CursorNavigation> {
         let mut pending = self.navigation.take()?;
         if let Some(anchor) = pending.anchor
             && self.source_revision(anchor.point.file, documents) != Some(anchor.revision)
@@ -260,16 +254,13 @@ impl ProjectDiff {
                 } else {
                     text.restore_selection(id, target.range.into());
                 }
-                if pending.jump {
-                    text.reveal_jump(id);
-                }
             });
             if pending.side == Some(SectionSource::Current) {
                 editor.follow_split_deletion();
             }
         }
         self.cursor = ViewportCursor::Last(None);
-        Some(pending.origin)
+        Some(pending.navigation)
     }
 
     fn apply_selection_motion(
@@ -327,9 +318,8 @@ impl ProjectDiff {
 impl Workbench {
     pub(in crate::workbench) fn start_project_motion(
         &mut self,
-        command: TextCommand,
         motion: ExcerptMotion,
-        origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
     ) -> Result<()> {
         let project = self
             .git
@@ -337,7 +327,7 @@ impl Workbench {
             .and_then(GitWorkspace::project_mut)
             .context("the comparison has closed")?;
         project.update_selection_sources(&self.documents);
-        project.navigate(&mut self.documents, command, motion, origin)?;
+        project.navigate(&mut self.documents, motion, navigation)?;
         self.poll_project_motion();
         Ok(())
     }
@@ -346,7 +336,7 @@ impl Workbench {
         let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut) else {
             return false;
         };
-        let Some(origin) = project.advance_motion(&mut self.documents) else {
+        let Some(navigation) = project.advance_motion(&mut self.documents) else {
             if project.navigation.is_some() {
                 self.read_git_project(ProjectRead::Hunk);
             }
@@ -356,7 +346,7 @@ impl Workbench {
         self.activate_git_project();
         self.read_git_project(ProjectRead::Active);
         self.read_git_project(ProjectRead::Selection);
-        self.record_jump(origin);
+        self.finish_navigation(navigation);
         true
     }
 }

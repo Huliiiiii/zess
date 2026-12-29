@@ -1155,8 +1155,8 @@ impl Workbench {
             .comparison
             .as_mut()
             .is_some_and(|editor| editor.poll_comparison(&self.documents));
-        if pane_changed {
-            self.activate_git_project();
+        if pane_changed || project_changed {
+            project_changed |= self.activate_git_project();
         }
         let hunk_changed = self.poll_git_project_hunk_jump();
         let moved = self.poll_project_motion();
@@ -1541,19 +1541,14 @@ impl Workbench {
                     self.git_project_selection_mode().is_none(),
                     "press Escape to clear the cross-file selection before jumping to a hunk"
                 );
-                let origin = self.project_jump_origin();
-                self.begin_git_project_hunk_jump(motion, origin);
+                self.begin_git_project_hunk_jump(motion);
                 return Ok(true);
             }
             if self.active_git_comparison() {
-                let origin = self.jump_location();
-                let editor = self
-                    .git
-                    .as_mut()
-                    .and_then(|git| git.comparison.as_mut())
-                    .expect("the active single-file comparison has a loaded editor");
-                editor.move_hunk(motion, &mut self.documents)?;
-                self.record_jump(origin);
+                self.jump(|workbench| {
+                    let editor = workbench.git.as_mut().unwrap().comparison.as_mut().unwrap();
+                    editor.move_hunk(motion, &mut workbench.documents)
+                })?;
                 return Ok(true);
             }
         }
@@ -1655,10 +1650,7 @@ impl Workbench {
                             effects,
                         )?;
                     } else {
-                        let origin = self.project_jump_origin();
-                        self.reveal_git_target(true, state)?;
-                        self.enter_git_project_file(state);
-                        self.record_jump(origin);
+                        self.enter_git_project_file(state)?;
                     }
                 }
             }
@@ -2024,10 +2016,7 @@ impl Workbench {
                 if comparison.active_baseline().is_none() {
                     return Ok(false);
                 }
-                let origin = command
-                    .starts_jump()
-                    .then(|| self.pane_jump_location(pane))
-                    .flatten();
+                let origin = self.begin_motion(command);
                 let (text, pane) = self.active_git_baseline_mut().unwrap();
                 text.set_registers(registers);
                 let effect = text.execute(BASELINE_VIEW, command)?;

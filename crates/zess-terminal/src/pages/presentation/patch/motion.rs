@@ -196,9 +196,6 @@ impl DiffText {
             self.buffer_mut()
                 .restore_selection(PREVIEW_VIEW, target.range.into());
         }
-        if jump {
-            self.buffer_mut().reveal_jump(PREVIEW_VIEW);
-        }
         self.patch_selection = None;
         Some(TextEffect {
             jumped: jump,

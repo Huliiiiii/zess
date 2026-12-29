@@ -688,6 +688,20 @@ impl Pages {
         !self.suspended && self.stack.last().is_some_and(Page::is_git)
     }
 
+    pub(crate) fn history_jump_command(&self, name: &str) -> bool {
+        use zess_plugin::DiffSelectionCommand;
+        self.is_git_history()
+            && self
+                .stack
+                .last()
+                .is_some_and(|page| page.previews.focused_diff())
+            && (matches!(name, "diff.search-next" | "diff.search-previous")
+                || matches!(
+                    DiffSelectionCommand::parse(name),
+                    Some(DiffSelectionCommand::MoveHunk(_) | DiffSelectionCommand::GotoEdge(_))
+                ))
+    }
+
     pub(crate) fn take_preview_jump(&mut self) -> bool {
         self.stack.last_mut().is_some_and(|page| {
             std::mem::take(&mut page.preview_jump) && !self.inactive && page.preview_focused()

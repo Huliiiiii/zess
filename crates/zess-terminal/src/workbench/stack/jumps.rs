@@ -80,6 +80,29 @@ impl JumpHistory {
     }
 }
 
+/// A jump keeps its origin until the destination is ready. Cancelling the
+/// jump leaves both history stacks unchanged.
+pub(in crate::workbench) enum CursorNavigation {
+    Move,
+    Jump {
+        view: u64,
+        origin: Option<JumpLocation>,
+    },
+    Restore {
+        origin: JumpLocation,
+        forward: bool,
+    },
+}
+
+impl CursorNavigation {
+    pub(in crate::workbench) const fn source(&self) -> Option<&JumpLocation> {
+        match self {
+            Self::Jump { origin, .. } => origin.as_ref(),
+            Self::Move | Self::Restore { .. } => None,
+        }
+    }
+}
+
 pub(super) struct Replay {
     origin: JumpLocation,
     target: JumpLocation,
@@ -121,51 +144,60 @@ impl Workbench {
                 item,
                 sidebar,
             };
-            self.record_jump(Some(JumpLocation {
+            self.finish_navigation(CursorNavigation::Jump {
                 view,
-                layer,
-                position,
-            }));
+                origin: Some(JumpLocation {
+                    view,
+                    layer,
+                    position,
+                }),
+            });
         }
         Ok(())
     }
 
-    pub(in crate::workbench) fn record_preview_jump(&mut self) {
+    pub(in crate::workbench) fn finish_preview_navigation(&mut self) {
         if self.pages.take_preview_jump()
             && let Some(pane) = self.active_pane()
             && let Some(layer) = self.stack_top(pane.view_id)
         {
-            self.record_jump(Some(JumpLocation {
+            self.finish_navigation(CursorNavigation::Jump {
                 view: pane.view_id,
-                layer,
-                position: Position::PreviewList,
-            }));
+                origin: Some(JumpLocation {
+                    view: pane.view_id,
+                    layer,
+                    position: Position::PreviewList,
+                }),
+            });
         }
     }
 
-    pub(in crate::workbench) fn page_jump_location(
+    pub(in crate::workbench) fn begin_page_jump(
         &mut self,
         pane: DocumentPane,
         source_item: Option<ItemJumpOrigin>,
-    ) -> Option<JumpLocation> {
+    ) -> CursorNavigation {
         let view = pane.view_id;
         self.initialize_stack(pane);
         self.page_navigation(pane);
-        Some(JumpLocation {
+        let source = source_item
+            .zip(self.stack_top(view))
+            .map(|(item, layer)| JumpLocation {
+                view,
+                layer,
+                position: Position::Item(item),
+            });
+        CursorNavigation::Jump {
             view,
-            layer: self.stack_top(view)?,
-            position: Position::Item(source_item?),
-        })
+            origin: source,
+        }
     }
 
-    pub(in crate::workbench) fn jump_location(&mut self) -> Option<JumpLocation> {
+    fn jump_location(&mut self) -> Option<JumpLocation> {
         self.pane_jump_location(self.active_pane()?)
     }
 
-    pub(in crate::workbench) fn pane_jump_location(
-        &mut self,
-        pane: DocumentPane,
-    ) -> Option<JumpLocation> {
+    fn pane_jump_location(&mut self, pane: DocumentPane) -> Option<JumpLocation> {
         if !self.workspace_available() {
             return None;
         }
@@ -208,20 +240,111 @@ impl Workbench {
         })
     }
 
-    pub(in crate::workbench) fn record_jump(&mut self, origin: Option<JumpLocation>) {
-        let Some(origin) = origin else {
-            return;
+    pub(in crate::workbench) fn begin_jump(&mut self) -> CursorNavigation {
+        let pane = if self.git_sidebar_focused() {
+            self.project_navigation_pane()
+        } else {
+            self.active_pane()
         };
-        if self.stack_top(origin.view) == Some(origin.layer)
-            && self.jump_location().is_none_or(|current| current == origin)
+        let Some(pane) = pane else {
+            return CursorNavigation::Move;
+        };
+        CursorNavigation::Jump {
+            view: pane.view_id,
+            origin: self.pane_jump_location(pane),
+        }
+    }
+
+    pub(in crate::workbench) fn begin_navigation(&mut self, jump: bool) -> CursorNavigation {
+        if jump {
+            self.begin_jump()
+        } else {
+            CursorNavigation::Move
+        }
+    }
+
+    pub(in crate::workbench) fn begin_motion(&mut self, command: TextCommand) -> CursorNavigation {
+        self.begin_navigation(command.starts_jump())
+    }
+
+    /// Synchronous targets run here. A loader keeps the same navigation until
+    /// the target is ready and its selection has been applied.
+    pub(in crate::workbench) fn jump<T>(
+        &mut self,
+        apply: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let navigation = self.begin_jump();
+        let result = apply(self)?;
+        self.finish_navigation(navigation);
+        Ok(result)
+    }
+
+    pub(in crate::workbench) fn finish_navigation(&mut self, navigation: CursorNavigation) {
+        let (view, origin) = match navigation {
+            CursorNavigation::Move => return,
+            CursorNavigation::Restore { origin, forward } => {
+                self.stack
+                    .jumps
+                    .entry(origin.view)
+                    .or_default()
+                    .direction(!forward)
+                    .push(origin);
+                return;
+            }
+            CursorNavigation::Jump { view, origin } => (view, origin),
+        };
+        let pane = match self.pane_surface(view) {
+            PaneSurface::Hidden => return,
+            PaneSurface::Fullscreen(pane) => pane,
+            _ => {
+                let Some(pane) = self.panes.as_ref().and_then(|panes| panes.get(view)) else {
+                    return;
+                };
+                pane
+            }
+        };
+        if let Some(source) = &origin
+            && self.stack_top(view) == Some(source.layer)
+            && self
+                .pane_jump_location(pane)
+                .is_none_or(|current| current == *source)
         {
             return;
         }
-        self.stack
-            .jumps
-            .entry(origin.view)
-            .or_default()
-            .record(origin);
+        self.reveal_jump_destination(pane);
+        if let Some(source) = origin {
+            self.stack.jumps.entry(view).or_default().record(source);
+        }
+    }
+
+    fn reveal_jump_destination(&mut self, mut pane: DocumentPane) {
+        match self.pane_surface(pane.view_id) {
+            PaneSurface::Document { .. } => {}
+            PaneSurface::Fullscreen(active) => pane = active,
+            PaneSurface::Excerpts(id) => {
+                let Some(active) = self.excerpt_document(id) else {
+                    return;
+                };
+                pane = active;
+            }
+            PaneSurface::ProjectDiff | PaneSurface::Comparison => {
+                self.reveal_git_jump_destination(pane);
+                return;
+            }
+            PaneSurface::Page => {
+                if let Some(pages) = self.pages_mut(pane.view_id)
+                    && pages.is_git_history()
+                    && let Some((text, view)) = pages.preview_text()
+                {
+                    text.reveal_jump(view);
+                }
+                return;
+            }
+            _ => return,
+        }
+        if let Some(text) = self.documents.text_for_view(pane) {
+            text.reveal_jump(pane.view_id);
+        }
     }
 
     pub(in crate::workbench) fn forget_git_jumps(&mut self, layer: u64) {
@@ -556,12 +679,7 @@ impl Workbench {
         if !forward {
             self.fold_jump_layer(&origin, state)?;
         }
-        self.stack
-            .jumps
-            .entry(origin.view)
-            .or_default()
-            .direction(!forward)
-            .push(origin);
+        self.finish_navigation(CursorNavigation::Restore { origin, forward });
         Ok(())
     }
 

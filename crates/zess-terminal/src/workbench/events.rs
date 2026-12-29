@@ -68,7 +68,6 @@ impl Workbench {
         key: Option<&str>,
         apply: impl FnOnce(&mut Self) -> Result<Vec<Effect>>,
     ) -> Result<Vec<Effect>> {
-        self.cancel_document_jump();
         let input = key.filter(|_| state.editor_hooks.input && !self.editor.picker_active());
         if input.is_none() && !state.editor_hooks.selection_changed {
             return apply(self);
@@ -120,10 +119,7 @@ impl Workbench {
         }
         let effect = match edit {
             FileEdit::Command(command) => {
-                let origin = command
-                    .starts_jump()
-                    .then(|| self.jump_location())
-                    .flatten();
+                let origin = self.begin_motion(command);
                 let effect = self.documents.execute(buffer_id, view_id, command)?;
                 self.finish_text_input(pane.into(), effect, origin, effects);
                 return Ok(());
@@ -160,6 +156,7 @@ impl Workbench {
         state: &SessionSnapshot,
         width: u16,
     ) -> Result<Vec<Effect>> {
+        self.cancel_document_jump();
         self.with_editor_events(state, Some(key), |this| this.apply_key(key, state, width))
     }
 
@@ -170,6 +167,10 @@ impl Workbench {
         width: u16,
         height: u16,
     ) -> Result<Vec<Effect>> {
+        // Release completes the click that may have just started a navigation.
+        if event.kind != MouseKind::Release {
+            self.cancel_document_jump();
+        }
         self.with_editor_events(state, None, |this| {
             this.apply_mouse(event, state, width, height)
         })
@@ -180,6 +181,7 @@ impl Workbench {
         text: impl Into<String>,
         state: &SessionSnapshot,
     ) -> Result<Vec<Effect>> {
+        self.cancel_document_jump();
         self.with_editor_events(state, None, |this| this.apply_paste(text.into(), state))
     }
 

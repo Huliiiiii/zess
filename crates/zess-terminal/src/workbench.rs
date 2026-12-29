@@ -60,7 +60,7 @@ mod quote;
 mod result_loading;
 mod review;
 mod stack;
-use stack::JumpLocation;
+use stack::CursorNavigation;
 mod surface;
 mod workspace_search;
 use presentation::DocumentHits;
@@ -137,8 +137,8 @@ enum PromptTarget {
         version: u64,
         menu: zess_protocol::CodeActionMenuId,
     },
-    Text(TextTarget, TextPromptKind, Option<JumpLocation>),
-    ExcerptSearch(TextPromptKind, Option<JumpLocation>),
+    Text(TextTarget, TextPromptKind, CursorNavigation),
+    ExcerptSearch(TextPromptKind, CursorNavigation),
     Filter {
         page: (PageId, Option<u64>),
         git_origin: Option<git::GitFilterSelection>,
@@ -147,13 +147,15 @@ enum PromptTarget {
     SearchFilter(Box<workspace_search::FilterEdit>),
     Page {
         purpose: String,
+        navigation: CursorNavigation,
         confirmation: Option<(u64, String)>,
     },
 }
 
 pub(super) struct JumpSource {
     pane: DocumentPane,
-    origin: Option<JumpLocation>,
+    generation: u64,
+    navigation: CursorNavigation,
 }
 
 #[derive(Clone, Copy)]
@@ -231,11 +233,12 @@ pub(super) struct Workbench {
     host_document: Option<u64>,
     discarding_scratch: BTreeMap<u64, u64>,
     fullscreen: Option<Fullscreen>,
-    initial_lines: BTreeMap<(u64, u64), usize>,
+    initial_lines: BTreeMap<(u64, u64), (usize, CursorNavigation)>,
+    jump_generation: u64,
     document_jump: Option<DocumentJump>,
     result_loading: result_loading::ResultLoading,
     prompt: Option<PromptTarget>,
-    clipboard: Option<(TextTarget, ClipboardRead, Option<JumpLocation>)>,
+    clipboard: Option<(TextTarget, ClipboardRead, CursorNavigation)>,
     draft: Option<Draft>,
     review: review::ReviewDrafts,
     submitted_prompt: Option<(u64, String)>,
@@ -1232,16 +1235,18 @@ impl Workbench {
     fn jump_source(&mut self, pane: DocumentPane) -> JumpSource {
         JumpSource {
             pane,
-            origin: self.pane_jump_location(pane),
+            generation: self.jump_generation,
+            navigation: self.begin_jump(),
         }
     }
 
     fn jump_source_is_current(&self, source: &JumpSource) -> bool {
         self.workspace_available()
+            && source.generation == self.jump_generation
             && self.active_pane() == Some(source.pane)
             && source
-                .origin
-                .as_ref()
+                .navigation
+                .source()
                 .is_none_or(|origin| self.jump_origin_is_current(origin))
     }
 
@@ -1302,16 +1307,15 @@ impl Workbench {
         if let Some(selection) = selection {
             self.documents.edit(buffer_id, view, |doc| {
                 doc.restore_selection(view, selection);
-                doc.reveal_jump(view);
                 Ok(TextEffect::default())
             })?;
         } else if let JumpDestination::Position(Some(position)) = destination {
             self.documents.edit(buffer_id, view, |doc| {
-                doc.jump_to_position(view, position);
+                doc.select_at(view, position, false);
                 Ok(TextEffect::default())
             })?;
         }
-        self.record_jump(jump.source.origin);
+        self.finish_navigation(jump.source.navigation);
         Ok(())
     }
 
@@ -1417,6 +1421,8 @@ impl Workbench {
     }
 
     pub(super) fn cancel_document_jump(&mut self) {
+        self.jump_generation += 1;
+        self.cancel_project_entry();
         self.document_jump = None;
         self.result_loading.cancel_references();
         self.cancel_jump_replay();
@@ -1701,21 +1707,37 @@ impl Workbench {
         effects
     }
 
-    fn jump_to_document_line(&mut self, buffer: u64, view: u64, line: usize) -> Result<()> {
-        if self.documents.contains(buffer) {
-            self.documents.edit(buffer, view, |doc| {
-                doc.jump_to_line(view, line);
-                Ok(TextEffect::default())
-            })?;
-        } else {
-            self.initial_lines.insert((buffer, view), line);
+    fn jump_to_document_line(
+        &mut self,
+        buffer: u64,
+        view: u64,
+        line: usize,
+        navigation: CursorNavigation,
+    ) -> Result<()> {
+        if !self.documents.contains(buffer) {
+            self.initial_lines
+                .insert((buffer, view), (line, navigation));
+            return Ok(());
+        }
+        self.documents.edit(buffer, view, |doc| {
+            doc.goto_line(view, line);
+            Ok(TextEffect::default())
+        })?;
+        // A covered document keeps its position under a detached view ID. Only
+        // a landing still mounted in the requested pane may update its history.
+        if matches!(
+            self.pane_surface(view),
+            PaneSurface::Document { buffer_id } | PaneSurface::Fullscreen(DocumentPane { buffer_id, .. })
+                if buffer_id == buffer
+        ) {
+            self.finish_navigation(navigation);
         }
         Ok(())
     }
 
     fn restore_initial_lines(&mut self) -> Result<()> {
-        for ((buffer, view), line) in std::mem::take(&mut self.initial_lines) {
-            self.jump_to_document_line(buffer, view, line)?;
+        for ((buffer, view), (line, navigation)) in std::mem::take(&mut self.initial_lines) {
+            self.jump_to_document_line(buffer, view, line, navigation)?;
         }
         Ok(())
     }
@@ -1781,14 +1803,14 @@ impl Workbench {
         effect: TextEffect,
         effects: &mut Vec<Effect>,
     ) {
-        self.finish_text_input(target.into(), effect, None, effects);
+        self.finish_text_input(target.into(), effect, CursorNavigation::Move, effects);
     }
 
     fn finish_text_input(
         &mut self,
         target: TextTarget,
         effect: TextEffect,
-        mut origin: Option<JumpLocation>,
+        navigation: CursorNavigation,
         effects: &mut Vec<Effect>,
     ) {
         if effect.changed
@@ -1805,9 +1827,6 @@ impl Workbench {
             && edits.active_document() == document
         {
             edits.reveal();
-        }
-        if effect.jumped {
-            self.record_jump(origin.take());
         }
         if !effect.changed {
             self.promote_git_project_selection(target);
@@ -1834,17 +1853,20 @@ impl Workbench {
                 id: read.id,
                 primary: read.register == '*',
             });
-            self.clipboard = Some((target, read, origin.take()));
+            self.clipboard = Some((target, read, navigation));
+            return;
         }
         if let Some(kind) = effect.prompt {
             self.close_filter_prompt();
-            self.prompt = Some(PromptTarget::Text(target, kind, origin));
+            self.prompt = Some(PromptTarget::Text(target, kind, navigation));
             self.editor.open_prompt(
                 kind.prompt_label().into(),
                 String::new(),
                 &["global".into()],
                 None,
             );
+        } else if effect.jumped {
+            self.finish_navigation(navigation);
         }
     }
 
@@ -1920,7 +1942,7 @@ impl Workbench {
         };
         self.editor.reset_input();
         if !effect.jumped
-            && let Some(origin) = &origin
+            && let Some(origin) = origin.source()
             && let Err(error) = self.cancel_search_preview(origin, state)
         {
             effects.push(Effect::Error(zess_error::ErrorReport::capture(&error)));
@@ -1980,6 +2002,7 @@ impl Workbench {
             PromptTarget::Page {
                 ref purpose,
                 ref confirmation,
+                ..
             } => {
                 let text = self.editor.prompt_text().to_owned();
                 let query_kind = match self.editor.query_kind().unwrap_or_default() {
@@ -2017,7 +2040,11 @@ impl Workbench {
         }
         if !matches!(event, PromptEvent::Changed) && self.submitted_prompt.is_none() {
             self.editor.reset_input();
-            self.prompt = None;
+            if let Some(PromptTarget::Page { navigation, .. }) = self.prompt.take()
+                && matches!(event, PromptEvent::Submit)
+            {
+                self.finish_navigation(navigation);
+            }
         }
     }
 
@@ -2030,6 +2057,7 @@ impl Workbench {
             Some(PromptTarget::Page {
                 purpose,
                 confirmation: Some(_),
+                ..
             }) => Some(purpose),
             _ => None,
         }
@@ -2071,7 +2099,10 @@ impl Workbench {
             format!("{purpose}: ")
         };
         self.editor.open_prompt(label, text, &scopes, query);
+        let navigation =
+            self.begin_navigation(purpose == "diff-search" && self.pages.is_git_history());
         self.prompt = Some(PromptTarget::Page {
+            navigation,
             purpose,
             confirmation: confirmation.map(|token| (subscription, token)),
         });
@@ -2167,17 +2198,16 @@ impl Workbench {
                 if self.is_discarding_scratch(state, buffer_id) => {}
             HostRequest::FocusText { buffer_id, line } if is_document(state, buffer_id) => {
                 self.require_workspace()?;
+                let navigation = self.begin_jump();
                 if let Some(pane) = self.active_pane() {
-                    let origin = self.jump_location();
                     self.visit_jump_document(pane.view_id, buffer_id)?;
-                    self.record_jump(origin);
                     self.pages.set_source_buffer(Some(buffer_id));
                 }
                 if let Some(panes) = &mut self.panes {
                     panes.activate_buffer(buffer_id);
                     let view = panes.active().view_id;
                     self.documents.open(buffer_id);
-                    self.jump_to_document_line(buffer_id, view, line)?;
+                    self.jump_to_document_line(buffer_id, view, line, navigation)?;
                 }
             }
             request => {
@@ -2339,7 +2369,7 @@ impl Workbench {
         }
         self.request_git_worktree_recovery();
         self.sync_stack_pages()?;
-        self.record_preview_jump();
+        self.finish_preview_navigation();
         self.finish_stack_save(state, effects)?;
         self.reconcile_filter_prompt();
         Ok(())
@@ -2382,16 +2412,20 @@ impl Workbench {
         let previous = owner
             .and_then(|view| panes.panes().into_iter().find(|pane| pane.view_id == view))
             .unwrap_or_else(|| panes.active());
-        if document.fullscreen {
+        let navigation = if document.fullscreen {
             self.show_fullscreen(Fullscreen::Page(DocumentPane {
                 buffer_id: document.buffer_id,
                 ..previous
             }));
+            CursorNavigation::Jump {
+                view: previous.view_id,
+                origin: None,
+            }
         } else {
-            let origin = if sidebar {
-                self.jump_location()
+            let navigation = if sidebar {
+                self.begin_jump()
             } else {
-                self.page_jump_location(previous, source_item)
+                self.begin_page_jump(previous, source_item)
             };
             if self
                 .pane_pages(previous.view_id)
@@ -2402,14 +2436,19 @@ impl Workbench {
             } else {
                 self.visit_document(previous.view_id, document.buffer_id);
             }
-            self.record_jump(origin);
             self.panes
                 .as_mut()
                 .unwrap()
                 .set_buffer(previous.view_id, document.buffer_id);
             self.documents.open(document.buffer_id);
-        }
-        self.jump_to_document_line(document.buffer_id, previous.view_id, document.line)?;
+            navigation
+        };
+        self.jump_to_document_line(
+            document.buffer_id,
+            previous.view_id,
+            document.line,
+            navigation,
+        )?;
         Ok(true)
     }
 
@@ -3075,12 +3114,14 @@ impl Workbench {
             (diagnostics.version == version).then_some((pane, &diagnostics.ranges))
         });
         if let Some((pane, ranges)) = diagnostics {
-            let origin = self.jump_location();
-            self.documents.edit(pane.buffer_id, pane.view_id, |text| {
-                text.goto_diagnostic(pane.view_id, direction, ranges);
-                Ok(TextEffect::default())
+            self.jump(|workbench| {
+                workbench
+                    .documents
+                    .edit(pane.buffer_id, pane.view_id, |text| {
+                        text.goto_diagnostic(pane.view_id, direction, ranges);
+                        Ok(TextEffect::default())
+                    })
             })?;
-            self.record_jump(origin);
         } else {
             self.cancel_active_command(state);
         }
@@ -3099,11 +3140,7 @@ impl Workbench {
         }
         let count = std::mem::take(&mut self.page_count).value().unwrap_or(1);
         if let Some(command) = TextCommand::parse(name) {
-            let origin = if command.starts_jump() && self.pages.is_git_history() {
-                self.jump_location()
-            } else {
-                None
-            };
+            let origin = self.begin_motion(command);
             if let Some(result) =
                 self.pages
                     .text_command(command, count, self.documents.registers())
@@ -3123,6 +3160,9 @@ impl Workbench {
             && self.close_page_layer(view.view_id, name.ends_with('!'), state, effects)?
         {
             return Ok(true);
+        }
+        if self.pages.history_jump_command(name) {
+            return self.jump(|workbench| Ok(workbench.pages.command(name, count)));
         }
         Ok(self.pages.command(name, count))
     }
@@ -3368,10 +3408,7 @@ impl Workbench {
         }
         if let Some((text, pane)) = self.active_git_baseline() {
             if text.has_pending_input(BASELINE_VIEW) {
-                let origin = text
-                    .awaiting_word_target(BASELINE_VIEW)
-                    .then(|| self.pane_jump_location(pane))
-                    .flatten();
+                let origin = self.begin_navigation(text.awaiting_word_target(BASELINE_VIEW));
                 let (text, _) = self.active_git_baseline_mut().unwrap();
                 let effect = text.input_text(BASELINE_VIEW, key)?;
                 self.finish_text_input(TextTarget::GitBaseline(pane), effect, origin, effects);
@@ -3381,23 +3418,23 @@ impl Workbench {
             && let Some(text) = self.documents.text(pane.buffer_id)
             && text.has_pending_input(pane.view_id)
         {
-            let origin = text
-                .awaiting_word_target(pane.view_id)
-                .then(|| self.jump_location())
-                .flatten();
+            let origin = self.begin_navigation(text.awaiting_word_target(pane.view_id));
             let effect = self.documents.input(pane.buffer_id, pane.view_id, key)?;
             self.finish_text_input(pane.into(), effect, origin, effects);
             return Ok(true);
         }
-        if self
-            .pages
-            .preview_text()
-            .is_some_and(|(text, id)| text.has_pending_input(id))
-            && let Some(effect) = self.pages.text_input(key)
+        if let Some((text, id)) = self.pages.preview_text()
+            && text.has_pending_input(id)
         {
-            self.text_effect(
+            let awaiting_word = text.awaiting_word_target(id);
+            let navigation = self.begin_navigation(awaiting_word);
+            let Some(effect) = self.pages.text_input(key) else {
+                return Ok(false);
+            };
+            self.finish_text_input(
                 TextTarget::Preview(self.pages.subscription().unwrap()),
                 effect?,
+                navigation,
                 effects,
             );
             return Ok(true);

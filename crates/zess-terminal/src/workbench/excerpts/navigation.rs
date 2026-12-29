@@ -18,7 +18,6 @@ impl ExcerptView {
         &mut self,
         documents: &mut Documents,
         motion: zess_text::ExcerptMotion,
-        jump: bool,
     ) -> Result<()> {
         use crate::multi_buffer::navigation::{Navigation, Target};
         let pane = self.active_document();
@@ -104,9 +103,6 @@ impl ExcerptView {
         } else {
             text.restore_selection(pane.view_id, target.range.into());
         }
-        if jump {
-            text.reveal_jump(pane.view_id);
-        }
         self.active = target.file;
         self.reveal();
         Ok(())
@@ -191,7 +187,7 @@ impl ExcerptView {
         let text = documents
             .text_for_view(pane)
             .context("document has not loaded")?;
-        text.jump_to_position(pane.view_id, position);
+        text.select_at(pane.view_id, position, false);
         self.reveal();
         Ok(())
     }

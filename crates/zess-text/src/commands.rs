@@ -319,7 +319,7 @@ impl TextBuffer {
         object: SyntaxObject,
         direction: Direction,
         count: usize,
-    ) -> Option<String> {
+    ) -> Result<bool> {
         let view = self.views.get_mut(&id).unwrap();
         let selection = self
             .language
@@ -334,14 +334,8 @@ impl TextBuffer {
                     count,
                     view.mode == TextMode::Select,
                 )
-            });
-        match selection {
-            Ok(selection) => {
-                view.select_if_changed(selection, ScrollIntent::Jump);
-                None
-            }
-            Err(error) => Some(format!("{error:#}")),
-        }
+            })?;
+        Ok(view.select_if_changed(selection, ScrollIntent::Jump))
     }
 
     fn match_brackets(&mut self, id: u64) {
@@ -795,7 +789,10 @@ impl TextBuffer {
                 }
             }
             TextCommand::GotoSyntaxObject(object, direction) => {
-                effect.message = self.goto_syntax_object(id, object, direction, count);
+                match self.goto_syntax_object(id, object, direction, count) {
+                    Ok(moved) => effect.jumped = moved,
+                    Err(error) => effect.message = Some(format!("{error:#}")),
+                }
             }
             TextCommand::MatchBrackets => self.match_brackets(id),
             TextCommand::Insert
