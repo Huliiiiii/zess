@@ -51,6 +51,22 @@ fn hint_cells_hit_their_anchor_but_selection_and_copy_only_include_source() {
 }
 
 #[test]
+fn jumps_center_offscreen_and_visible_continuations_with_inlay_hints() {
+    let mut buffer = TextBuffer::new("abcdefghijklmnopqrst");
+    buffer.set_inlay_hints(1, vec![hint(12, ">>")]);
+    buffer.render_wrapped(1, 4, 3, true, "");
+    buffer.jump_to_position(1, 14);
+    let jumped = buffer.render_wrapped(1, 4, 3, true, "");
+    assert_eq!(rendered_text(&jumped), ">>mn\nopqr\nst");
+    assert_eq!(jumped.cursor, Some((0, 1)));
+
+    buffer.jump_to_position(1, 12);
+    let visible = buffer.render_wrapped(1, 4, 3, true, "");
+    assert_eq!(rendered_text(&visible), "ijkl\n>>mn\nopqr");
+    assert_eq!(visible.cursor, Some((2, 1)));
+}
+
+#[test]
 fn wrapped_hints_stay_with_their_source_or_line_ending_when_clipped() {
     let mut buffer = TextBuffer::new("ab界\r\nx");
     buffer.set_inlay_hints(1, vec![hint(2, "1️⃣xy"), hint(3, "end"), hint(6, "end")]);

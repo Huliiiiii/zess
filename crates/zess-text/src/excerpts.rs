@@ -122,12 +122,14 @@ impl TextBuffer {
             return command(self);
         }
         let previous = view.selection.clone();
+        let previous_scroll = view.scroll_intent;
         let version = self.version;
         let result = command(self);
         if version == self.version {
             let view = self.views.get_mut(&id).unwrap();
             if let Err(error) = view.check_visible_selection(self.rope.slice(..)) {
                 view.selection = previous;
+                view.scroll_intent = previous_scroll;
                 return Err(error);
             }
         }

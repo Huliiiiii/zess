@@ -1,6 +1,6 @@
 use super::{
-    RopeSlice, ScrollMode, Selection, TextBuffer, TextCommand, TextView, TrackedSelection,
-    wrap::Viewport,
+    RopeSlice, ScrollIntent, ScrollMode, Selection, TextBuffer, TextCommand, TextView,
+    TrackedSelection, wrap::Viewport,
 };
 
 #[derive(Clone)]
@@ -12,6 +12,32 @@ pub(super) struct TextPosition {
 }
 
 impl TextView {
+    /// A composite view must reveal this cursor in its own display rows.
+    pub const fn jump_pending(&self) -> bool {
+        matches!(self.scroll_intent, ScrollIntent::Jump)
+    }
+
+    pub(super) const fn take_jump(&mut self) -> bool {
+        if !self.jump_pending() {
+            return false;
+        }
+        self.scroll_intent = ScrollIntent::Follow;
+        true
+    }
+
+    // A projection may paint another excerpt before the jump target. A visible
+    // target completes the jump even if another pane owns the terminal cursor.
+    pub(super) const fn rendered_cursor(
+        &mut self,
+        cursor: Option<(u16, u16)>,
+        focused: bool,
+    ) -> Option<(u16, u16)> {
+        if cursor.is_some() {
+            self.take_jump();
+        }
+        if focused { cursor } else { None }
+    }
+
     pub(super) fn position(&self, slice: RopeSlice<'_>) -> TextPosition {
         let top = self
             .wrapped
@@ -23,7 +49,7 @@ impl TextView {
             selection: self.selection.clone(),
             top,
             horizontal_scroll: self.horizontal_scroll,
-            scroll_mode: self.scroll_mode,
+            scroll_mode: self.scroll_mode(),
         }
     }
 
@@ -34,15 +60,15 @@ impl TextView {
         self.wrapped = Some(Viewport::Restored(Some(top)));
         self.horizontal_scroll = position.horizontal_scroll;
         self.horizontal_layout = None;
-        self.scroll_mode = position.scroll_mode;
+        self.scroll_intent = position.scroll_mode.into();
     }
 
-    pub(super) fn jump_to(&mut self, selection: Selection) -> bool {
+    pub(super) fn select_if_changed(&mut self, selection: Selection, intent: ScrollIntent) -> bool {
         if self.selection == selection {
             return false;
         }
         self.selection = selection;
-        self.scroll_mode = ScrollMode::FollowSelection;
+        self.scroll_intent = intent;
         true
     }
 }
@@ -78,6 +104,12 @@ impl PartialEq for TrackedJump {
 }
 
 impl TextBuffer {
+    /// Reveal the current selection as a jump on the next nonempty layout.
+    pub fn reveal_jump(&mut self, id: u64) {
+        self.ensure_view(id);
+        self.views.get_mut(&id).unwrap().scroll_intent = ScrollIntent::Jump;
+    }
+
     pub fn track_jump(&mut self, id: u64) -> TrackedJump {
         self.ensure_view(id);
         let position = self.views[&id].position(self.rope.slice(..));

@@ -1274,11 +1274,12 @@ impl Workbench {
         if let Some(selection) = selection {
             self.documents.edit(buffer_id, view, |doc| {
                 doc.restore_selection(view, selection);
+                doc.reveal_jump(view);
                 Ok(TextEffect::default())
             })?;
         } else if let JumpDestination::Position(Some(position)) = destination {
             self.documents.edit(buffer_id, view, |doc| {
-                doc.select_at(view, position, false);
+                doc.jump_to_position(view, position);
                 Ok(TextEffect::default())
             })?;
         }
@@ -1655,16 +1656,21 @@ impl Workbench {
         effects
     }
 
+    fn jump_to_document_line(&mut self, buffer: u64, view: u64, line: usize) -> Result<()> {
+        if self.documents.contains(buffer) {
+            self.documents.edit(buffer, view, |doc| {
+                doc.jump_to_line(view, line);
+                Ok(TextEffect::default())
+            })?;
+        } else {
+            self.initial_lines.insert((buffer, view), line);
+        }
+        Ok(())
+    }
+
     fn restore_initial_lines(&mut self) -> Result<()> {
         for ((buffer, view), line) in std::mem::take(&mut self.initial_lines) {
-            if self.documents.contains(buffer) {
-                self.documents.edit(buffer, view, |doc| {
-                    doc.goto_line(view, line);
-                    Ok(TextEffect::default())
-                })?;
-            } else {
-                self.initial_lines.insert((buffer, view), line);
-            }
+            self.jump_to_document_line(buffer, view, line)?;
         }
         Ok(())
     }
@@ -2118,14 +2124,7 @@ impl Workbench {
                     panes.activate_buffer(buffer_id);
                     let view = panes.active().view_id;
                     self.documents.open(buffer_id);
-                    if self.documents.contains(buffer_id) {
-                        self.documents.edit(buffer_id, view, |text| {
-                            text.goto_line(view, line);
-                            Ok(TextEffect::default())
-                        })?;
-                    } else {
-                        self.initial_lines.insert((buffer_id, view), line);
-                    }
+                    self.jump_to_document_line(buffer_id, view, line)?;
                 }
             }
             request => {
@@ -2356,16 +2355,7 @@ impl Workbench {
                 .set_buffer(previous.view_id, document.buffer_id);
             self.documents.open(document.buffer_id);
         }
-        if self.documents.contains(document.buffer_id) {
-            self.documents
-                .edit(document.buffer_id, previous.view_id, |text| {
-                    text.goto_line(previous.view_id, document.line);
-                    Ok(TextEffect::default())
-                })?;
-        } else {
-            self.initial_lines
-                .insert((document.buffer_id, previous.view_id), document.line);
-        }
+        self.jump_to_document_line(document.buffer_id, previous.view_id, document.line)?;
         Ok(true)
     }
 

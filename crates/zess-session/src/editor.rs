@@ -3454,7 +3454,7 @@ impl Session {
             .get_mut(&buffer_id)
             .and_then(Buffer::text)
             .unwrap()
-            .goto_line(self.client_state.focus, line);
+            .jump_to_line(self.client_state.focus, line);
         self.remember_text();
         Ok(())
     }
@@ -3481,7 +3481,7 @@ impl Session {
             buffer
         };
         if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
-            text.goto_line(self.client_state.focus, line);
+            text.jump_to_line(self.client_state.focus, line);
         }
         self.remember_text();
         Ok(())

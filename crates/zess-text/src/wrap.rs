@@ -24,6 +24,35 @@ pub(super) enum Viewport {
 }
 
 impl Viewport {
+    // A previous row boundary is a safe restart point until a reflow or edit.
+    fn first_column(
+        &self,
+        anchor: usize,
+        display: DisplayLayout<'_>,
+        version: u64,
+        hints_version: u64,
+    ) -> Option<usize> {
+        let Self::Visible {
+            chars,
+            first_column,
+            width,
+            tab_width,
+            indicator_width,
+            version: previous_version,
+            hints_version: previous_hints,
+        } = self
+        else {
+            return None;
+        };
+        (chars.start == anchor
+            && *width == display.width
+            && *tab_width == display.tab_width
+            && Some(*indicator_width) == display.indicator_width
+            && *previous_version == version
+            && *previous_hints == hints_version)
+            .then_some(*first_column)
+    }
+
     pub(super) const fn anchor(&self) -> Option<usize> {
         match self {
             Self::Restored(anchor) => *anchor,
@@ -43,6 +72,7 @@ struct Layout<'a> {
     display: DisplayLayout<'a>,
     height: usize,
     cursor: usize,
+    preserve_top: bool,
 }
 
 // Track both the source column for the protocol and the screen column for tabs.
@@ -80,7 +110,8 @@ impl Layout<'_> {
         let mut rows = VecDeque::new();
         let mut top = None;
         let mut index = 0usize;
-        let retained = self.height.max(vertical.min(0).unsigned_abs() + 1);
+        let keep_at_anchor = vertical.min(0).unsigned_abs() + 1;
+        let retained = self.height.max(keep_at_anchor);
         while let Some((start, first_column)) = starts.next() {
             let (next, continues) = match starts.peek() {
                 Some(&(pos, column)) => (Some(pos), column != 0),
@@ -97,9 +128,10 @@ impl Layout<'_> {
             });
             if top.is_none() && next.is_none_or(|next| anchor < next) {
                 top = Some(index.saturating_add_signed(vertical));
-                if follow {
-                    // The requested row remains first even if EOF leaves empty space below it.
-                    rows.drain(..rows.len() - 1);
+                if self.preserve_top {
+                    // Discard rows before the requested start. At EOF a wheel step
+                    // may use existing empty space but cannot create more.
+                    rows.drain(..rows.len().saturating_sub(keep_at_anchor));
                 }
             }
             if let Some(top) = top
@@ -161,6 +193,7 @@ impl TextBuffer {
         let slice = self.rope.slice(..);
         let view = self.views.get_mut(&id).unwrap();
         view.projection = None;
+        let previous_height = view.viewport_height;
         view.viewport_width = width;
         view.viewport_height = height;
         view.horizontal_scroll = 0;
@@ -170,61 +203,57 @@ impl TextBuffer {
             view.visible_lines = 0..0;
             return Vec::new();
         }
+        let jump = view.take_jump();
         if matches!(view.wrapped, Some(Viewport::Restored(None))) {
-            view.scroll_mode = ScrollMode::FollowSelection;
+            view.scroll_intent = ScrollIntent::Follow;
         }
 
         let cursor = view.cursor_char(slice);
-        let follow = view.scroll_mode == ScrollMode::FollowSelection;
-        let mut anchor = view
-            .wrapped
-            .as_ref()
-            .and_then(Viewport::anchor)
-            .filter(|&pos| pos <= slice.len_chars() && slice.char_to_line(pos) == view.scroll)
-            .unwrap_or_else(|| slice.line_to_char(view.scroll));
-        if follow {
-            let first = view.cursor.0.saturating_sub(height - 1);
-            anchor = anchor.clamp(slice.line_to_char(first), cursor);
-        }
+        let follow = view.scroll_mode() == ScrollMode::FollowSelection;
+        let (anchor, vertical) = if jump {
+            let offset = zess_ui::jump_cursor_offset(height, 1, 0);
+            let offset =
+                isize::try_from(offset).expect("the midpoint of a usize height fits in isize");
+            (cursor, -offset)
+        } else {
+            let mut anchor = view
+                .wrapped
+                .as_ref()
+                .and_then(Viewport::anchor)
+                .filter(|&pos| pos <= slice.len_chars() && slice.char_to_line(pos) == view.scroll)
+                .unwrap_or_else(|| slice.line_to_char(view.scroll));
+            if follow {
+                let first = view.cursor.0.saturating_sub(height - 1);
+                anchor = anchor.clamp(slice.line_to_char(first), cursor);
+            }
+            (anchor, vertical)
+        };
 
-        // A previous row boundary is a safe restart point until a reflow or edit.
+        let display = DisplayLayout {
+            width,
+            tab_width,
+            hints: &view.inlay_hints,
+            indicator_width: Some(indicator_width),
+        };
         let line = slice.char_to_line(anchor);
         let back = vertical.min(0).unsigned_abs();
-        let start = match &view.wrapped {
-            Some(Viewport::Visible {
-                chars,
-                first_column,
-                width: previous_width,
-                tab_width: tabs,
-                indicator_width: previous_indicator_width,
-                version,
-                hints_version,
-            }) if back == 0
-                && chars.start == anchor
-                && *previous_width == width
-                && *tabs == tab_width
-                && *previous_indicator_width == indicator_width
-                && *version == self.version
-                && *hints_version == view.hints_version =>
-            {
-                (anchor, *first_column)
-            }
+        let previous_column = view.wrapped.as_ref().and_then(|viewport| {
+            viewport.first_column(anchor, display, self.version, view.hints_version)
+        });
+        let start = match previous_column {
+            Some(column) if back == 0 => (anchor, column),
             _ => (slice.line_to_char(line.saturating_sub(back)), 0),
         };
 
         let layout = Layout {
             slice,
-            display: DisplayLayout {
-                width,
-                tab_width,
-                hints: &view.inlay_hints,
-                indicator_width: Some(indicator_width),
-            },
+            display,
             height,
             cursor,
+            preserve_top: follow || (previous_column.is_some() && previous_height == height),
         };
         let mut rows = layout.rows(start, anchor, vertical, follow);
-        if !follow && rows.len() < height && start.0 != 0 {
+        if !layout.preserve_top && rows.len() < height && start.0 != 0 {
             let previous = slice.line_to_char(line.saturating_sub(back.max(height - 1)));
             if previous < start.0 {
                 rows = layout.rows((previous, 0), anchor, vertical, follow);
@@ -322,7 +351,7 @@ impl TextBuffer {
             },
         };
         let cursor_char = view.cursor_char(slice);
-        let cursor = if focused {
+        let cursor = if focused || view.jump_pending() {
             ranges.iter().enumerate().find_map(|(y, row)| {
                 let at_eof = cursor_char == slice.len_chars()
                     && row.end == cursor_char
@@ -388,7 +417,7 @@ impl TextBuffer {
             hit_positions,
             source_lines,
             rows,
-            cursor,
+            cursor: view.rendered_cursor(cursor, focused),
             scroll: view.scroll,
         }
     }

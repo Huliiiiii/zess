@@ -127,7 +127,7 @@ impl super::TextView {
             mode: self.mode().to_owned(),
             scroll: self.scroll(),
             horizontal_scroll: self.horizontal_scroll(),
-            wrapped_anchor: if self.scroll_mode == ScrollMode::UserControlled {
+            wrapped_anchor: if self.scroll_mode() == ScrollMode::UserControlled {
                 self.wrapped
                     .as_ref()
                     .and_then(super::wrap::Viewport::anchor)
@@ -425,7 +425,7 @@ impl TextBuffer {
         view.horizontal_scroll = horizontal_scroll;
         view.horizontal_layout = None;
         view.wrapped = None;
-        view.scroll_mode = ScrollMode::UserControlled;
+        view.scroll_intent = super::ScrollIntent::Manual;
         self.refresh_cursors();
         Ok(())
     }

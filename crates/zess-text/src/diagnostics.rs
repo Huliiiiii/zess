@@ -1,4 +1,4 @@
-use super::{ScrollMode, Selection, TextBuffer};
+use super::{ScrollIntent, Selection, TextBuffer};
 
 #[derive(Clone, Copy)]
 pub enum DiagnosticDirection {
@@ -63,7 +63,7 @@ impl TextBuffer {
         };
         let view = self.views.get_mut(&view).unwrap();
         view.selection = selection.ensure_invariants(text);
-        view.scroll_mode = ScrollMode::FollowSelection;
+        view.scroll_intent = ScrollIntent::Jump;
         self.refresh_cursors();
     }
 }

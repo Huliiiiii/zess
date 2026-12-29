@@ -1574,3 +1574,40 @@ fn gd_opens_the_definition_buffer_at_the_target_character_when_supported() {
     assert_eq!(pane.buffer_id, 8);
     assert_eq!(workbench.documents.position(8, pane.view_id), Some((1, 2)));
 }
+
+#[test]
+fn definitions_center_on_the_first_frame_after_loading_and_within_the_same_file() {
+    let state = state();
+    let mut workbench = open_document(&state);
+    // With 21 text rows, line 75 is already visible at the bottom after centering line 65.
+    for (source_buffer_id, line) in [(7, 30), (8, 65), (8, 75)] {
+        let source = workbench.jump_source(workbench.active_pane().unwrap());
+        let result = CommandOutcome::DefinitionFound {
+            source_buffer_id,
+            source_version: 1,
+            buffer_id: 8,
+            position: line * 2,
+            version: 1,
+        };
+        workbench
+            .complete_document_jump(source, &result, &state)
+            .unwrap();
+        if source_buffer_id == 7 {
+            workbench
+                .apply_document(snapshot(8, &"x\n".repeat(100)), &state)
+                .unwrap();
+        }
+
+        let frame = workbench.render(&state, 80, 23).unwrap();
+        assert_eq!(workbench.documents.position(8, 1), Some((line, 0)));
+        assert_eq!(frame.cursor.unwrap().1, 10);
+    }
+
+    workbench
+        .native("move-down", Value::Null, &state, &mut Vec::new())
+        .unwrap();
+    assert_eq!(
+        workbench.render(&state, 80, 23).unwrap().cursor.unwrap().1,
+        11
+    );
+}

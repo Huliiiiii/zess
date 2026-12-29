@@ -525,8 +525,7 @@ fn selections_crossing_the_viewport_keep_their_styles_and_secondary_cursor() {
         SmallVec::from_vec(vec![Range::point(0), Range::new(2, 14)]),
         0,
     );
-    view.scroll = 2;
-    view.scroll_mode = ScrollMode::UserControlled;
+    buffer.scroll_view_to_line(1, 2);
 
     let frame = buffer.render(1, 3, 2, true);
 

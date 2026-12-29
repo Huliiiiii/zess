@@ -390,6 +390,22 @@ struct HorizontalLayout {
     hints_version: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ScrollIntent {
+    Follow,
+    Manual,
+    Jump,
+}
+
+impl From<ScrollMode> for ScrollIntent {
+    fn from(mode: ScrollMode) -> Self {
+        match mode {
+            ScrollMode::FollowSelection => Self::Follow,
+            ScrollMode::UserControlled => Self::Manual,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TextView {
     selection: Selection,
@@ -397,7 +413,7 @@ pub struct TextView {
     cursor: (usize, usize),
     scroll: usize,
     horizontal_scroll: usize,
-    scroll_mode: ScrollMode,
+    scroll_intent: ScrollIntent,
     wrapped: Option<wrap::Viewport>,
     viewport_width: usize,
     viewport_height: usize,
@@ -424,7 +440,7 @@ impl Default for TextView {
             cursor: (0, 0),
             scroll: 0,
             horizontal_scroll: 0,
-            scroll_mode: ScrollMode::FollowSelection,
+            scroll_intent: ScrollIntent::Follow,
             wrapped: None,
             viewport_width: 0,
             viewport_height: 1,
@@ -453,7 +469,10 @@ impl TextView {
         self.scroll
     }
     pub const fn scroll_mode(&self) -> ScrollMode {
-        self.scroll_mode
+        match self.scroll_intent {
+            ScrollIntent::Follow | ScrollIntent::Jump => ScrollMode::FollowSelection,
+            ScrollIntent::Manual => ScrollMode::UserControlled,
+        }
     }
     pub const fn horizontal_scroll(&self) -> usize {
         self.horizontal_scroll
@@ -1311,6 +1330,7 @@ impl TextBuffer {
             view.cancel_pending_input(self.rope.slice(..));
             view.highlights.clear();
             view.inlay_hints.clear();
+            view.take_jump();
             view.selection = remap(&view.selection);
             view.scroll = view.scroll.min(new_slice.len_lines().saturating_sub(1));
         }
@@ -1473,6 +1493,9 @@ impl TextBuffer {
             }
             _ => false,
         };
+        if jumped {
+            view.scroll_intent = ScrollIntent::Jump;
+        }
         Ok(TextEffect {
             jumped,
             clipboard: if register == '*' {
@@ -1518,7 +1541,7 @@ impl TextBuffer {
             return;
         }
         view.selection = selection;
-        view.scroll_mode = ScrollMode::FollowSelection;
+        view.scroll_intent = ScrollIntent::Follow;
         self.refresh_cursors();
     }
 
@@ -1594,7 +1617,7 @@ impl TextBuffer {
         target.mode.clone_from(&view.mode);
         target.cursor = view.cursor;
         target.scroll = view.scroll;
-        target.scroll_mode = view.scroll_mode;
+        target.scroll_intent = view.scroll_intent;
         target.horizontal_scroll = view.horizontal_scroll;
         target.horizontal_layout = view.horizontal_layout;
         target.highlights.copy_from(&view.highlights);
@@ -1668,7 +1691,15 @@ impl TextBuffer {
             .old_visual_position = target.old_visual_position;
     }
 
+    pub fn jump_to_line(&mut self, id: u64, line: usize) {
+        self.select_line_start(id, line, ScrollIntent::Jump);
+    }
+
     pub fn goto_line(&mut self, id: u64, line: usize) {
+        self.select_line_start(id, line, ScrollIntent::Follow);
+    }
+
+    fn select_line_start(&mut self, id: u64, line: usize, intent: ScrollIntent) {
         self.ensure_view(id);
 
         let pos = self
@@ -1681,7 +1712,7 @@ impl TextBuffer {
             return;
         }
         view.selection = selection;
-        view.scroll_mode = ScrollMode::FollowSelection;
+        view.scroll_intent = intent;
         self.refresh_cursors();
     }
 
@@ -1810,6 +1841,7 @@ impl TextBuffer {
             return;
         }
         view.selection = selection;
+        view.take_jump();
         self.refresh_cursors();
     }
 
@@ -1993,6 +2025,7 @@ impl TextBuffer {
             for view in self.views.values_mut() {
                 view.cancel_pending_input(self.rope.slice(..));
                 view.inlay_hints.clear();
+                view.take_jump();
                 view.selection = view.selection.clone().map(changes);
                 if let Some(excerpts) = &mut view.editable_excerpts {
                     excerpts.map(changes);
@@ -2137,7 +2170,7 @@ impl TextBuffer {
             self.paste_transaction(id, values, false)
         };
         self.apply_as_group(id, transaction)?;
-        self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::FollowSelection;
+        self.views.get_mut(&id).unwrap().scroll_intent = ScrollIntent::Follow;
         if insert
             && self.insert_playback == InsertPlayback::Idle
             && let InsertRecording::Recording(recording) =
@@ -2838,7 +2871,7 @@ impl TextBuffer {
                 helix_core::selection::split_on_matches(slice, &view.selection, regex)
             };
             view.selection = selection.ensure_invariants(slice);
-            view.scroll_mode = ScrollMode::FollowSelection;
+            view.scroll_intent = ScrollIntent::Follow;
             return Ok(());
         }
 
@@ -2897,7 +2930,7 @@ impl TextBuffer {
                     .replace(view.selection.primary_index(), range),
             }
             .ensure_invariants(slice);
-            view.jump_to(selection);
+            view.select_if_changed(selection, ScrollIntent::Follow);
         }
         Ok(())
     }
@@ -2916,8 +2949,16 @@ impl TextBuffer {
         })
     }
 
+    pub fn jump_to_position(&mut self, id: u64, position: usize) {
+        self.select_position(id, position, false, ScrollIntent::Jump);
+    }
+
     /// Move or extend the primary Helix selection to a rendered character position.
     pub fn select_at(&mut self, id: u64, position: usize, extend: bool) {
+        self.select_position(id, position, extend, ScrollIntent::Follow);
+    }
+
+    fn select_position(&mut self, id: u64, position: usize, extend: bool, intent: ScrollIntent) {
         self.ensure_view(id);
         self.commit_group();
         self.cancel_pending_command(id);
@@ -2939,7 +2980,7 @@ impl TextBuffer {
             return;
         }
         view.selection = selection;
-        view.scroll_mode = ScrollMode::FollowSelection;
+        view.scroll_intent = intent;
         self.refresh_cursors();
     }
 
@@ -2953,12 +2994,12 @@ impl TextBuffer {
     /// Keeps the requested first line instead of following the selection on the next layout.
     pub fn scroll_view_to_line(&mut self, id: u64, line: usize) {
         self.set_view_top_line(id, line);
-        self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::UserControlled;
+        self.views.get_mut(&id).unwrap().scroll_intent = ScrollIntent::Manual;
     }
 
     pub fn set_scroll_mode(&mut self, id: u64, mode: ScrollMode) {
         self.ensure_view(id);
-        self.views.get_mut(&id).unwrap().scroll_mode = mode;
+        self.views.get_mut(&id).unwrap().scroll_intent = mode.into();
     }
 
     pub fn scroll_view(&mut self, id: u64, horizontal: isize, vertical: isize) {
@@ -2970,7 +3011,7 @@ impl TextBuffer {
         {
             if vertical != 0 {
                 let (width, height) = (view.viewport_width, view.viewport_height);
-                self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::UserControlled;
+                self.views.get_mut(&id).unwrap().scroll_intent = ScrollIntent::Manual;
                 self.layout_wrapped_view(id, width, height, vertical, indicator_width);
             }
             return;
@@ -2983,8 +3024,8 @@ impl TextBuffer {
         };
 
         let view = self.views.get_mut(&id).unwrap();
-        let maximum_row = line_count.saturating_sub(view.viewport_height.max(1));
-        view.scroll = view.scroll.saturating_add_signed(vertical).min(maximum_row);
+        view.scroll =
+            zess_ui::scroll_by_rows(view.scroll, vertical, line_count, view.viewport_height);
 
         if let Some(maximum_column) = maximum_column {
             view.horizontal_scroll = view
@@ -2993,7 +3034,26 @@ impl TextBuffer {
                 .min(maximum_column.saturating_sub(view.viewport_width));
         }
 
-        view.scroll_mode = ScrollMode::UserControlled;
+        view.scroll_intent = ScrollIntent::Manual;
+    }
+
+    /// Projected rows use source columns without inlay hints. Keep following
+    /// the cursor if the requested scroll cannot move the viewport.
+    pub fn scroll_projected_columns(&mut self, id: u64, delta: isize) -> bool {
+        let maximum = self.maximum_line_width();
+        let Some(view) = self.views.get_mut(&id) else {
+            return false;
+        };
+        let next = view
+            .horizontal_scroll
+            .saturating_add_signed(delta)
+            .min(maximum.saturating_sub(view.viewport_width));
+        if next == view.horizontal_scroll {
+            return false;
+        }
+        view.horizontal_scroll = next;
+        view.scroll_intent = ScrollIntent::Manual;
+        true
     }
 
     fn maximum_view_width(&mut self, id: u64, width: usize) -> usize {
@@ -3317,30 +3377,44 @@ impl TextBuffer {
             width,
             hints_version,
         };
-        let maximum_column = if view.scroll_mode == ScrollMode::UserControlled
-            && view.horizontal_scroll > 0
-            && view.horizontal_layout != Some(layout)
-        {
-            Some(if projected {
-                self.maximum_line_width()
+        let follow = view.scroll_mode() == ScrollMode::FollowSelection;
+        let maximum_column =
+            if !follow && view.horizontal_scroll > 0 && view.horizontal_layout != Some(layout) {
+                Some(if projected {
+                    self.maximum_line_width()
+                } else {
+                    self.maximum_view_width(id, width)
+                })
             } else {
-                self.maximum_view_width(id, width)
-            })
-        } else {
-            None
-        };
+                None
+            };
         let slice = self.rope.slice(..);
         let view = self.views.get_mut(&id).unwrap();
+        let (row, _) = view.cursor;
+        if !projected && width != 0 && height != 0 && view.take_jump() {
+            view.scroll = row.saturating_sub(zess_ui::jump_cursor_offset(height, 1, 0));
+        } else if follow {
+            view.scroll = zess_ui::scroll_with_margin(view.scroll, row, height, 0);
+        } else {
+            let mut limit = slice.len_lines().saturating_sub(height.max(1));
+            if view.wrapped.is_none()
+                && view.viewport_height == height
+                && view.visible_lines.end == slice.len_lines()
+            {
+                limit = limit.max(view.visible_lines.start);
+            }
+            view.scroll = view.scroll.min(limit);
+        }
         view.wrapped = None;
         view.horizontal_layout = Some(layout);
         view.viewport_width = width;
         view.viewport_height = height;
-        if view.scroll_mode == ScrollMode::UserControlled {
-            view.scroll = view
-                .scroll
-                .min(slice.len_lines().saturating_sub(height.max(1)));
-        }
-        let (row, _) = view.cursor;
+        view.visible_lines = if projected || width == 0 {
+            0..0
+        } else {
+            view.scroll..(view.scroll + height).min(slice.len_lines())
+        };
+
         let cursor_char = view.cursor_char(slice);
         let display = DisplayLayout {
             width,
@@ -3362,7 +3436,7 @@ impl TextBuffer {
                 .min(maximum.max(cursor_end).saturating_sub(width));
         }
 
-        if view.scroll_mode == ScrollMode::FollowSelection
+        if follow
             && view.horizontal_scroll > 0
             && let Some(end) = std::iter::once(cursor)
                 .chain(cells)
@@ -3374,20 +3448,9 @@ impl TextBuffer {
                 .min(end.line_width().max(cursor_end).saturating_sub(width));
         }
 
-        if view.scroll_mode == ScrollMode::FollowSelection && row < view.scroll {
-            view.scroll = row;
-        } else if view.scroll_mode == ScrollMode::FollowSelection
-            && row >= view.scroll + height.max(1)
-        {
-            view.scroll = row + 1 - height.max(1);
-        }
-
-        if view.scroll_mode == ScrollMode::FollowSelection && cursor_column < view.horizontal_scroll
-        {
+        if follow && cursor_column < view.horizontal_scroll {
             view.horizontal_scroll = cursor_column;
-        } else if view.scroll_mode == ScrollMode::FollowSelection
-            && cursor_end > view.horizontal_scroll + width.max(1)
-        {
+        } else if follow && cursor_end > view.horizontal_scroll + width.max(1) {
             view.horizontal_scroll = cursor_end - width.max(1);
         }
 
@@ -3410,11 +3473,6 @@ impl TextBuffer {
         let view = self.views.get_mut(&id).unwrap();
         let scroll = view.scroll.min(slice.len_lines());
         let default_lines = scroll..(scroll + height).min(slice.len_lines());
-        view.visible_lines = if projected.is_some() || width == 0 {
-            0..0
-        } else {
-            default_lines.clone()
-        };
         let lines = projected
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(&default_lines));
@@ -3426,7 +3484,7 @@ impl TextBuffer {
         let mut cursor = None;
         view.highlights.begin_frame(self.language.as_ref());
         for lines in lines {
-            if focused
+            if (focused || view.jump_pending())
                 && lines.contains(&row)
                 && cursor_column >= view.horizontal_scroll
                 && cursor_column < view.horizontal_scroll + width
@@ -3482,7 +3540,7 @@ impl TextBuffer {
             hit_positions,
             source_lines,
             rows,
-            cursor,
+            cursor: view.rendered_cursor(cursor, focused),
             scroll,
         }
     }

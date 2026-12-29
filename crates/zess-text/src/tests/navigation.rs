@@ -181,7 +181,7 @@ fn word_jump_labels_choose_nearby_words_in_both_directions() {
 }
 
 #[test]
-fn word_jump_skips_hidden_source_lines_in_a_projected_view() {
+fn word_jump_skips_hidden_source_lines_and_requests_reveal_in_the_projection() {
     let mut buffer = TextBuffer::new("alpha\nhidden\nomega");
     buffer.goto_line(1, 1);
     buffer.render_projected(1, 40, vec![0..1, 2..3], true, None);
@@ -193,6 +193,7 @@ fn word_jump_skips_hidden_source_lines_in_a_projected_view() {
         buffer.input_text(1, key).unwrap();
     }
     assert_eq!(buffer.selections(1)[0].row, 2);
+    assert!(buffer.view(1).jump_pending());
 }
 
 #[test]
@@ -348,7 +349,7 @@ fn cancelling_a_search_restores_the_selection_mode_and_viewport() {
         (view.scroll, view.horizontal_scroll),
         (original.scroll, original.horizontal_scroll)
     );
-    assert_eq!(view.scroll_mode, original.scroll_mode);
+    assert_eq!(view.scroll_mode(), original.scroll_mode());
 }
 
 #[test]
@@ -448,6 +449,25 @@ fn full_projected_rows_leave_the_cursor_a_cell_at_newline_and_eof() {
         assert_eq!(rendered.cursor, Some((2, row)));
         assert_eq!(rendered.hit_positions[usize::from(row)], [position; 4]);
     }
+}
+
+#[test]
+fn projected_jumps_wait_for_the_target_even_in_an_unfocused_pane() {
+    let mut buffer = TextBuffer::new("one\ntwo\nabcdefgh");
+    buffer.jump_to_line(1, 2);
+    buffer.render_at(1, 4, 2, 0, true);
+    buffer.render_at(1, 0, 1, 2, true);
+    assert!(buffer.view(1).jump_pending());
+    let frame = buffer.render_at(1, 4, 1, 2, false);
+    assert_eq!(frame.cursor, None);
+    assert!(!buffer.view(1).jump_pending());
+
+    buffer.jump_to_position(1, 12);
+    buffer.render_wrapped_projected(1, 4, vec![0..4, 8..12], true, None, "");
+    assert!(buffer.view(1).jump_pending());
+    let frame = buffer.render_wrapped_projected(1, 4, vec![8..12, 12..16], true, None, "");
+    assert_eq!(frame.cursor, Some((0, 1)));
+    assert!(!buffer.view(1).jump_pending());
 }
 
 #[test]
@@ -575,6 +595,95 @@ fn restored_wrapped_views_preserve_manual_scroll_and_reveal_a_followed_cursor() 
         rendered_text(&buffer.render_wrapped(3, 4, 2, true, "")),
         "efgh\nijkl"
     );
+}
+
+#[test]
+fn line_jumps_wait_for_layout_and_center_even_visible_targets() {
+    let mut buffer = TextBuffer::new(&"x\n".repeat(12));
+    buffer.jump_to_line(1, 4);
+    buffer.layout_text_view(1, 8, 0);
+    assert_eq!(buffer.render(1, 8, 5, true).cursor, Some((0, 2)));
+
+    buffer.jump_to_line(1, 6);
+    let visible = buffer.render(1, 8, 5, true);
+    assert_eq!(visible.scroll, 4);
+    assert_eq!(visible.cursor, Some((0, 2)));
+    assert_eq!(buffer.render(1, 8, 7, true).cursor, Some((0, 2)));
+
+    buffer.execute(1, TextCommand::GotoFileEnd).unwrap();
+    assert_eq!(buffer.render(1, 8, 5, true).cursor, Some((0, 2)));
+}
+
+#[test]
+fn scrolling_after_a_jump_to_eof_can_reduce_but_not_increase_blank_space() {
+    for (source, wrapped) in [
+        ("aa\nbb\ncc\ndd\nee\nff\ngg\nhh\ni", false),
+        ("aabbccddeeffgghhi", true),
+    ] {
+        let mut buffer = TextBuffer::new(source);
+        buffer.jump_to_position(1, buffer.rope().len_chars() - 1);
+        let render = |buffer: &mut TextBuffer| {
+            if wrapped {
+                buffer.render_wrapped(1, 2, 5, true, "")
+            } else {
+                buffer.render(1, 2, 5, true)
+            }
+        };
+        assert_eq!(render(&mut buffer).cursor, Some((0, 2)));
+
+        for (delta, expected) in [
+            (1, "gg\nhh\ni"),
+            (-1, "ff\ngg\nhh\ni"),
+            (1, "ff\ngg\nhh\ni"),
+            (-5, "aa\nbb\ncc\ndd\nee"),
+            (10, "ee\nff\ngg\nhh\ni"),
+        ] {
+            buffer.scroll_view(1, 0, delta);
+            let frame = render(&mut buffer);
+            assert_eq!(
+                rendered_text(&frame),
+                expected,
+                "wrapped={wrapped}, delta={delta}"
+            );
+        }
+    }
+}
+
+#[test]
+fn moving_or_scrolling_before_layout_cancels_jump_centering() {
+    let mut buffer = TextBuffer::new(&"x\n".repeat(20));
+    buffer.render(1, 8, 5, true);
+    buffer.jump_to_line(1, 10);
+    buffer.execute(1, TextCommand::MoveDown).unwrap();
+    let moved = buffer.render(1, 8, 5, true);
+    assert_eq!(moved.scroll, 7);
+    assert_eq!(moved.cursor, Some((0, 4)));
+
+    buffer.jump_to_line(1, 18);
+    buffer.scroll_view(1, 0, 1);
+    assert!(!buffer.view(1).jump_pending());
+    let scrolled = buffer.render(1, 8, 5, true);
+    assert_eq!(scrolled.scroll, 8);
+    assert_eq!(scrolled.cursor, None);
+}
+
+#[test]
+fn search_centers_on_submit_and_repeat_but_only_follows_the_preview() {
+    let mut buffer = TextBuffer::new(&format!("{}x\n{}x", "a\n".repeat(8), "b\n".repeat(8)));
+    buffer.render(1, 8, 5, true);
+    buffer.execute(1, TextCommand::SearchForward).unwrap();
+    buffer
+        .preview_prompt(1, TextPromptKind::SearchForward, "x")
+        .unwrap();
+    assert_eq!(buffer.render(1, 8, 5, true).cursor, Some((0, 4)));
+    buffer
+        .submit_prompt(1, TextPromptKind::SearchForward, "x")
+        .unwrap();
+    assert_eq!(buffer.render(1, 8, 5, true).cursor, Some((0, 2)));
+    buffer.execute(1, TextCommand::SearchNext).unwrap();
+    let repeated = buffer.render(1, 8, 5, true);
+    assert_eq!(repeated.scroll, 15);
+    assert_eq!(repeated.cursor, Some((0, 2)));
 }
 
 #[test]

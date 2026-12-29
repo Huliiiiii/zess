@@ -814,7 +814,7 @@ impl Session {
                 .get_mut(&buffer_id)
                 .and_then(Buffer::text)
                 .expect("opening a workspace file provides a text buffer")
-                .select_at(origin, position, false);
+                .jump_to_position(origin, position);
         }
         Ok(())
     }

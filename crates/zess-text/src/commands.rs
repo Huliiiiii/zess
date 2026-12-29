@@ -15,12 +15,11 @@ use helix_core::{
 use helix_stdx::rope::RopeSliceExt;
 use zess_plugin::CommandCount;
 use zess_protocol::ProjectHistoryDirection;
-use zess_ui::ScrollMode;
 
 use super::{
     ClipboardRead, InsertEvent, InsertPlayback, InsertRecording, InsertReplay, PendingInput,
-    SyntaxObject, TextBuffer, TextCommand, TextEffect, TextInput, TextMode, TextPromptKind,
-    document,
+    ScrollIntent, SyntaxObject, TextBuffer, TextCommand, TextEffect, TextInput, TextMode,
+    TextPromptKind, document,
     language::{LanguageAttachment, SYNTAX_UNAVAILABLE},
 };
 
@@ -215,7 +214,7 @@ impl TextBuffer {
         self.views
             .get_mut(&id)
             .unwrap()
-            .jump_to(selection.ensure_invariants(slice))
+            .select_if_changed(selection.ensure_invariants(slice), ScrollIntent::Jump)
     }
 
     fn select_lines_above(&mut self, id: u64, count: usize) {
@@ -338,7 +337,7 @@ impl TextBuffer {
             });
         match selection {
             Ok(selection) => {
-                view.selection = selection;
+                view.select_if_changed(selection, ScrollIntent::Jump);
                 None
             }
             Err(error) => Some(format!("{error:#}")),
@@ -850,6 +849,9 @@ impl TextBuffer {
                 let previous = self.views[&id].selection.clone();
                 self.repeat_search(id, command, selected_register, count)?;
                 effect.jumped = previous != self.views[&id].selection;
+                if effect.jumped {
+                    self.reveal_jump(id);
+                }
             }
             TextCommand::CollapseSelection => {
                 let slice = self.rope.slice(..);
@@ -956,7 +958,7 @@ impl TextBuffer {
                 TextCommand::GotoWord | TextCommand::SelectRegex | TextCommand::SplitRegex
             )
         {
-            self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::FollowSelection;
+            self.views.get_mut(&id).unwrap().scroll_intent = ScrollIntent::Follow;
         }
 
         let old_version = self.version;
@@ -1345,7 +1347,7 @@ impl TextBuffer {
                     if let Some(excerpts) = &view.editable_excerpts {
                         excerpts.check_selection(self.rope.slice(..), &selection)?;
                     }
-                    effect.jumped = view.jump_to(selection);
+                    effect.jumped = view.select_if_changed(selection, ScrollIntent::Jump);
                 }
             } else if index * 26 < words.len() {
                 self.views.get_mut(&id).unwrap().pending = PendingInput::GotoWord {
@@ -1361,7 +1363,7 @@ impl TextBuffer {
             && !self.readonly
             && let Some(ch) = character
         {
-            self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::FollowSelection;
+            self.views.get_mut(&id).unwrap().scroll_intent = ScrollIntent::Follow;
             if ch == '}' && self.is_rust() {
                 self.insert_closing_brace(id)?;
             } else {

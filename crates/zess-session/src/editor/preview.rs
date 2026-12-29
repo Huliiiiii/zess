@@ -119,7 +119,7 @@ impl Session {
             .get_mut(&buffer)
             .and_then(Buffer::text)
             .unwrap()
-            .goto_line(child, line);
+            .jump_to_line(child, line);
         self.remember_text();
         Ok(())
     }
@@ -758,7 +758,7 @@ impl Session {
             .get_mut(&buffer)
             .and_then(Buffer::text)
             .unwrap()
-            .goto_line(source, line);
+            .jump_to_line(source, line);
         self.remember_text();
         Ok(())
     }
@@ -1258,7 +1258,7 @@ impl Session {
                         let id = self.client_state.focus;
                         let buffer = self.client_state.views[&id].location.buffer;
                         if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
-                            text.goto_line(id, pending.line);
+                            text.jump_to_line(id, pending.line);
                         }
                     })
             }

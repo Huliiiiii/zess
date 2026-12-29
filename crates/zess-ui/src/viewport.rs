@@ -48,6 +48,26 @@ impl HalfPageScroll {
     }
 }
 
+/// Cursor row when revealing a jump target spanning `rows` display rows.
+/// A target taller than the viewport starts near the top, keeping the cursor visible.
+pub fn jump_cursor_offset(height: usize, rows: usize, before_cursor: usize) -> usize {
+    let context = if rows <= height {
+        (height - rows) / 2
+    } else {
+        scroll_margin(height, 2)
+    };
+    (context + before_cursor).min(height.saturating_sub(1))
+}
+
+/// Scroll by display rows without adding blank space below the last row.
+/// A jump may already have left the viewport past the last full page.
+pub fn scroll_by_rows(scroll: usize, delta: isize, rows: usize, height: usize) -> usize {
+    let last_full_page = rows.saturating_sub(height.max(1));
+    scroll
+        .saturating_add_signed(delta)
+        .min(scroll.max(last_full_page))
+}
+
 /// Keeps the cursor within the viewport margins after a requested scroll.
 pub fn scroll_with_margin(scroll: usize, row: usize, height: usize, scrolloff: usize) -> usize {
     let height = height.max(1);
