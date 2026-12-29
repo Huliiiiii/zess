@@ -397,7 +397,7 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
     assert_eq!(workbench.pages.scope(), Some("review"));
     assert_eq!(
         frame.status,
-        format!("{purpose}  [v] Confirm  [n]/[Esc] Cancel")
+        format!("{purpose}  [v] Confirm  [Esc] Cancel")
     );
     assert!(frame.cursor.is_none());
     assert!(workbench.paste("no", &state).unwrap().is_empty());
@@ -421,7 +421,7 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
     );
     let frame = workbench.render(&state, 40, 12).unwrap();
     assert!(output(&frame).ends_with(&expected));
-    assert_eq!(frame.status, "[v] Confirm  [n]/[Esc] Cancel");
+    assert_eq!(frame.status, "[v] Confirm  [Esc] Cancel");
 }
 
 #[test]

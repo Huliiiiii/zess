@@ -1337,7 +1337,7 @@ fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
         let frame = workbench.render(&state, 100, 12).unwrap();
         assert_eq!(
             frame.status,
-            format!("{purpose}  [Enter] Confirm  [n]/[Esc] Cancel")
+            format!("{purpose}  [Enter] Confirm  [Esc] Cancel")
         );
         if key == "Enter" {
             workbench.focus_git_sidebar(false);

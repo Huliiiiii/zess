@@ -56,7 +56,6 @@ impl ConfirmationKeys {
             !cancel.is_empty(),
             "confirmation requires a key for prompt.cancel"
         );
-        cancel.sort_by_key(|key| key == "Esc");
         Ok(Self { confirm, cancel })
     }
 

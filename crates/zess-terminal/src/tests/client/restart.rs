@@ -295,7 +295,7 @@ fn changing_the_restart_confirmation_key_keeps_escape_available_during_sync() {
     let notice = detach.render_restart_notice(&mut frame, &editor).unwrap();
     assert_eq!(
         notice.message,
-        "Restart this session?  [y] Confirm  [n]/[Esc] Cancel  Resets open documents, layout and undo history."
+        "Restart this session?  [y] Confirm  [Esc] Cancel  Resets open documents, layout and undo history."
     );
 
     let press = |code| ReceivedInput::Key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -352,7 +352,7 @@ fn session_restart_shows_the_reset_warning_and_both_choices_on_narrow_and_wide_t
             "Restart this session?",
             "Resets open documents, layout and undo history.",
             "[Enter] Confirm",
-            "[n]/[Esc] Cancel",
+            "[Esc] Cancel",
         ] {
             assert!(visible.contains(text), "{width}x{height}: {visible:?}");
         }

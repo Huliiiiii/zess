@@ -523,7 +523,6 @@ fn session_menu_registry() -> Registry<()> {
         registry.binding(scope, mode, &[key], command);
     }
     registry.binding("confirmation", "prompt", &["Enter"], "prompt.submit");
-    registry.binding("confirmation", "prompt", &["n"], "prompt.cancel");
     registry.binding("confirmation", "prompt", &["Esc"], "prompt.cancel");
     registry.register_command(
         "quit",

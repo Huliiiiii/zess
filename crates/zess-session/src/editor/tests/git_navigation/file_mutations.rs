@@ -128,16 +128,18 @@ fn discard_confirmation_can_be_cancelled_before_restoring_the_staged_copy() {
     settle(&mut session);
     let source = session.client_state.focus;
     let prompt = "Discard file changes (restore from index): \"note.txt\"";
-    for cancel in ["Esc", "n"] {
-        session.dispatch(source, "discard", Value::Null).unwrap();
-        assert_eq!(prompt_text(&mut session), prompt);
-        session.input("y");
-        assert_eq!(prompt_text(&mut session), prompt);
-        session.input(cancel);
-        assert!(session.snapshot().prompt.is_none());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
-        assert_eq!(git(&fixture, &["show", ":note.txt"]), "index");
-    }
+    session.dispatch(source, "discard", Value::Null).unwrap();
+    assert_eq!(prompt_text(&mut session), prompt);
+    session.input("y");
+    assert_eq!(prompt_text(&mut session), prompt);
+    session.input("n");
+    assert_eq!(prompt_text(&mut session), prompt);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
+    assert_eq!(git(&fixture, &["show", ":note.txt"]), "index");
+    session.input("Esc");
+    assert!(session.snapshot().prompt.is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
+    assert_eq!(git(&fixture, &["show", ":note.txt"]), "index");
     session.dispatch(source, "discard", Value::Null).unwrap();
     session.input("Enter");
     settle(&mut session);

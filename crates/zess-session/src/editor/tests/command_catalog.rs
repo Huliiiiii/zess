@@ -15,10 +15,7 @@ fn invalid_confirmation_reload_preserves_the_configured_keys_and_hints() {
     let defaults = bindings(&session);
     assert_eq!(
         defaults.choices(),
-        [
-            ("[Enter]".into(), "Confirm"),
-            ("[n]/[Esc]".into(), "Cancel")
-        ]
+        [("[Enter]".into(), "Confirm"), ("[Esc]".into(), "Cancel")]
     );
     assert_eq!(defaults.action("y"), None);
 

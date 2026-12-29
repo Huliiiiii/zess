@@ -302,7 +302,6 @@ configure
     "p" "help.pin"
   keys confirmation prompt
     "Enter" "prompt.submit"
-    "n" "prompt.cancel"
     "Esc" "prompt.cancel"
   keys minibuffer prompt
     "Enter" "prompt.submit"

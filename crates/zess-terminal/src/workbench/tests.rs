@@ -25,7 +25,6 @@ pub(super) fn confirmation_registry(confirm: &str) -> zess_plugin::Registry<()> 
     }
     registry.binding("global", "prompt", &["Enter"], "prompt.submit");
     registry.binding("confirmation", "prompt", &[confirm], "prompt.submit");
-    registry.binding("confirmation", "prompt", &["n"], "prompt.cancel");
     registry.binding("confirmation", "prompt", &["Esc"], "prompt.cancel");
     registry
 }

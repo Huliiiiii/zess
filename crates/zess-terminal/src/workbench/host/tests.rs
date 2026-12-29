@@ -203,15 +203,13 @@ fn a_session_confirmation_uses_its_own_keys_and_targets_the_prompt_owner() {
     let mut workbench = Workbench::default();
     workbench.set_catalog(confirmation_registry("v").binding_catalog());
     let frame = workbench.render(&state, 80, 12).unwrap();
-    assert_eq!(
-        frame.status,
-        "Discard changes?  [v] Confirm  [n]/[Esc] Cancel"
-    );
+    assert_eq!(frame.status, "Discard changes?  [v] Confirm  [Esc] Cancel");
     assert!(frame.cursor.is_none());
     assert!(workbench.key("Enter", &state, 80).unwrap().is_empty());
     assert!(workbench.key("y", &state, 80).unwrap().is_empty());
     assert!(workbench.paste("v", &state).unwrap().is_empty());
-    for (key, expected) in [("v", "prompt.submit"), ("n", "prompt.cancel")] {
+    assert!(workbench.key("n", &state, 80).unwrap().is_empty());
+    for (key, expected) in [("v", "prompt.submit"), ("Esc", "prompt.cancel")] {
         assert!(matches!(
             workbench.key(key, &state, 80).unwrap().as_slice(),
             [Effect::Command(CommandAction::Request {
