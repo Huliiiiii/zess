@@ -619,6 +619,8 @@ fn toggling_a_cross_file_selection_chooses_the_direction_for_each_file() {
         mouse(&mut workbench, &state, &frame, kind, "indexed");
     }
     let effects = command(&mut workbench, &state, "diff.apply-selection");
+    assert_eq!(workbench.key_context(&state).mode, ModeId::NORMAL);
+    assert!(!workbench.git_has_selection(&state));
     let requests = workbench.documents.requests();
     let [
         DocumentRequest::Stage {
@@ -704,7 +706,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
     ] {
         let (x, y) = hit(&frame, line);
         assert_eq!(span_at(&frame, x + 1, y).style, word);
-        assert_eq!(span_at(&frame, x + 5, y).style, body);
+        assert_eq!(span_at(&frame, x + 5, y).style, format!("{body}.shared"));
         assert_eq!(span_at(&frame, x - 1, y).base_style.as_deref(), Some(body));
     }
     assert!(

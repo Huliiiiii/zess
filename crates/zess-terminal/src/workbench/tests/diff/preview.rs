@@ -120,6 +120,9 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
         GitWorktreeUpdate::Delta(counted.delta_from(&added).unwrap()),
     );
 
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(hit(&frame, "+7  -0").1, hit(&frame, "new.txt").1);
+
     comparison_reads(&workbench);
     let mut same_status = counted.clone();
     same_status.scan = zess_git::GitStatusRevision::next();
@@ -280,28 +283,28 @@ fn split_diff_shares_rows_between_a_rewritten_condition_and_its_body() {
         let [read] = comparison_reads(&workbench).try_into().unwrap();
         publish_project_file(&mut workbench, &state, &read, 7, old, new);
         let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "Item(v)", 16);
-        let (_, condition) = hit(&frame, "&& let");
+        let (text, condition) = hit(&frame, "&& let");
         let (_, body) = hit(&frame, "accept(v)");
         let row = |y: u16| fixtures::row_text(&frame.rows[usize::from(y)]);
         assert!(row(condition).contains("item else"));
         assert_eq!(row(body).matches("accept(v)").count(), 2);
         let divider = u16::try_from(row(condition).rsplit_once('│').unwrap().0.width()).unwrap();
-        for y in [condition, condition + 1, body] {
+        for y in condition..=body {
             assert_diff_background(&frame, divider - 1, y, "diff.deleted");
             assert_diff_background(&frame, frame.width - 1, y, "diff.added");
         }
         assert_eq!(body - condition, 4);
         assert!(row(condition + 1).contains("return Err(second)"));
         assert!(row(condition + 1).contains('{'));
-        for y in condition + 2..body {
-            let (left, right) = if new == before {
-                ("diff.filler", "diff.added")
-            } else {
-                ("diff.deleted", "diff.filler")
-            };
-            assert_diff_background(&frame, divider - 1, y, left);
-            assert_diff_background(&frame, frame.width - 1, y, right);
-        }
+        let role = if new == before {
+            "diff.deleted"
+        } else {
+            "diff.added"
+        };
+        let marker = assert_diff_gutter(&frame, text, condition, role);
+        // The short side has a marker, a gap, a single digit and a space.
+        assert_eq!(span_at(&frame, text - 4, condition + 2), marker);
+        assert_diff_background(&frame, text - 1, condition + 2, role);
     }
 }
 
@@ -351,12 +354,19 @@ fn project_diff_wraps_both_columns_without_moving_the_following_line_or_edit_tar
 }
 
 #[test]
-fn project_diff_wrap_indicators_keep_the_line_background_next_to_changed_words() {
+fn project_diff_wraps_keep_the_hunk_background_on_indicators_and_interior_padding() {
     let (mut workbench, mut state) = open_project_diff_for(&["note.txt"]);
     state.styles = diff_styles();
     let [read] = comparison_reads(&workbench).try_into().unwrap();
-    let before = format!("let value = {} + suffix;\n", "x".repeat(60));
-    let after = format!("let value = {} + suffix;\n", "y".repeat(60));
+    let before = format!(
+        "let value = {} + suffix;\nshort\nold ending\n",
+        "x".repeat(60)
+    );
+    let after = format!(
+        "let value = {} + suffix;\n{}\nnew ending\n",
+        "y".repeat(60),
+        "z".repeat(60)
+    );
     publish_project_file(&mut workbench, &state, &read, 7, &before, &after);
     let frame = project_frame_with_deletion(&mut workbench, &state, "let value");
     let (left, y) = hit(&frame, "↪ ");
@@ -366,6 +376,12 @@ fn project_diff_wrap_indicators_keep_the_line_background_next_to_changed_words()
     assert_diff_background(&frame, left + 2, y, "diff.deleted.word");
     assert_diff_background(&frame, right, y, "diff.added");
     assert_diff_background(&frame, right + 2, y, "diff.added.word");
+    let (x, short) = hit(&frame, "short");
+    let (_, end) = hit(&frame, "old ending");
+    assert!(end > short + 1);
+    for gap in short + 1..end {
+        assert_diff_background(&frame, x, gap, "diff.deleted");
+    }
 }
 
 #[test]
@@ -385,7 +401,7 @@ fn split_diff_keeps_the_hunk_background_on_realigned_blank_lines() {
     let (left, first) = hit(&frame, "before");
     let (right, _) = hit(&frame, "after");
     // The first "same" is inserted. The second is context between two hunks.
-    assert_diff_background(&frame, left, first + 1, "diff.filler");
+    assert_diff_background(&frame, left, first + 1, "diff.deleted");
     assert_diff_background(&frame, right, first + 1, "diff.added");
     let blank = first + 2;
     let row = fixtures::row_text(&frame.rows[usize::from(blank)]);
@@ -609,7 +625,15 @@ fn project_diff_highlights_only_inserted_words_on_a_replaced_line() {
     command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion(&mut workbench, &state, "column: Ident,");
     assert_solid_diff_line(&frame, "column: Ident,", frame.width, "diff.deleted");
+    let (old, deleted) = hit(&frame, "column: Ident,");
     let (x, y) = hit(&frame, "&'a");
+    for (column, row, role) in [
+        (old + 1, deleted, "diff.deleted.shared"),
+        (x + 4, y, "diff.added.shared"),
+    ] {
+        let span = span_at(&frame, column, row);
+        assert_eq!(span.base_style.as_deref().unwrap_or(&span.style), role);
+    }
     for column in x..x + 3 {
         assert_diff_background(&frame, column, y, "diff.added.word");
     }
@@ -723,6 +747,24 @@ fn a_binary_diff_has_no_text_selection_or_source_jump() {
         [Effect::Error(error)] if error.message == "this diff has no selected source line"
     ));
     assert!(workbench.pages.take_requests().is_empty());
+}
+
+#[test]
+fn split_patch_colors_only_the_gaps_between_changes_in_the_same_block() {
+    let (mut workbench, mut state) = browser();
+    state.styles = diff_styles();
+    let raw = "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1,5 +1,2 @@\n-first(old)\n-aaaa\n-bbbb\n-last(old)\n-cccc\n+first(new)\n+last(new)\n";
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", raw)]),
+        true,
+    );
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    let (x, first) = hit(&frame, "first(new)");
+    assert_diff_background(&frame, x, first + 1, "diff.added");
+    assert_diff_background(&frame, x - 1, first + 1, "diff.added");
+    assert_diff_background(&frame, x, first + 4, "diff.filler");
 }
 
 #[test]

@@ -8,7 +8,7 @@ mod commands;
 mod excerpts;
 mod history;
 mod jumps;
-pub(super) use jumps::{JumpLocation, JumpRestore};
+pub(super) use jumps::JumpLocation;
 pub(super) mod manager;
 mod placement;
 mod save;

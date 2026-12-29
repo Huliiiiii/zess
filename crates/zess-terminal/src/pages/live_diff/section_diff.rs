@@ -16,12 +16,12 @@ pub(super) struct SectionDiff {
     pub split: Vec<AlignedChange>,
     pub split_deletions: Vec<AlignedChange>,
     // Each key is the original line, shared by the split and unified projections.
-    pub indentation: BTreeMap<usize, IndentationChange>,
-    pub removed: Vec<Range<usize>>,
-    pub added: Vec<Range<usize>>,
+    indentation: BTreeMap<usize, IndentationChange>,
+    removed: words::WordChanges,
+    added: words::WordChanges,
 }
 
-pub(super) struct IndentationChange {
+struct IndentationChange {
     removed: Range<usize>,
     added: Range<usize>,
     highlight_shift: usize,
@@ -100,15 +100,20 @@ impl SectionDiff {
     pub(super) fn inline_change(
         &self,
         replacement: Option<usize>,
+        line: usize,
         change: ChangedLine,
     ) -> InlineChange<'_> {
-        match (
-            replacement.and_then(|line| self.indentation.get(&line)),
-            change,
-        ) {
-            (Some(pair), _) => InlineChange::Indentation(pair.highlight(change)),
-            (None, ChangedLine::Deleted) => InlineChange::Words(&self.removed),
-            (None, ChangedLine::Added) => InlineChange::Words(&self.added),
+        if let Some(pair) = replacement.and_then(|line| self.indentation.get(&line)) {
+            return InlineChange::Indentation(pair.highlight(change));
+        }
+        let edits = match change {
+            ChangedLine::Deleted => &self.removed,
+            ChangedLine::Added => &self.added,
+        };
+        if edits.matched_lines.binary_search(&line).is_ok() {
+            InlineChange::Replacement(&edits.ranges)
+        } else {
+            InlineChange::Words(&[])
         }
     }
 
@@ -217,19 +222,20 @@ impl SectionDiff {
                 &source(original, &(first.original.start..last.original.end)),
                 &source(current, &(first.modified.start..last.modified.end)),
             );
-            for (ranges, start, output) in [
-                (
-                    removed,
-                    original.line_to_char(first.original.start),
-                    &mut result.removed,
-                ),
-                (
-                    added,
-                    current.line_to_char(first.modified.start),
-                    &mut result.added,
-                ),
+            for (changes, text, line, output) in [
+                (removed, original, first.original.start, &mut result.removed),
+                (added, current, first.modified.start, &mut result.added),
             ] {
-                output.extend(ranges.into_iter().map(|r| start + r.start..start + r.end));
+                let start = text.line_to_char(line);
+                output
+                    .matched_lines
+                    .extend(changes.matched_lines.into_iter().map(|i| line + i));
+                output.ranges.extend(
+                    changes
+                        .ranges
+                        .into_iter()
+                        .map(|r| start + r.start..start + r.end),
+                );
             }
         }
         let mut split = Vec::with_capacity(projected.len());

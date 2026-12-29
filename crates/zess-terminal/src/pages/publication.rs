@@ -554,9 +554,15 @@ impl Pages {
         } else {
             ListPublication::default()
         };
+        let was_focused = page.preview_focused();
         let (requests, retry_preview) =
             self.apply_publication_requests(&mut update, show_preview, settled_empty_file_rows);
         if self.subscription() == Some(update.subscription_id) {
+            if !self.inactive
+                && let Some(page) = self.stack.last_mut()
+            {
+                page.preview_focus_changed(was_focused);
+            }
             if self
                 .stack
                 .last()

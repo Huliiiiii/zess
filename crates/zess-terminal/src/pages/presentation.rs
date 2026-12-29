@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use zess_plugin::{
-    DiffSelectionCommand, PreviewArea, PreviewContent, PreviewLayout, PreviewPane, StatusConfig,
-    StatusContent, StatusContext,
+    DiffSelectionCommand, Direction, PreviewArea, PreviewContent, PreviewLayout, PreviewPane,
+    StatusConfig, StatusContent, StatusContext,
 };
 use zess_protocol::workspace_view::pages::PreviewPosition;
 use zess_text::diff::Diff;
@@ -30,6 +30,68 @@ use super::{
 };
 use crate::presentation::{gutter_width, header_style, line_number_text};
 use crate::statusline::{LoadingScope, Statuslines, Target, loading_text};
+use crate::workbench::JumpRestore;
+
+pub(crate) fn preview_scroll_direction(name: &str) -> Option<Direction> {
+    match name {
+        "preview.move-left" => Some(Direction::Left),
+        "preview.move-right" => Some(Direction::Right),
+        "preview.move-up" => Some(Direction::Up),
+        "preview.move-down" => Some(Direction::Down),
+        _ => None,
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct HistoryPreviewJump {
+    path: String,
+    content: HistoryContent,
+}
+
+impl HistoryPreviewJump {
+    pub(super) const fn is_diff(&self) -> bool {
+        matches!(self.content, HistoryContent::Diff { .. })
+    }
+}
+
+#[derive(PartialEq)]
+enum HistoryContent {
+    Diff {
+        commit: String,
+        patch: Option<patch::PatchJump>,
+        selection: zess_text::diff::Selection,
+    },
+    Items {
+        primary: SummaryRow,
+        anchor: SummaryRow,
+        selecting: bool,
+    },
+}
+
+#[derive(PartialEq)]
+enum SummaryRow {
+    File(String),
+    // Counts and warnings have no file identity.
+    Other(usize),
+}
+
+impl SummaryRow {
+    fn capture(rows: &[DisplayRow], index: usize) -> Option<Self> {
+        let id = &rows.get(index)?.id;
+        if id.is_empty() {
+            Some(Self::Other(index))
+        } else {
+            Some(Self::File(id.clone()))
+        }
+    }
+
+    fn resolve(&self, rows: &[DisplayRow]) -> Option<usize> {
+        match self {
+            Self::File(id) => rows.iter().position(|row| row.id == *id),
+            Self::Other(index) => rows.get(*index)?.id.is_empty().then_some(*index),
+        }
+    }
+}
 
 const STALE_GIT_PREVIEW_GRACE: Duration = Duration::from_millis(200);
 
@@ -361,7 +423,20 @@ impl Pane {
         {
             buffer.scroll_view(PREVIEW_VIEW, horizontal, vertical);
         }
-        self.viewport.scroll = self.viewport.scroll.saturating_add_signed(vertical);
+        self.viewport.scroll = match &self.content {
+            Content::Diff(diff)
+                if self.interactive
+                    && let Some(text) = &diff.text =>
+            {
+                zess_ui::scroll_by_rows(
+                    self.viewport.scroll,
+                    vertical,
+                    text.display_len(),
+                    self.viewport.height,
+                )
+            }
+            _ => self.viewport.scroll.saturating_add_signed(vertical),
+        };
         self.viewport.horizontal_scroll = self
             .viewport
             .horizontal_scroll
@@ -728,7 +803,7 @@ impl Previews {
         let Some(text) = &mut preview.text else {
             return false;
         };
-        if !text.focus_side(&preview.diff, side) {
+        if !text.focus_side(side) {
             return false;
         }
         preview.selection = preview.patch_selection_at_cursor();
@@ -850,24 +925,29 @@ impl Previews {
 
     pub(super) fn text_command(
         &mut self,
-        name: &str,
+        command: TextCommand,
         count: usize,
         registers: zess_text::Registers,
     ) -> Option<anyhow::Result<TextEffect>> {
-        let command = TextCommand::parse(name)?;
-        let diff_text = self.kind() == Some("diff-text");
-        let (text, view) = self.text_view()?;
-        if diff_text {
-            text.set_registers(registers);
+        if !self.has_interactive_focus() {
+            return None;
         }
+        let pane = self.panes.get_mut(self.active)?;
+        let text = pane.content.text_buffer()?;
         if count > 1 {
             for digit in count.to_string().bytes() {
-                text.push_command_count(view, digit - b'0');
+                text.push_command_count(PREVIEW_VIEW, digit - b'0');
             }
         }
-        let result = text.execute(view, command);
-        self.retain_patch_selection();
-        Some(result)
+        match &mut pane.content {
+            Content::Diff(diff) => Some(diff.text.as_mut()?.execute(
+                command,
+                pane.viewport.height,
+                registers,
+            )),
+            Content::Text { buffer, .. } => Some(buffer.execute(PREVIEW_VIEW, command)),
+            Content::Rows { .. } => None,
+        }
     }
 
     pub(super) fn text_input(&mut self, key: &str) -> Option<anyhow::Result<TextEffect>> {
@@ -880,6 +960,116 @@ impl Previews {
     pub(super) fn paste(&mut self, text: &str) -> Option<anyhow::Result<TextEffect>> {
         let (buffer, view) = self.text_view()?;
         Some(buffer.paste_text(view, text))
+    }
+
+    pub(super) fn history_preview_jump(&self) -> Option<Box<HistoryPreviewJump>> {
+        let pane = self.panes.get(self.active)?;
+        let content = match &pane.content {
+            Content::Diff(diff) => {
+                let zess_git::DiffSource::Commit { commit } = diff.diff.source.as_ref()? else {
+                    return None;
+                };
+                HistoryContent::Diff {
+                    commit: commit.clone(),
+                    patch: diff.text.as_ref().map(|text| text.jump(&diff.diff)),
+                    selection: diff.patch_selection_at_cursor(),
+                }
+            }
+            Content::Rows {
+                rows,
+                items: Some(items),
+                ..
+            } => HistoryContent::Items {
+                primary: SummaryRow::capture(rows, items.primary)?,
+                anchor: SummaryRow::capture(rows, items.anchor)?,
+                selecting: items.selecting,
+            },
+            _ => return None,
+        };
+        Some(Box::new(HistoryPreviewJump {
+            path: pane.path.clone(),
+            content,
+        }))
+    }
+
+    pub(super) fn restore_history_preview(
+        &mut self,
+        position: &PreviewPosition,
+        jump: &HistoryPreviewJump,
+    ) -> JumpRestore {
+        if !matches!(self.publication, PreviewPublication::Ready) {
+            return JumpRestore::Waiting;
+        }
+        // A finished summary with no file IDs means the file list failed or was
+        // empty. A normal summary can still precede the requested diff.
+        if let HistoryContent::Diff { commit, .. } = &jump.content
+            && self.panes.iter().any(|pane| {
+                !pane.loading
+                    && pane.path == *commit
+                    && matches!(&pane.content, Content::Rows { rows, items: Some(_), .. }
+                    if rows.iter().all(|row| row.id.is_empty()))
+            })
+        {
+            return JumpRestore::Unavailable;
+        }
+        let Some(pane) = self.panes.iter_mut().find(|pane| {
+            pane.id == position.slot && pane.path == jump.path && pane.interactive && !pane.loading
+        }) else {
+            return JumpRestore::Waiting;
+        };
+        match (&jump.content, &mut pane.content) {
+            (
+                HistoryContent::Diff {
+                    commit,
+                    patch,
+                    selection,
+                },
+                Content::Diff(diff),
+            ) => {
+                if !matches!(&diff.diff.source, Some(zess_git::DiffSource::Commit { commit: published }) if published == commit)
+                {
+                    return JumpRestore::Waiting;
+                }
+                if let Some(patch) = patch {
+                    let Some(text) = &mut diff.text else {
+                        return JumpRestore::Unavailable;
+                    };
+                    if !text.restore_jump(&diff.diff, patch) {
+                        return JumpRestore::Unavailable;
+                    }
+                    diff.follow_selection = true;
+                }
+                diff.selection.clone_from(selection);
+            }
+            (
+                HistoryContent::Items {
+                    primary,
+                    anchor,
+                    selecting,
+                },
+                Content::Rows {
+                    rows,
+                    items: Some(items),
+                    ..
+                },
+            ) => {
+                let (Some(primary), Some(anchor)) = (primary.resolve(rows), anchor.resolve(rows))
+                else {
+                    return JumpRestore::Unavailable;
+                };
+                *items = Items {
+                    primary,
+                    anchor,
+                    selecting: *selecting,
+                };
+            }
+            _ => return JumpRestore::Unavailable,
+        }
+        if self.restore(position) {
+            JumpRestore::Restored
+        } else {
+            JumpRestore::Unavailable
+        }
     }
 
     pub(super) fn snapshot(&self) -> Option<PreviewPosition> {
@@ -1191,15 +1381,14 @@ impl Previews {
         match name {
             "preview.focus" => self.focus(),
             "preview.return" => self.leave(),
-            "preview.move-left" | "preview.move-right" | "preview.move-up"
-            | "preview.move-down" => {
+            _ if let Some(direction) = preview_scroll_direction(name) => {
                 let step =
                     isize::try_from(count).expect("the preview count is clamped to isize::MAX");
-                let (horizontal, vertical) = match name {
-                    "preview.move-left" => (-step, 0),
-                    "preview.move-right" => (step, 0),
-                    "preview.move-up" => (0, -step),
-                    _ => (0, step),
+                let (horizontal, vertical) = match direction {
+                    Direction::Left => (-step, 0),
+                    Direction::Right => (step, 0),
+                    Direction::Up => (0, -step),
+                    Direction::Down => (0, step),
                 };
                 if let Some(pane) = self.panes.get_mut(self.active) {
                     pane.scroll(horizontal, vertical);

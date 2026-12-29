@@ -2,8 +2,9 @@ use super::*;
 use crate::multi_buffer::render_lines;
 use zess_plugin::ProjectDiffFoldCommand;
 use zess_protocol::workspace_view::SectionPosition;
-use zess_ui::SELECTION_STYLE;
 
+#[cfg(test)]
+mod tests;
 mod wrap;
 
 #[derive(Clone, Copy)]
@@ -15,75 +16,104 @@ pub(super) struct SectionRow {
     continuation: bool,
     padding: Option<(SectionSource, usize)>,
     hunk: Option<usize>,
+    pub(super) interior_gap: bool,
 }
 
 impl SectionRow {
-    pub(super) fn at(changes: &[AlignedChange], row: usize, layout: Layout) -> Self {
+    fn at(changes: &[AlignedChange], row: usize, layout: Layout) -> Self {
+        Self::project(changes, &[], row, layout)
+    }
+
+    pub(super) fn project(
+        changes: &[AlignedChange],
+        hunks: &[AlignedChange],
+        row: usize,
+        layout: Layout,
+    ) -> Self {
         let next = changes.partition_point(|change| match layout {
             Layout::Unified => change.display.end <= row,
             Layout::Split => change.split.end <= row,
         });
-        let replacement_start = changes
-            .get(next)
-            .filter(|change| {
-                section_diff::is_replacement(&change.lines)
-                    && match layout {
-                        Layout::Unified => change.display.contains(&row),
-                        Layout::Split => change.split.contains(&row),
-                    }
-            })
+        let aligned = changes.get(next).filter(|change| match layout {
+            Layout::Unified => change.display.contains(&row),
+            Layout::Split => change.split.contains(&row),
+        });
+        let replacement_start = aligned
+            .filter(|change| section_diff::is_replacement(&change.lines))
             .map(|change| change.lines.original.start);
-        if matches!(layout, Layout::Unified) {
-            let unified = UnifiedRow::at(changes, row);
-            return Self {
-                replacement_start,
-                continuation: false,
-                padding: None,
-                hunk: None,
-                original: unified.original(),
-                current: unified.current(),
-                changed: !matches!(
+        let (original, current, changed) = match (layout, aligned) {
+            (Layout::Unified, _) => {
+                let unified = UnifiedRow::at(changes, row);
+                let changed = !matches!(
                     unified,
                     UnifiedRow::Current {
                         original: Some(_),
                         ..
                     }
-                ),
-            };
-        }
-        if let Some(change) = changes.get(next)
-            && change.split.contains(&row)
-        {
-            let offset = row - change.split.start;
-            return Self {
-                replacement_start,
-                continuation: false,
-                padding: None,
-                hunk: None,
-                original: change.lines.original.clone().nth(offset),
-                current: change.lines.modified.clone().nth(offset),
-                changed: true,
-            };
-        }
-        let (original, current, end) = next.checked_sub(1).map_or((0, 0, 0), |i| {
-            let change = &changes[i];
-            (
-                change.lines.original.end,
-                change.lines.modified.end,
-                change.split.end,
-            )
-        });
-        let offset = row - end;
+                );
+                (unified.original(), unified.current(), changed)
+            }
+            (Layout::Split, Some(change)) => {
+                let offset = row - change.split.start;
+                (
+                    change.lines.original.clone().nth(offset),
+                    change.lines.modified.clone().nth(offset),
+                    true,
+                )
+            }
+            (Layout::Split, None) => {
+                let (original, current, end) = next.checked_sub(1).map_or((0, 0, 0), |i| {
+                    let change = &changes[i];
+                    (
+                        change.lines.original.end,
+                        change.lines.modified.end,
+                        change.split.end,
+                    )
+                });
+                let offset = row - end;
+                (Some(original + offset), Some(current + offset), false)
+            }
+        };
+
+        // A pair can look unchanged after realignment and still belong to the original hunk.
+        let hunk = match (original, current) {
+            (Some(line), _) => section_hunk_index(hunks, SectionSource::Baseline, line),
+            (None, Some(line)) => section_hunk_index(hunks, SectionSource::Current, line),
+            (None, None) => None,
+        };
+        // A missing side has consumed all its lines in this aligned run. Its end
+        // is the insertion point between the two surrounding source lines.
+        let interior_gap = match (layout, aligned, hunk) {
+            (Layout::Split, Some(run), Some(index)) => {
+                let block = &hunks[index].lines;
+                let inside = |at, lines: &Range<usize>| lines.start < at && at < lines.end;
+                original.is_none() && inside(run.lines.original.end, &block.original)
+                    || current.is_none() && inside(run.lines.modified.end, &block.modified)
+            }
+            _ => false,
+        };
         Self {
             replacement_start,
             continuation: false,
             padding: None,
-            hunk: None,
-            original: Some(original + offset),
-            current: Some(current + offset),
-            changed: false,
+            hunk,
+            interior_gap,
+            original,
+            current,
+            changed,
         }
     }
+}
+
+fn section_hunk_index(
+    hunks: &[AlignedChange],
+    source: SectionSource,
+    line: usize,
+) -> Option<usize> {
+    let index =
+        hunks.partition_point(|change| source.comparison_ranges(&change.lines).0.end <= line);
+    let (lines, _) = source.comparison_ranges(&hunks.get(index)?.lines);
+    lines.contains(&line).then_some(index)
 }
 
 #[derive(Clone)]
@@ -480,29 +510,28 @@ impl SectionViewport {
 
     fn project_rows(self, editor: &Editor, current_lines: usize) -> Vec<Result<SectionRow, usize>> {
         let changes = editor.section_changes(self.layout);
+        let hunks = if editor.has_comparison() {
+            &editor.published.changes[..]
+        } else {
+            &[]
+        };
         let wrapping = editor.wrapping(self.layout);
         self.display_rows()
             .map(|display_row| {
                 let raw = editor.section_raw_row(self.layout, display_row)?;
-                let mut row = SectionRow::at(changes, raw, self.layout);
+                let mut row = SectionRow::project(changes, hunks, raw, self.layout);
                 row.original = row
                     .original
                     .filter(|&line| line < editor.published.index.line_count());
                 row.current = row.current.filter(|&line| line < current_lines);
-                // Realigning a replacement can pair identical lines inside a hunk.
-                // Use the source ranges for color, keeping the paired row for selection.
-                if editor.has_comparison() {
-                    let (source, line) = if let Some(line) = row.original {
-                        (SectionSource::Baseline, line)
-                    } else if let Some(line) = row.current {
-                        (SectionSource::Current, line)
-                    } else {
-                        return Ok(row);
-                    };
-                    row.hunk = editor.section_hunk_index(source, line);
-                }
                 if let Some(wrap) = wrapping {
                     wrap.project(display_row, &mut row);
+                    // Padding starts after the shorter side's last fragment. Keep its
+                    // tint only if another source line follows it in this hunk.
+                    if let (Some((side, line)), Some(index)) = (row.padding, row.hunk) {
+                        let (lines, _) = side.comparison_ranges(&hunks[index].lines);
+                        row.interior_gap = line + 1 < lines.end;
+                    }
                 }
                 Ok(row)
             })
@@ -641,12 +670,6 @@ fn context_selection(
         }
     }
     mapped
-}
-
-fn selects_fold(text: &TextBuffer, selection: &Range<usize>, lines: Range<usize>) -> bool {
-    let start = text.line_to_char(lines.start);
-    let end = text.line_to_char(lines.end);
-    start.max(selection.start) < end.min(selection.end)
 }
 
 enum StagedComparison {
@@ -944,16 +967,6 @@ impl Editor {
         self.has_comparison() && !self.awaiting_geometry(documents)
     }
 
-    fn section_mode<'a>(&'a self, documents: &'a Documents) -> &'a str {
-        if self.focus.is_baseline() {
-            self.published.index.view(BASELINE_VIEW).mode()
-        } else {
-            documents
-                .mode(self.pane.buffer_id, self.pane.view_id)
-                .unwrap_or("normal")
-        }
-    }
-
     fn section_changes(&self, layout: Layout) -> &[AlignedChange] {
         if self.has_comparison() {
             self.projected_changes(layout)
@@ -967,6 +980,23 @@ impl Editor {
             .wrapping
             .as_deref()
             .filter(|wrap| wrap.layout() == layout)
+    }
+
+    pub(crate) fn scroll_section_columns(
+        &mut self,
+        documents: &mut Documents,
+        layout: Layout,
+        delta: isize,
+    ) -> bool {
+        if self.wrapping(layout).is_some() {
+            return false;
+        }
+        let DisplaySources { index, current, .. } =
+            self.published.display_sources(self.pane, documents);
+        let old_moved = index.scroll_projected_columns(BASELINE_VIEW, delta);
+        let current_moved =
+            current.is_some_and(|text| text.scroll_projected_columns(self.pane.view_id, delta));
+        old_moved || current_moved
     }
 
     pub(crate) fn section_len(&self, documents: &Documents, layout: Layout) -> usize {
@@ -1142,22 +1172,13 @@ impl Editor {
             .map_or(line, |wrap| wrap.screen_row(line))
     }
 
-    fn section_hunk_index(&self, source: SectionSource, line: usize) -> Option<usize> {
-        let index = self
-            .published
-            .changes
-            .partition_point(|change| source.comparison_ranges(&change.lines).0.end <= line);
-        let (lines, _) = source.comparison_ranges(&self.published.changes.get(index)?.lines);
-        lines.contains(&line).then_some(index)
-    }
-
     pub(crate) fn section_hunk_rows(
         &self,
         documents: &Documents,
         layout: Layout,
     ) -> Option<Range<usize>> {
         let (source, line) = self.cursor_source_line(documents).ok()?;
-        let index = self.section_hunk_index(source, line)?;
+        let index = section_hunk_index(&self.published.changes, source, line)?;
         let hunk = &self.published.changes[index].lines;
         let (lines, other) = source.comparison_ranges(hunk);
 
@@ -1435,91 +1456,6 @@ impl Editor {
         (SectionSource::Baseline, original)
     }
 
-    pub(crate) fn section_motion(
-        &self,
-        documents: &Documents,
-        layout: Layout,
-        down: bool,
-        count: usize,
-    ) -> Option<(SectionSource, usize)> {
-        if !self.section_geometry_available(documents) {
-            return None;
-        }
-        let changes = self.motion_changes(documents, layout);
-        let row = display_row(
-            changes,
-            self.section_source_cursor(documents),
-            self.focus.is_baseline(),
-        );
-        let lines = if self.is_worktree_deleted() {
-            self.published.index.line_count()
-        } else {
-            documents.line_count(self.pane.buffer_id)?
-                + changes
-                    .last()
-                    .map_or(0, |change| change.display.end - change.lines.modified.end)
-        };
-        let distance = self
-            .section_folds
-            .distance(row, count, lines, down, |fold| {
-                let start = match layout {
-                    Layout::Unified => fold.unified_start,
-                    Layout::Split => display_row(changes, fold.modified_start, false),
-                };
-                start..start + fold.original.len()
-            });
-        if distance == 0 {
-            return None;
-        }
-        let raw = if down { row + distance } else { row - distance };
-        if self.is_worktree_deleted() {
-            return Some((SectionSource::Baseline, raw));
-        }
-        Some(match UnifiedRow::at(changes, raw) {
-            UnifiedRow::Current { line, .. } => (SectionSource::Current, line),
-            UnifiedRow::Removed(line) => (SectionSource::Baseline, line),
-        })
-    }
-
-    pub(crate) fn at_section_edge(&self, documents: &Documents, down: bool) -> bool {
-        self.section_mode(documents) == "normal" && self.at_section_source_edge(documents, down)
-    }
-
-    pub(crate) fn at_section_source_edge(&self, documents: &Documents, down: bool) -> bool {
-        let (row, text) = if self.focus.is_baseline() {
-            let view = self.published.index.view(BASELINE_VIEW);
-            (view.cursor().0, &self.published.index)
-        } else {
-            let pane = self.pane;
-            let Some((row, _)) = documents.position(pane.buffer_id, pane.view_id) else {
-                return false;
-            };
-            let Some(text) = documents.text(pane.buffer_id) else {
-                return false;
-            };
-            (row, text)
-        };
-        let mut lines = text.line_count();
-        // Helix's vertical selection cannot extend into an empty final line.
-        if down
-            && lines > 1
-            && self.section_mode(documents) == "select"
-            && text.rope().line(lines - 1).len_chars() == 0
-        {
-            lines -= 1;
-        }
-
-        if self.section_geometry_available(documents) {
-            self.section_folds
-                .source_distance(self.focus.is_baseline(), row, 1, lines, down)
-                == 0
-        } else if down {
-            row + 1 >= lines
-        } else {
-            row == 0
-        }
-    }
-
     pub(crate) fn move_across_folds(
         &mut self,
         documents: &mut Documents,
@@ -1735,7 +1671,94 @@ impl Editor {
         }
     }
 
-    pub(crate) fn selection_crosses_sources(
+    pub(crate) fn visible_characters<'a>(
+        &'a self,
+        text: &'a TextBuffer,
+        source: SectionSource,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = Range<usize>> + 'a {
+        let mut start = range.start;
+        self.section_folds
+            .folds
+            .iter()
+            .filter(|fold| !fold.open)
+            .map(move |fold| fold.source_lines(source == SectionSource::Baseline))
+            .map(|lines| text.line_to_char(lines.start)..text.line_to_char(lines.end))
+            .chain(std::iter::once(range.end..range.end))
+            .filter_map(move |hidden| {
+                let visible = start..hidden.start.min(range.end);
+                start = start.max(hidden.end);
+                (!visible.is_empty()).then_some(visible)
+            })
+    }
+
+    /// Adjacent source lines in display order. Closed folds and file headers
+    /// separate runs, so a motion or regular expression cannot read across them.
+    pub(crate) fn visible_runs(
+        &self,
+        documents: &Documents,
+        layout: Layout,
+        side: Option<SectionSource>,
+        from_marker: Option<zess_ui::ScrollDirection>,
+    ) -> Vec<(SectionSource, Range<usize>)> {
+        let mut runs = Vec::new();
+        let source = if self.is_worktree_deleted() || side == Some(SectionSource::Baseline) {
+            SectionSource::Baseline
+        } else {
+            SectionSource::Current
+        };
+        let Some(text) = self.section_source(documents, source) else {
+            return runs;
+        };
+        let mut first = 0;
+        let mut changes = self.motion_changes(documents, layout).iter().peekable();
+        let mut push = |lines: Range<usize>| {
+            let mut cursor = lines.start;
+            if source == SectionSource::Current {
+                while let Some(change) = changes.next_if(|change| {
+                    change.lines.modified.start < lines.end || lines.end == text.line_count()
+                }) {
+                    let old = change.lines.original.clone();
+                    if old.is_empty() {
+                        continue;
+                    }
+                    let insertion = change.lines.modified.start.min(lines.end);
+                    if cursor < insertion {
+                        runs.push((source, cursor..insertion));
+                    }
+                    runs.push((SectionSource::Baseline, old));
+                    cursor = insertion;
+                }
+            }
+            if cursor < lines.end {
+                runs.push((source, cursor..lines.end));
+            }
+        };
+        for fold in self.section_folds.folds.iter().filter(|fold| !fold.open) {
+            let hidden = fold.source_lines(source == SectionSource::Baseline);
+            push(first..hidden.start);
+            first = hidden.end;
+        }
+        push(first..text.line_count());
+        if let Some(direction) = from_marker
+            && let Some(index) = self.section_folds.cursor_fold(
+                self.focus.is_baseline(),
+                self.section_source_cursor(documents),
+            )
+        {
+            let fold = &self.section_folds.folds[index];
+            runs.retain(|(source, lines)| {
+                let hidden = fold.source_lines(*source == SectionSource::Baseline);
+                match direction {
+                    zess_ui::ScrollDirection::Up => lines.end <= hidden.start,
+                    zess_ui::ScrollDirection::Down => lines.start >= hidden.end,
+                }
+            });
+        }
+        runs
+    }
+
+    pub(crate) fn selection_crosses_gap(
         &self,
         documents: &Documents,
         layout: Layout,
@@ -1749,6 +1772,23 @@ impl Editor {
         let text = self
             .section_source(documents, source)
             .expect("the selection belongs to a loaded source");
+        let start = text.rope().char_to_line(first.min(second));
+        let end = text.rope().char_to_line(first.max(second));
+        let baseline = source == SectionSource::Baseline;
+        let next = self
+            .section_folds
+            .folds
+            .partition_point(|fold| fold.source_lines(baseline).end <= start);
+        if self.section_folds.folds[next..]
+            .iter()
+            .take_while(|fold| fold.source_lines(baseline).start <= end)
+            .any(|fold| !fold.open)
+        {
+            return true;
+        }
+        if layout == Layout::Split && baseline {
+            return false;
+        }
         if source == SectionSource::Baseline {
             return self
                 .unified_boundary(documents, layout, source, first, false)
@@ -1757,8 +1797,6 @@ impl Editor {
                     .unified_boundary(documents, layout, source, second, false)
                     .0;
         }
-        let start = text.rope().char_to_line(first.min(second));
-        let end = text.rope().char_to_line(first.max(second));
         let changes = self.motion_changes(documents, layout);
         let next = changes.partition_point(|change| change.lines.modified.start <= start);
         changes[next..]
@@ -2045,23 +2083,6 @@ impl Editor {
         });
     }
 
-    pub(crate) fn cross_line_break(
-        &mut self,
-        documents: &mut Documents,
-        source: SectionSource,
-        line: usize,
-        forward: bool,
-    ) {
-        self.move_section_cursor(documents, source, |text, view| {
-            let offset = if forward {
-                text.line_to_char(line)
-            } else {
-                text.previous_grapheme_boundary(text.line_to_char(line + 1))
-            };
-            text.select_at(view, offset, false);
-        });
-    }
-
     pub(crate) fn goto_vertical_point(
         &mut self,
         documents: &mut Documents,
@@ -2074,7 +2095,7 @@ impl Editor {
         });
     }
 
-    fn move_section_cursor(
+    pub(crate) fn move_section_cursor(
         &mut self,
         documents: &mut Documents,
         source: SectionSource,
@@ -2329,30 +2350,10 @@ impl Editor {
             let y = viewport.screen_y(offset);
             let row = match row {
                 Ok(row) => row,
-                Err(index) => {
-                    let mut marker = FrameRow {
+                Err(_) => {
+                    let marker = FrameRow {
                         spans: vec![span("+", "linenr")],
                     };
-                    let selected = match selection {
-                        Some(SectionSelection::Source { source, range }) => Some((*source, range)),
-                        Some(SectionSelection::Unified { current, .. }) => current
-                            .as_ref()
-                            .map(|range| (SectionSource::Current, range)),
-                        None => None,
-                    };
-                    if let Some((source, selection)) = selected {
-                        let fold = &self.section_folds.folds[index];
-                        let text = self
-                            .section_source(documents, source)
-                            .expect("a project selection has source text");
-                        if selects_fold(
-                            text,
-                            selection,
-                            fold.source_lines(source == SectionSource::Baseline),
-                        ) {
-                            marker.spans[0].style = SELECTION_STYLE.into();
-                        }
-                    }
                     put_row(frame, PreviewArea { y, ..viewport.body }, marker);
                     self.baseline_hit.positions.push(None);
                     self.worktree.positions.push(None);
@@ -2395,16 +2396,22 @@ impl Editor {
             ] {
                 let Some(line) = line else {
                     if split && (row.original.is_some() || row.current.is_some()) {
+                        let interior = row.interior_gap;
+                        let style = interior.then(|| change.with_marker(marker));
                         output.spans.push(crate::presentation::diff_filler(
                             viewport.filler_char,
-                            width,
+                            if interior { width - gutter } else { width },
+                            style,
                         ));
+                        if interior {
+                            prepend_gutter(output, None, gutter, Some(change), marker);
+                        }
                     }
                     continue;
                 };
                 let number = (!row.continuation).then_some(line);
                 if comparison_ready && let (Some(diff), Some(hit)) = (diff, hit) {
-                    let ranges = diff.inline_change(row.replacement_start, change);
+                    let ranges = diff.inline_change(row.replacement_start, line, change);
                     change.with_marker(marker).paint_ranges(
                         &mut output.spans,
                         width - gutter,

@@ -40,7 +40,7 @@ impl TextCommand {
         }
     }
 
-    const fn requires_write(self) -> bool {
+    pub const fn requires_write(self) -> bool {
         matches!(
             self,
             Self::Insert

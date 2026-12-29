@@ -60,7 +60,7 @@ mod quote;
 mod result_loading;
 mod review;
 mod stack;
-use stack::{JumpLocation, JumpRestore};
+use stack::JumpLocation;
 mod surface;
 mod workspace_search;
 use presentation::DocumentHits;
@@ -74,6 +74,12 @@ mod tests;
 pub(super) struct CodeActionQuery {
     pub(super) source: LanguageSource,
     pub(super) range: zess_protocol::TextRange,
+}
+
+pub(crate) enum JumpRestore {
+    Restored,
+    Unavailable,
+    Waiting,
 }
 
 pub(super) enum Effect {
@@ -2190,7 +2196,7 @@ impl Workbench {
                             navigation: Navigation::Push { focus: true, .. }
                         }
                 ) {
-                    self.focus_git_sidebar(false);
+                    return self.open_focused_page(&request, None);
                 }
                 if matches!(
                     request,
@@ -2333,6 +2339,7 @@ impl Workbench {
         }
         self.request_git_worktree_recovery();
         self.sync_stack_pages()?;
+        self.record_preview_jump();
         self.finish_stack_save(state, effects)?;
         self.reconcile_filter_prompt();
         Ok(())
@@ -2433,12 +2440,22 @@ impl Workbench {
         };
         let mut effects = Vec::new();
         let mut applied = false;
+        let mut source_item = source_item;
         for navigation in navigation {
-            if matches!(navigation, Navigation::Push { focus: true, .. }) {
-                if let Some(view) = self.background_page(subscription_id) {
+            if let Navigation::Push { focus, .. } = &navigation {
+                if *focus && let Some(view) = self.background_page(subscription_id) {
                     self.focus_pane(view);
                 }
-                self.focus_git_sidebar(false);
+                if self.pages.subscription() == Some(subscription_id)
+                    && (*focus || !self.git_sidebar_focused())
+                {
+                    self.open_focused_page(
+                        &HostRequest::Navigate { navigation },
+                        source_item.take(),
+                    )?;
+                    applied = true;
+                    continue;
+                }
             }
             if matches!(navigation, Navigation::Back)
                 && let Some(view) = self
@@ -2605,6 +2622,9 @@ impl Workbench {
             Some(view) => self.other_pages.get_mut(&view).unwrap().apply(update),
             None => self.pages.apply(update),
         };
+        if self.pages.subscription() == Some(subscription_id) {
+            self.resume_history_jump(state)?;
+        }
         let git_changed = self.apply_git_worktree_changes(&publication.git_worktree_changes);
         if searching_diff && self.pages.diff_search_kind().is_none() {
             self.prompt = None;
@@ -3078,16 +3098,24 @@ impl Workbench {
             return Ok(true);
         }
         let count = std::mem::take(&mut self.page_count).value().unwrap_or(1);
-        if let Some(result) = self
-            .pages
-            .text_command(name, count, self.documents.registers())
-        {
-            self.text_effect(
-                TextTarget::Preview(self.pages.subscription().unwrap()),
-                result?,
-                effects,
-            );
-            return Ok(true);
+        if let Some(command) = TextCommand::parse(name) {
+            let origin = if command.starts_jump() && self.pages.is_git_history() {
+                self.jump_location()
+            } else {
+                None
+            };
+            if let Some(result) =
+                self.pages
+                    .text_command(command, count, self.documents.registers())
+            {
+                self.finish_text_input(
+                    TextTarget::Preview(self.pages.subscription().unwrap()),
+                    result?,
+                    origin,
+                    effects,
+                );
+                return Ok(true);
+            }
         }
         if (matches!(name, "q" | "q!" | "quit" | "quit!")
             || name == "data.escape" && self.pages.escape_closes_page())

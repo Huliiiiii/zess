@@ -110,16 +110,6 @@ impl AlignedChange {
     }
 }
 
-// A tall unified replacement can put the cursor after a screenful of deletions.
-pub(crate) fn hunk_cursor_offset(height: usize, rows: usize, before_cursor: usize) -> usize {
-    let context = if rows <= height {
-        (height - rows) / 2
-    } else {
-        zess_ui::scroll_margin(height, 2)
-    };
-    (context + before_cursor).min(height.saturating_sub(1))
-}
-
 pub(crate) fn hunk_source(change: &LineChange, prefer_baseline: bool) -> SectionSource {
     if change.modified.is_empty() || prefer_baseline && !change.original.is_empty() {
         SectionSource::Baseline
@@ -599,6 +589,10 @@ impl ComparisonLines {
         let edge = selection_end(text, pane.view_id).map(|line| (SectionSource::Current, line));
         if let Some(change) = next_stage_hunk(&changes, edge, last) {
             select_patch_hunk(pane, change.modified.start.min(last), documents);
+            documents
+                .text_mut(pane.buffer_id)
+                .expect("the selected hunk belongs to the loaded document")
+                .reveal_jump(pane.view_id);
         }
     }
 
@@ -628,6 +622,7 @@ impl ComparisonLines {
             });
             if let Some(line) = destination_hunk(rows, motion, count) {
                 select_hunk_line(text, pane.view_id, line);
+                text.reveal_jump(pane.view_id);
             }
             Ok(TextEffect::default())
         })?;
@@ -719,6 +714,7 @@ fn display_row(changes: &[AlignedChange], line: usize, baseline: bool) -> usize 
 #[derive(Default)]
 struct UnifiedViewport {
     scroll: usize,
+    line_count: usize,
     top_line: Option<SourcePosition>,
     rows: Vec<Option<UnifiedRow>>,
 }
@@ -734,7 +730,7 @@ impl UnifiedViewport {
         reveal: Option<Range<usize>>,
     ) {
         let cursor_row = display_row(changes, view.cursor().0, baseline);
-        let line_count = current_lines
+        self.line_count = current_lines
             + changes
                 .last()
                 .map_or(0, |change| change.display.end - change.lines.modified.end);
@@ -748,11 +744,13 @@ impl UnifiedViewport {
             };
             self.scroll = display_row(changes, line.min(lines.saturating_sub(1)), baseline);
         }
-        if let Some(rows) = reveal
-            && (rows.start < self.scroll || rows.end > self.scroll + height)
-        {
-            let offset =
-                hunk_cursor_offset(height, rows.len(), cursor_row.saturating_sub(rows.start));
+        let reveal = reveal.or_else(|| view.jump_pending().then_some(cursor_row..cursor_row + 1));
+        if let Some(rows) = reveal {
+            let offset = zess_ui::jump_cursor_offset(
+                height,
+                rows.len(),
+                cursor_row.saturating_sub(rows.start),
+            );
             self.scroll = cursor_row.saturating_sub(offset);
             self.top_line = None;
         }
@@ -764,9 +762,10 @@ impl UnifiedViewport {
                 self.scroll = cursor_row + 1 - height.max(1);
                 self.top_line = None;
             }
+        } else {
+            self.scroll = self.scroll.min(self.line_count.saturating_sub(1));
         }
-        self.scroll = self.scroll.min(line_count.saturating_sub(height.max(1)));
-        self.rows = (self.scroll..(self.scroll + height).min(line_count))
+        self.rows = (self.scroll..(self.scroll + height).min(self.line_count))
             .map(|row| Some(UnifiedRow::at(changes, row)))
             .collect();
         if self.top_line.is_none()
@@ -1300,21 +1299,16 @@ impl Editor {
         self.focus
     }
 
-    pub(crate) fn scroll_mode(&self, documents: &Documents) -> ScrollMode {
+    pub(crate) fn active_view<'a>(
+        &'a self,
+        documents: &'a Documents,
+    ) -> Option<&'a zess_text::TextView> {
         if let Some(text) = self.active_baseline() {
-            text.view(BASELINE_VIEW).scroll_mode()
-        } else if documents
-            .position(self.pane.buffer_id, self.pane.view_id)
-            .is_some()
-        {
-            documents
-                .text(self.pane.buffer_id)
-                .unwrap()
-                .view(self.pane.view_id)
-                .scroll_mode()
-        } else {
-            ScrollMode::FollowSelection
+            return Some(text.view(BASELINE_VIEW));
         }
+        let DocumentPane { buffer_id, view_id } = self.pane;
+        documents.position(buffer_id, view_id)?;
+        Some(documents.text(buffer_id)?.view(view_id))
     }
 
     pub(crate) fn set_scroll_mode(&mut self, documents: &mut Documents, mode: ScrollMode) {
@@ -2056,7 +2050,10 @@ impl Editor {
         Ok(())
     }
 
-    fn take_hunk_reveal(&mut self, documents: &Documents) -> Option<&AlignedChange> {
+    fn take_hunk_reveal(&mut self, documents: &Documents, height: usize) -> Option<&AlignedChange> {
+        if height == 0 {
+            return None;
+        }
         let Some(HunkNavigation::Reveal(source, line)) = self.navigation else {
             return None;
         };
@@ -2073,24 +2070,16 @@ impl Editor {
     }
 
     fn reveal_split_hunk(&mut self, documents: &mut Documents, height: usize) {
-        let scroll = self.split_scroll;
         let baseline = self.focus.is_baseline();
-        let Some(change) = self.take_hunk_reveal(documents) else {
+        let Some(change) = self.take_hunk_reveal(documents, height) else {
             return;
         };
-        let visible = |lines: &Range<usize>, top: usize| {
-            lines.is_empty() || (top <= lines.start && lines.end <= top + height)
+        let offset = zess_ui::jump_cursor_offset(height, change.split.len(), 0);
+        self.split_scroll = SplitScroll {
+            baseline: change.lines.original.start.saturating_sub(offset),
+            current: change.lines.modified.start.saturating_sub(offset),
+            aligned_on_hunk: true,
         };
-        if !visible(&change.lines.original, scroll.baseline)
-            || !visible(&change.lines.modified, scroll.current)
-        {
-            let offset = hunk_cursor_offset(height, change.split.len(), 0);
-            self.split_scroll = SplitScroll {
-                baseline: change.lines.original.start.saturating_sub(offset),
-                current: change.lines.modified.start.saturating_sub(offset),
-                aligned_on_hunk: true,
-            };
-        }
         if baseline {
             self.published
                 .index
@@ -2141,8 +2130,9 @@ impl Editor {
     ) {
         let pane = self.pane;
         let heading = header(&self.target.path, area.width);
+        let height = area.height.saturating_sub(1);
         let reveal = self
-            .take_hunk_reveal(documents)
+            .take_hunk_reveal(documents, height)
             .map(|change| change.display.clone());
         let geometry_available = self.has_comparison();
         let staged_marker = self.staged_marker();
@@ -2164,7 +2154,6 @@ impl Editor {
         };
         let current_lines = document.line_count();
         let baseline_lines = original_text.line_count();
-        let height = area.height.saturating_sub(1);
         let gutter = gutter_width(baseline_lines.max(current_lines), area.width);
         let width = area.width - gutter;
         let baseline_view = original_text.view(BASELINE_VIEW);
@@ -2539,7 +2528,12 @@ impl Editor {
             if scrolling {
                 self.baseline_hit.dragging = false;
                 self.worktree.dragging = false;
-                viewport.scroll = viewport.scroll.saturating_add_signed(delta);
+                viewport.scroll = zess_ui::scroll_by_rows(
+                    viewport.scroll,
+                    delta,
+                    viewport.line_count,
+                    area.height.saturating_sub(self.worktree.header_rows),
+                );
                 viewport.top_line = None;
                 self.set_scroll_mode(documents, ScrollMode::UserControlled);
                 return Ok(true);

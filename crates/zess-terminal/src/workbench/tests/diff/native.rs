@@ -149,6 +149,51 @@ fn history(file: FileDiff) -> PreviewContent {
     }
 }
 
+#[test]
+fn history_centers_the_visible_hunk_and_keeps_its_position_when_scrolling_down_at_eof() {
+    let (mut workbench, state) = browser();
+    let raw = "@@ -1,7 +1,13 @@\n+first\n a\n b\n c\n d\n e\n f\n g\n+start\n+two\n+middle\n+four\n+end\n";
+    publish(&mut workbench, &state, history(file("note.txt", raw)), true);
+    let before = workbench.render(&state, 160, 16).unwrap();
+    assert_eq!(hit(&before, "start").1, 9);
+
+    assert!(workbench.pages.command("git.goto_next_hunk", 1));
+    // The 13-row body starts below the preview header.
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    assert_eq!(hit(&frame, "middle").1, 7);
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    assert_eq!(hit(&frame, "middle").1, 7);
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "middle",
+    );
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    assert_eq!(hit(&frame, "middle").1, 7);
+}
+
+#[test]
+fn history_centers_search_matches_on_submit_and_repeat_but_keeps_the_preview_in_place() {
+    let (mut workbench, state) = browser();
+    modal_diff_bindings(&mut workbench);
+    let raw = "@@ -1,8 +1,11 @@\n+first\n a\n b\n c\n d\n e\n f\n g\n h\n+match one\n+match two\n";
+    publish(&mut workbench, &state, history(file("note.txt", raw)), true);
+    workbench.render(&state, 160, 16).unwrap();
+    command(&mut workbench, &state, "diff.search-forward");
+    workbench.paste("match", &state).unwrap();
+    let preview = workbench.render(&state, 160, 16).unwrap();
+    assert_eq!(hit(&preview, "match one").1, 10);
+
+    workbench.key("Enter", &state, 160).unwrap();
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    assert_eq!(hit(&frame, "match one").1, 7);
+    command(&mut workbench, &state, "diff.search-next");
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    assert_eq!(hit(&frame, "match two").1, 7);
+}
+
 fn source_event(workbench: &Workbench) -> ResourceEvent {
     workbench
         .pages
@@ -165,6 +210,151 @@ fn source_event(workbench: &Workbench) -> ResourceEvent {
             _ => None,
         })
         .expect("opening a diff source should issue a resource event")
+}
+
+#[test]
+fn history_keeps_each_file_and_revision_in_its_own_source_document() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let mut renamed = file(
+        "new.py",
+        "@@ -7 +12 @@\n-old_name\n+new_name\n@@ -21 +26 @@\n-old_tail\n+new_tail\n",
+    );
+    renamed.target.original_path = Some("old.rs".into());
+    let diff = GitDiff {
+        source: DiffSource::Commit {
+            commit: "a".repeat(40),
+        },
+        files: vec![file("first.rs", "@@ -1 +1 @@\n-before\n+after\n"), renamed],
+        commit_parent: Some("b".repeat(40)),
+    };
+    publish(
+        &mut workbench,
+        &state,
+        PreviewContent::GitDiff { diff },
+        true,
+    );
+    let frame = workbench.render(&state, 160, 18).unwrap();
+    for (marker, language, content) in [
+        ("after", "rust", "after"),
+        ("old_tail", "rust", "old_name\nold_tail"),
+        ("new_tail", "python", "new_name\nnew_tail"),
+    ] {
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            mouse(&mut workbench, &state, &frame, kind, marker);
+        }
+        let (buffer, _) = workbench.pages.preview_text().unwrap();
+        assert!(buffer.readonly());
+        assert_eq!(buffer.language_id(), Some(language));
+        assert_eq!(buffer.text(), content);
+    }
+    assert_eq!(
+        workbench.review_quote(&state).unwrap(),
+        ReviewQuote {
+            source: ReviewSource::Commit {
+                path: "new.py".into(),
+                commit: "a".repeat(40)
+            },
+            start_line: 26,
+            end_line: 26,
+            code: "new_tail\n".into(),
+        }
+    );
+    for key in ["g", "space"] {
+        workbench.key(key, &state, frame.width).unwrap();
+    }
+    assert!(
+        matches!(source_event(&workbench), ResourceEvent::CommitSource {
+        commit, path, line: 25, fullscreen: true,
+    } if commit == "a".repeat(40) && path == "new.py")
+    );
+}
+
+#[test]
+fn history_selection_crosses_file_headers_on_the_same_side_only() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let diff = GitDiff {
+        source: DiffSource::Commit {
+            commit: "a".repeat(40),
+        },
+        files: vec![
+            file("first.rs", "@@ -1 +1 @@\n-before\n+after\n"),
+            file("removed.rs", "@@ -1 +0,0 @@\n-obsolete\n"),
+            file("last.py", "@@ -3 +7 @@\n-old_name\n+new_name\n"),
+        ],
+        commit_parent: Some("b".repeat(40)),
+    };
+    publish(
+        &mut workbench,
+        &state,
+        PreviewContent::GitDiff { diff },
+        true,
+    );
+    let frame = workbench.render(&state, 160, 18).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "after");
+    for key in ["v", "j"] {
+        workbench.key(key, &state, frame.width).unwrap();
+    }
+    assert_eq!(
+        workbench.pages.file_references().unwrap().0.as_deref(),
+        Some("last.py")
+    );
+    assert!(workbench.review_quote(&state).is_err());
+    let copied = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(copied.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { text, .. } if text == "after\nn"
+    )));
+
+    for (kind, marker) in [
+        (MouseKind::Press, "new_name"),
+        (MouseKind::Drag, "after"),
+        (MouseKind::Release, "after"),
+    ] {
+        mouse(&mut workbench, &state, &frame, kind, marker);
+    }
+    workbench.render(&state, 48, 18).unwrap();
+    let copied = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(copied.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { text, .. } if text == "after\nn"
+    )));
+}
+
+#[test]
+fn flipping_a_history_selection_moves_the_cursor_and_preserves_the_yanked_text() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let diff = GitDiff {
+        source: DiffSource::Commit {
+            commit: "a".repeat(40),
+        },
+        files: vec![
+            file("first.rs", "@@ -0,0 +1 @@\n+first line\n"),
+            file("last.py", "@@ -0,0 +1 @@\n+last line\n"),
+        ],
+        commit_parent: Some("b".repeat(40)),
+    };
+    publish(
+        &mut workbench,
+        &state,
+        PreviewContent::GitDiff { diff },
+        true,
+    );
+    let frame = workbench.render(&state, 160, 18).unwrap();
+    command(&mut workbench, &state, "select-all");
+    for (path, column) in [("first.rs", 0), ("last.py", 8)] {
+        command(&mut workbench, &state, "flip-selections");
+        assert_eq!(
+            workbench.pages.file_references().unwrap().0.as_deref(),
+            Some(path)
+        );
+        let (buffer, view) = workbench.pages.preview_text().unwrap();
+        assert_eq!(buffer.view(view).cursor(), (0, column));
+        workbench.key("y", &state, frame.width).unwrap();
+        let mut draft = workbench.documents.draft("");
+        draft.execute_command(1, "paste-before").unwrap();
+        assert_eq!(draft.text(), "first line\nlast line");
+    }
 }
 
 #[test]

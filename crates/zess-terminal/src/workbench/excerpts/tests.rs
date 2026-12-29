@@ -16,7 +16,7 @@ fn navigate(
     count: Option<usize>,
 ) {
     let motion = zess_text::ExcerptMotion::new(command, count, 0).unwrap();
-    page.navigate(docs, motion, command.starts_jump()).unwrap();
+    page.navigate(docs, motion).unwrap();
 }
 
 fn load(documents: &mut Documents, buffer_id: u64, version: u64, value: &str) {

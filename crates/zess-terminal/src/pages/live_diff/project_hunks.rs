@@ -202,6 +202,14 @@ fn covered_hunks<'a>(range: &LineChange, hunks: &'a [StagedHunk]) -> Option<&'a 
 }
 
 impl Editor {
+    pub(crate) fn can_stage_hunk(&self, change: &LineChange) -> bool {
+        if let Some(unstaged) = &self.published.unstaged_changes {
+            !touching(change, unstaged).is_empty()
+        } else {
+            !matches!(self.source, Source::Staged { .. })
+        }
+    }
+
     pub(crate) fn project_selection(
         &self,
         documents: &Documents,
@@ -224,8 +232,12 @@ impl Editor {
                 SectionSource::Baseline => (&self.published.index, &mut original_lines),
                 SectionSource::Current => (current, &mut current_lines),
             };
-            lines.push(
-                text.rope().char_to_line(range.start)..=text.rope().char_to_line(range.end - 1),
+            lines.extend(
+                self.visible_characters(text, source, range.clone())
+                    .map(|visible| {
+                        text.rope().char_to_line(visible.start)
+                            ..=text.rope().char_to_line(visible.end - 1)
+                    }),
             );
         };
         match selection {

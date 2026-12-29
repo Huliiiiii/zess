@@ -91,6 +91,19 @@ fn git_repository_keys_and_hints_are_local_to_the_sidebar_and_project_diff() {
                 context,
                 &prefix,
             );
+            if scope == "git-sidebar" {
+                for (key, command) in [
+                    ("H", "preview.move-left"),
+                    ("J", "preview.move-down"),
+                    ("K", "preview.move-up"),
+                    ("L", "preview.move-right"),
+                ] {
+                    assert!(matches!(
+                        keymap.resolve(&scopes, mode, &[key.into()]),
+                        KeyResolution::Command(actual) if actual == command
+                    ));
+                }
+            }
             let historical = matches!(scope, "git-history" | "git-commit-files");
             if !historical {
                 assert!(matches!(

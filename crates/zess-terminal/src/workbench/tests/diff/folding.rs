@@ -102,15 +102,66 @@ fn counted_vertical_motions_cross_project_diff_folds_without_expanding_them() {
     workbench.key("v", &state, 100).unwrap();
     command(&mut workbench, &state, "count-2");
     workbench.key("Up", &state, 100).unwrap();
-    let selections = workbench
-        .documents
-        .text(pane.buffer_id)
-        .unwrap()
-        .selections(pane.view_id);
-    assert_eq!((selections[0].row, selections[0].column), (4, 1));
-    assert_eq!(selections[0].anchor_row, 18);
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        Some((4, 1))
+    );
     let frame = workbench.render(&state, 100, 12).unwrap();
     assert_fold_marker(&workbench, &frame);
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite {primary: false, text} if text == "ontext 03\ncontext 16\nco"
+    )));
+}
+
+#[test]
+fn words_and_search_follow_visible_project_ranges_until_the_fold_opens() {
+    let (mut workbench, state) = show_folded_project_diff();
+    let pane = workbench.active_pane().unwrap();
+    command(&mut workbench, &state, "count-4");
+    command(&mut workbench, &state, "move-down");
+    command(&mut workbench, &state, "goto-line-end");
+    command(&mut workbench, &state, "count-2");
+    command(&mut workbench, &state, "move-word-end-forward");
+    assert_eq!(
+        workbench
+            .documents
+            .position(pane.buffer_id, pane.view_id)
+            .unwrap()
+            .0,
+        17
+    );
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "context"
+    )));
+    workbench
+        .documents
+        .registers()
+        .set_search_pattern("context (08|18)".into());
+    command(&mut workbench, &state, "search-next");
+    assert_eq!(
+        workbench
+            .documents
+            .position(pane.buffer_id, pane.view_id)
+            .unwrap()
+            .0,
+        19
+    );
+    let folded = workbench.render(&state, 100, 12).unwrap();
+    assert_fold_marker(&workbench, &folded);
+    for key in ["z", "R"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    command(&mut workbench, &state, "search-previous");
+    assert_eq!(
+        workbench
+            .documents
+            .position(pane.buffer_id, pane.view_id)
+            .unwrap()
+            .0,
+        9
+    );
 }
 
 #[test]

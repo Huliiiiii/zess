@@ -90,8 +90,8 @@ impl<'a> TerminalRow<'a> {
             overlay.background.is_some()
         };
         let mut resolved = base.patch(&overlay);
-        if has_line_background && ChangedLineStyle::is_source(span) {
-            self.contrast.borrow_mut().apply(&mut resolved);
+        if has_line_background && let Some(emphasis) = ChangedLineStyle::source_emphasis(span) {
+            self.contrast.borrow_mut().apply(&mut resolved, emphasis);
         }
         resolved
     }

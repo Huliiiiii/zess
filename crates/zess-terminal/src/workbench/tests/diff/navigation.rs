@@ -277,6 +277,57 @@ fn selecting_project_diff_files_keeps_pending_prefetches() {
 }
 
 #[test]
+fn sidebar_scroll_crosses_file_headers_without_changing_the_selected_file() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    let before = workbench.render(&state, 100, 12).unwrap();
+    let beta = hit(&before, "beta live").1;
+    command(&mut workbench, &state, "data.count-3");
+    command(&mut workbench, &state, "preview.move-down");
+    let down = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&down, "beta live").1, beta - 3);
+    assert!(workbench.git_sidebar_focused());
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:alpha.txt")
+    );
+    assert_eq!(project_pane(&workbench).buffer_id, 7);
+
+    command(&mut workbench, &state, "preview.move-up");
+    let up = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&up, "beta live").1, beta - 2);
+}
+
+#[test]
+fn sidebar_scroll_moves_unwrapped_diff_columns_on_both_sides() {
+    let (mut workbench, mut state) = open_project_diff_for(&["long.txt"]);
+    state.text_options = serde_json::json!({"soft-wrap": false});
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let suffix = "x".repeat(100);
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        &format!("012old{suffix}"),
+        &format!("012new{suffix}"),
+    );
+    let before = project_frame_with_deletion(&mut workbench, &state, "012old");
+    let old = hit(&before, "012old");
+    let new = hit(&before, "012new");
+    command(&mut workbench, &state, "data.count-3");
+    command(&mut workbench, &state, "preview.move-right");
+    let right = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&right, "old"), old);
+    assert_eq!(hit(&right, "new"), new);
+
+    command(&mut workbench, &state, "preview.move-left");
+    let left = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&left, "2old"), old);
+    assert_eq!(hit(&left, "2new"), new);
+    assert!(workbench.git_sidebar_focused());
+}
+
+#[test]
 fn scrolling_down_keeps_loaded_rows_visible_until_the_next_diff_arrives() {
     let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt", "gamma.txt"]);
     state.editor_options.scroll_lines = 40;
@@ -470,6 +521,36 @@ fn saving_a_restored_diff_includes_dirty_files_outside_the_prefetch_window() {
         )
         .unwrap();
     assert!(!restored.active_git_project());
+}
+
+#[test]
+fn horizontal_sidebar_scroll_cancels_a_pending_hunk_jump_only_when_columns_move() {
+    for (width, sidebar_focused, selected) in
+        [(100, true, "file:alpha.txt"), (5, false, "file:beta.txt")]
+    {
+        let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+        state.text_options = serde_json::json!({"soft-wrap": false});
+        let [first] = comparison_reads(&workbench).try_into().unwrap();
+        show_project_file(
+            &mut workbench,
+            &state,
+            &first,
+            7,
+            "old a",
+            &"x".repeat(width),
+        );
+        command(&mut workbench, &state, HunkMotion::Last.id());
+        let [next] = comparison_reads(&workbench).try_into().unwrap();
+        assert!(workbench.git_sidebar_focused());
+
+        command(&mut workbench, &state, "preview.move-right");
+        show_project_file(&mut workbench, &state, &next, 8, "old b", "new b");
+        assert_eq!(workbench.git_sidebar_focused(), sidebar_focused);
+        assert_eq!(
+            workbench.git.as_ref().unwrap().pages.primary_item(),
+            Some(selected)
+        );
+    }
 }
 
 #[test]
@@ -1328,6 +1409,61 @@ fn unified_project_diff_moves_across_the_line_break_between_removed_and_added_te
 }
 
 #[test]
+fn opening_a_sidebar_file_centers_its_first_change_and_preserves_the_previous_viewport() {
+    let (mut workbench, state) = open_project_diff_for(&["one.txt", "two.txt"]);
+    let [one] = comparison_reads(&workbench).try_into().unwrap();
+    let lines = numbered_lines("shared", 1..=30);
+    publish_project_file(&mut workbench, &state, &one, 7, "first old", "first new");
+    project_frame_with_deletion(&mut workbench, &state, "first old");
+    let [two] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &two,
+        8,
+        &format!("{lines}second old\n{lines}"),
+        &format!("{lines}second new\n{lines}"),
+    );
+    project_frame_with_deletion(&mut workbench, &state, "second old");
+    command(&mut workbench, &state, "data.move-down");
+    let preview = workbench.render(&state, 100, 12).unwrap();
+    command(&mut workbench, &state, "git.sidebar.open");
+    let entered = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(entered.cursor, Some(hit(&entered, "second new")));
+    assert_eq!(hit(&entered, "second new").1, 4);
+    command(&mut workbench, &state, "jump-backward");
+    let restored = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&restored, "second old"), hit(&preview, "second old"));
+}
+
+#[test]
+fn project_boundaries_and_search_follow_visible_rows_across_files() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, "goto-file-end");
+    let pane = workbench.active_pane().unwrap();
+    assert_eq!(pane.buffer_id, 8);
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        Some((2, 0))
+    );
+    command(&mut workbench, &state, "jump-backward");
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    workbench
+        .documents
+        .registers()
+        .set_search_pattern("beta symbol".into());
+    command(&mut workbench, &state, "search-next");
+    assert_eq!(workbench.active_pane().unwrap(), pane);
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        Some((1, 10))
+    );
+    command(&mut workbench, &state, "goto-file-start");
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+}
+
+#[test]
 fn unified_project_diff_visits_deletions_on_both_sides_of_a_file_boundary() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
     command(&mut workbench, &state, "git.diff.layout.unified");
@@ -1621,27 +1757,22 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
         )
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
+    let frame = loop {
         workbench.poll_git_comparison();
         let frame = workbench.render(&state, 100, 12).unwrap();
-        if frame.rows.iter().any(|row| {
-            row.spans
-                .iter()
-                .map(|span| span.text.as_str())
-                .collect::<String>()
-                .contains("fn duplicate() {}")
-        }) {
-            break;
+        if workbench.documents.position(8, 1) == Some((12, 0)) {
+            break frame;
         }
         assert!(
             std::time::Instant::now() < deadline,
             "hidden symbol was not revealed"
         );
         std::thread::yield_now();
-    }
+    };
     assert!(workbench.active_git_project());
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
-    assert_eq!(workbench.documents.position(8, 1).unwrap().0, 12);
+    assert_eq!(hit(&frame, "fn duplicate() {}").1, 4);
+    assert_eq!(frame.cursor.unwrap().1, 4);
     assert!(workbench.documents.text(8).unwrap().readonly());
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
@@ -1684,23 +1815,50 @@ fn open_file_diff(baseline: &str, current: &str) -> (Workbench, SessionSnapshot,
     (workbench, state, frame)
 }
 
-#[test]
-fn jumping_back_tracks_the_scrolled_top_of_an_added_run_across_edits() {
+fn unified_added_lines(project: bool) -> (Workbench, SessionSnapshot) {
     let current = numbered_lines("added", 1..=85);
     let baseline = "old first\n";
+    let (mut workbench, state) = if project {
+        let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        publish_project_file(&mut workbench, &state, &read, 7, baseline, &current);
+        project_frame_with_deletion(&mut workbench, &state, "old first");
+        command(&mut workbench, &state, "focus-right");
+        (workbench, state)
+    } else {
+        let (workbench, state, _) = open_file_diff(baseline, &current);
+        (workbench, state)
+    };
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    (workbench, state)
+}
+
+#[test]
+fn search_centers_visible_and_offscreen_matches_in_unified_file_and_project_diffs() {
+    // Project headers scroll with the text. A single file keeps its header on row 0.
+    for (project, expected_row) in [(true, 4), (false, 5)] {
+        let (mut workbench, state) = unified_added_lines(project);
+        let before = workbench.render(&state, 100, 12).unwrap();
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            mouse(&mut workbench, &state, &before, kind, "added 03");
+        }
+        for target in ["added 50", "added 53"] {
+            workbench
+                .documents
+                .registers()
+                .set_search_pattern(target.into());
+            command(&mut workbench, &state, "search-next");
+            let frame = workbench.render(&state, 100, 12).unwrap();
+            assert_eq!(hit(&frame, target).1, expected_row, "project = {project}");
+            assert_eq!(frame.cursor.unwrap().1, expected_row, "project = {project}");
+        }
+    }
+}
+
+#[test]
+fn jumping_back_tracks_the_scrolled_top_of_an_added_run_across_edits() {
     for project in [true, false] {
-        let (mut workbench, mut state) = if project {
-            let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
-            let [read] = comparison_reads(&workbench).try_into().unwrap();
-            publish_project_file(&mut workbench, &state, &read, 7, baseline, &current);
-            project_frame_with_deletion(&mut workbench, &state, "old first");
-            command(&mut workbench, &state, "focus-right");
-            (workbench, state)
-        } else {
-            let (workbench, state, _) = open_file_diff(baseline, &current);
-            (workbench, state)
-        };
-        command(&mut workbench, &state, "git.diff.layout.unified");
+        let (mut workbench, mut state) = unified_added_lines(project);
         let before = workbench.render(&state, 100, 12).unwrap();
         for kind in [MouseKind::Press, MouseKind::Release] {
             mouse(&mut workbench, &state, &before, kind, "added 03");
@@ -1895,7 +2053,7 @@ fn horizontal_motion_resumes_following_after_returning_to_a_scrolled_unified_dif
 }
 
 #[test]
-fn single_file_unified_deletion_uses_the_old_side_without_scrolling_past_the_hunk() {
+fn single_file_unified_scroll_respects_a_centered_deletion_near_the_end() {
     let context = "context\n".repeat(5);
     let (mut workbench, state, _) = open_file_diff(
         &format!("header\nold first\n{context}removed one\nremoved two\ntail"),
@@ -1907,7 +2065,29 @@ fn single_file_unified_deletion_uses_the_old_side_without_scrolling_past_the_hun
     command(&mut workbench, &state, HunkMotion::Last.id());
     let frame = workbench.render(&state, 100, 13).unwrap();
     assert_eq!(frame.cursor, Some(hit(&frame, "removed one")));
-    assert_eq!(hit(&frame, "removed two").1, 10);
+    assert_eq!(hit(&frame, "removed two").1, 6);
+    let next = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(next.cursor, frame.cursor);
+    mouse(
+        &mut workbench,
+        &state,
+        &next,
+        MouseKind::ScrollDown,
+        "removed one",
+    );
+    let down = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(hit(&down, "removed two").1, 6);
+    mouse(
+        &mut workbench,
+        &state,
+        &down,
+        MouseKind::ScrollUp,
+        "removed one",
+    );
+    let up = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(hit(&up, "removed two").1, 7);
+    let next = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(hit(&next, "removed two").1, 7);
 }
 
 #[test]
@@ -2024,9 +2204,9 @@ fn project_hunk_navigation_visits_deletions_and_insertions_on_their_source_lines
 }
 
 #[test]
-fn project_hunk_navigation_reveals_the_full_deletion_only_when_needed() {
+fn project_hunk_navigation_centers_deletions_that_fit_and_shows_the_start_of_taller_ones() {
     // The header, first change and six context lines leave two of ten rows visible.
-    for (deleted, expected_row) in [(2, 8), (4, 3), (11, 2)] {
+    for (deleted, expected_row) in [(2, 4), (4, 3), (11, 2)] {
         let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
         let [read] = comparison_reads(&workbench).try_into().unwrap();
         let context = "one\ntwo\nthree\nfour\nfive\nsix\n";
@@ -2080,7 +2260,7 @@ fn project_text_jump_reveals_a_visible_cursor_after_resize_but_respects_wheel_sc
     command(&mut workbench, &state, HunkMotion::Next.id());
     let frame = workbench.render(&state, 100, 12).unwrap();
     assert_eq!(frame.cursor, Some(hit(&frame, "removed")));
-    assert_eq!(hit(&frame, "removed").1, 8);
+    assert_eq!(hit(&frame, "removed").1, 4);
 
     command(&mut workbench, &state, "goto-file-start");
     let start = workbench.render(&state, 100, 6).unwrap();

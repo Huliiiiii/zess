@@ -665,7 +665,7 @@ fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
             if has_marker(&frame, "new first", "added.marker.staged") {
                 let (x, y) = hit(&frame, "new first");
                 assert_eq!(span_at(&frame, x + 1, y).style, "diff.added.word.staged");
-                assert_eq!(span_at(&frame, x + 5, y).style, "diff.added.staged");
+                assert_eq!(span_at(&frame, x + 5, y).style, "diff.added.staged.shared");
                 break;
             }
             assert!(has_marker(&frame, "new first", "added.marker"));
@@ -745,11 +745,12 @@ fn stage_single_line_hunk(
 
 #[test]
 fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
-    for (succeeds, moved, selected, expected_row) in [
-        (false, false, false, 0),
-        (true, false, false, 9),
-        (true, true, false, 0),
-        (true, false, true, 0),
+    for (succeeds, motion, selected, expected_row) in [
+        (false, None, false, 0),
+        (true, None, false, 9),
+        (true, Some("mouse"), false, 0),
+        (true, Some("jk"), false, 0),
+        (true, None, true, 9),
     ] {
         let files = ["alpha.txt"];
         let (mut workbench, state, before) = open_unstaged_project(&files);
@@ -773,9 +774,13 @@ fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
         let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0);
         assert_eq!(workbench.documents.position(7, 1).unwrap().0, 0);
 
-        if moved {
+        if motion == Some("mouse") {
             mouse(&mut workbench, &state, &frame, MouseKind::Press, "first");
             assert!(workbench.active_git_baseline().is_some());
+        } else if motion == Some("jk") {
+            for key in ["j", "k"] {
+                workbench.key(key, &state, 100).unwrap();
+            }
         }
 
         let written = index_snapshot(

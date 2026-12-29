@@ -260,6 +260,63 @@ fn a_split_diff_copies_the_baseline_cursor_and_moves_independently() {
 }
 
 #[test]
+fn staging_waits_for_a_cross_file_selection_to_reach_the_last_file() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &alpha, 7, "before A", "alpha live");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, "select-mode");
+    command(&mut workbench, &state, "goto-file-end");
+
+    assert!(
+        workbench
+            .native("git.diff.stage-hunk", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    assert!(workbench.documents.requests().is_empty());
+
+    show_project_file(&mut workbench, &state, &beta, 8, "before B", "beta live");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    assert!(workbench.documents.is_staging(7));
+    assert!(workbench.documents.is_staging(8));
+}
+
+#[test]
+fn refreshing_a_selected_project_file_clears_the_range_without_staging_the_cursor_hunk() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "alpha live",
+    );
+    mouse(&mut workbench, &state, &frame, MouseKind::Drag, "beta live");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Release,
+        "beta live",
+    );
+    assert_eq!(workbench.key_context(&state).mode, ModeId::SELECT);
+
+    workbench.invalidate_git_sidebar_comparison(Some(&["alpha.txt".into()]));
+    assert_eq!(workbench.key_context(&state).mode, ModeId::NORMAL);
+    assert!(command(&mut workbench, &state, "git.diff.stage-hunk").is_empty());
+    assert!(workbench.documents.requests().is_empty());
+    assert!(workbench.take_git_selection_notice().is_some());
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { buffer_id: 8, .. }]
+    ));
+}
+
+#[test]
 fn a_split_diff_keeps_the_cross_file_selection_when_the_original_clears_it() {
     let (mut workbench, state) = open_two_file_project_diff();
     command(&mut workbench, &state, "git.diff.layout.unified");

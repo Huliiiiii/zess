@@ -53,7 +53,7 @@ fn a_pending_hunk_jump_returns_to_the_original_file_and_baseline_column() {
 }
 
 #[test]
-fn automatic_hunk_advance_and_a_motion_past_the_last_hunk_leave_no_jump() {
+fn staging_skips_staged_hunks_while_manual_hunk_motion_still_visits_them() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
         panes: Some(DocumentPanes::new(1, 7)),
@@ -79,11 +79,11 @@ fn automatic_hunk_advance_and_a_motion_past_the_last_hunk_leave_no_jump() {
     );
     project_frame_with_deletion(&mut workbench, &state, "first");
     command(&mut workbench, &state, "git.sidebar.focus-editor");
+    let position = workbench.documents.position(7, 1);
     command(&mut workbench, &state, "git.diff.stage-hunk");
-    assert_eq!(workbench.documents.position(7, 1), Some((2, 0)));
+    assert_eq!(workbench.documents.position(7, 1), position);
     command(&mut workbench, &state, HunkMotion::Next.id());
     command(&mut workbench, &state, "move-right");
-    command(&mut workbench, &state, "jump-backward");
     assert_eq!(workbench.documents.position(7, 1), Some((2, 1)));
 }
 

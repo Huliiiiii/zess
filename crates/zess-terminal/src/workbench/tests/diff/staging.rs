@@ -464,7 +464,7 @@ fn staging_the_only_hunk_keeps_the_cursor_on_its_line_in_the_staged_document() {
 }
 
 #[test]
-fn staging_the_last_hunk_of_a_file_advances_to_the_next_staged_file() {
+fn staging_the_last_hunk_of_a_file_advances_to_the_next_unstaged_file() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
         panes: Some(DocumentPanes::new(1, 7)),
@@ -524,20 +524,20 @@ fn staging_the_last_hunk_of_a_file_advances_to_the_next_staged_file() {
     let frame = workbench.render(&state, 100, 20).unwrap();
     assert!(hit(&frame, "old a").1 < hit(&frame, "new a").1);
     let reads = comparison_reads(&workbench);
-    let next = reads.iter().find(|read| read.3.path == "b.txt").unwrap();
-    assert_eq!(next.2, DiffSide::Staged);
+    let next = reads.iter().find(|read| read.3.path == "c.txt").unwrap();
+    assert_eq!(next.2, DiffSide::Unstaged);
     publish_project_file(
         &mut workbench,
         &state,
         next,
         9,
-        "heading\nold b\n",
-        "heading\nnew b\n",
+        "heading\nold c\n",
+        "heading\nnew c\n",
     );
-    let moved = project_frame_with_deletion_at_height(&mut workbench, &state, "old b", 20);
+    let moved = project_frame_with_deletion_at_height(&mut workbench, &state, "old c", 20);
     assert_eq!(hit(&moved, "new a").1, hit(&frame, "new a").1);
     let cursor_row = moved.cursor.unwrap().1;
-    assert_eq!(cursor_row, hit(&moved, "new b").1);
+    assert_eq!(cursor_row, hit(&moved, "new c").1);
     assert!((5..14).contains(&cursor_row));
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
     assert_eq!(workbench.documents.position(9, 1).unwrap().0, 1);

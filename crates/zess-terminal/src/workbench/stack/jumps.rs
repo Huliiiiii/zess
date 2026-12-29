@@ -1,4 +1,6 @@
 use super::*;
+use crate::pages::ItemJumpOrigin;
+use zess_protocol::workspace_view::pages::PagePosition;
 use zess_text::TrackedJump;
 
 #[derive(PartialEq)]
@@ -10,16 +12,40 @@ pub(in crate::workbench) struct JumpLocation {
 
 #[derive(PartialEq)]
 enum Position {
-    Document { buffer: u64, jump: TrackedJump },
-    Item(crate::pages::ItemJumpOrigin),
+    Document {
+        buffer: u64,
+        jump: TrackedJump,
+    },
+    Item(ItemJumpOrigin),
+    Layer,
+    Covered {
+        child: u64,
+        item: Option<ItemJumpOrigin>,
+        sidebar: Option<u64>,
+    },
+    PreviewList,
     Git(Box<git::GitJump>),
     Excerpts(Option<Box<crate::workbench::excerpts::ExcerptJump>>),
 }
 
-pub(in crate::workbench) enum JumpRestore {
-    Restored,
-    Unavailable,
-    Waiting,
+impl Position {
+    const fn item(&self) -> Option<&ItemJumpOrigin> {
+        match self {
+            Self::Covered {
+                item: Some(item), ..
+            }
+            | Self::Item(item) => Some(item),
+            _ => None,
+        }
+    }
+}
+
+enum Folded {
+    Document,
+    Page {
+        position: Box<PagePosition>,
+        sidebar: Option<u64>,
+    },
 }
 
 #[derive(Default)]
@@ -27,7 +53,7 @@ pub(super) struct JumpHistory {
     backward: Vec<JumpLocation>,
     forward: Vec<JumpLocation>,
     // Only layers folded by a backward jump may be recreated by navigation.
-    folded: BTreeSet<u64>,
+    folded: BTreeMap<u64, Folded>,
 }
 
 impl JumpHistory {
@@ -42,7 +68,7 @@ impl JumpHistory {
             self.backward.push(origin);
         }
         self.folded
-            .retain(|id| self.backward.iter().any(|jump| jump.layer == *id));
+            .retain(|id, _| self.backward.iter().any(|jump| jump.layer == *id));
     }
 
     const fn direction(&mut self, forward: bool) -> &mut Vec<JumpLocation> {
@@ -62,10 +88,65 @@ pub(super) struct Replay {
 }
 
 impl Workbench {
+    pub(in crate::workbench) fn open_focused_page(
+        &mut self,
+        request: &HostRequest,
+        item: Option<ItemJumpOrigin>,
+    ) -> Result<()> {
+        // A sidebar opens History over its paired pane, even when that pane is
+        // still loading and has no text location to track.
+        let sidebar = self.focused_sidebar_layer();
+        self.focus_git_sidebar(false);
+        let origin = self.active_pane().and_then(|pane| {
+            self.initialize_stack(pane);
+            self.page_navigation(pane);
+            Some((pane.view_id, self.stack_top(pane.view_id)?))
+        });
+        if !self.pages.request(request, 1) || !self.pages.is_git_history() {
+            return Ok(());
+        }
+        self.sync_stack_pages()?;
+        if let Some((view, layer)) = origin
+            && let Some(child) = self
+                .stack
+                .layers
+                .get_mut(&view)
+                .and_then(|layers| layers.last_mut())
+            && child.id != layer
+            && matches!(&child.content, LayerContent::Page(page) if Some(page.page_id) == self.pages.active_page_id())
+        {
+            child.temporary = true;
+            let position = Position::Covered {
+                child: child.id,
+                item,
+                sidebar,
+            };
+            self.record_jump(Some(JumpLocation {
+                view,
+                layer,
+                position,
+            }));
+        }
+        Ok(())
+    }
+
+    pub(in crate::workbench) fn record_preview_jump(&mut self) {
+        if self.pages.take_preview_jump()
+            && let Some(pane) = self.active_pane()
+            && let Some(layer) = self.stack_top(pane.view_id)
+        {
+            self.record_jump(Some(JumpLocation {
+                view: pane.view_id,
+                layer,
+                position: Position::PreviewList,
+            }));
+        }
+    }
+
     pub(in crate::workbench) fn page_jump_location(
         &mut self,
         pane: DocumentPane,
-        source_item: Option<crate::pages::ItemJumpOrigin>,
+        source_item: Option<ItemJumpOrigin>,
     ) -> Option<JumpLocation> {
         let view = pane.view_id;
         self.initialize_stack(pane);
@@ -103,7 +184,14 @@ impl Workbench {
             PaneSurface::Comparison | PaneSurface::ProjectDiff => {
                 Position::Git(Box::new(self.git_jump_location(pane)?))
             }
-            PaneSurface::Page => Position::Item(self.pane_pages(view)?.item_jump_origin(None)?),
+            PaneSurface::Page => {
+                let pages = self.pane_pages(view)?;
+                match pages.item_jump_origin(None) {
+                    Some(item) => Position::Item(item),
+                    None if pages.is_git_history() => Position::Layer,
+                    None => return None,
+                }
+            }
             PaneSurface::Document { buffer_id } => {
                 let text = self.documents.text_for_view(pane)?;
                 Position::Document {
@@ -174,27 +262,44 @@ impl Workbench {
     }
 
     fn fold_jump_layer(&mut self, origin: &JumpLocation, state: &SessionSnapshot) -> Result<()> {
-        let Position::Document { buffer, .. } = origin.position else {
-            return Ok(());
-        };
         if self.stack_top(origin.view) == Some(origin.layer)
             || !self.stack.layers[&origin.view]
                 .iter()
                 .any(|layer| layer.id == origin.layer && layer.temporary)
-            || self.documents.is_modified(buffer, state)
-            || self.documents.synchronized_version(buffer).is_none()
-            || self.documents.is_reloading(buffer)
         {
             return Ok(());
         }
-        self.stack.remove(&[origin.layer]);
+        let folded = match origin.position {
+            Position::Document { buffer, .. } => {
+                if self.documents.is_modified(buffer, state)
+                    || self.documents.synchronized_version(buffer).is_none()
+                    || self.documents.is_reloading(buffer)
+                {
+                    return Ok(());
+                }
+                self.stack.remove(&[origin.layer]);
+                self.restore_hidden_views()?;
+                Folded::Document
+            }
+            Position::Item(_) | Position::Layer => {
+                let mut removed = self.stack.remove(&[origin.layer]);
+                self.project_stacks()?;
+                self.release_removed_pages(&removed);
+                let LayerContent::Page(position) = removed.pop().unwrap().content else {
+                    unreachable!("a temporary list jump belongs to a page");
+                };
+                let sidebar = self.focused_sidebar_layer();
+                Folded::Page { position, sidebar }
+            }
+            _ => return Ok(()),
+        };
         self.stack
             .jumps
             .entry(origin.view)
             .or_default()
             .folded
-            .insert(origin.layer);
-        self.restore_hidden_views()
+            .insert(origin.layer, folded);
+        Ok(())
     }
 
     pub(in crate::workbench) fn cancel_search_preview(
@@ -219,6 +324,38 @@ impl Workbench {
         Ok(())
     }
 
+    fn unfold_jump_layer(&mut self, target: &JumpLocation) -> Result<bool> {
+        let Some(folded) = self
+            .stack
+            .jumps
+            .get_mut(&target.view)
+            .and_then(|history| history.folded.remove(&target.layer))
+        else {
+            return Ok(false);
+        };
+        let content = match (folded, &target.position) {
+            (Folded::Document, Position::Document { buffer, .. }) => LayerContent::Document {
+                buffer_id: *buffer,
+                position: None,
+            },
+            (Folded::Page { position, .. }, _) => LayerContent::Page(position),
+            _ => return Ok(false),
+        };
+        self.capture_stacks();
+        self.stack
+            .layers
+            .get_mut(&target.view)
+            .unwrap()
+            .push(Layer {
+                id: target.layer,
+                temporary: true,
+                content,
+            });
+        self.focus_pane(target.view);
+        self.project_stacks()?;
+        Ok(true)
+    }
+
     fn restore_jump(
         &mut self,
         target: &JumpLocation,
@@ -226,45 +363,56 @@ impl Workbench {
     ) -> Result<JumpRestore> {
         let view = target.view;
         let layer = target.layer;
-        let live = self.stack_layer_view(layer) == Some(view);
+        if let Position::Document { buffer, .. } = target.position
+            && (!self.documents.contains(buffer)
+                || !is_document(state, buffer)
+                || self.documents.is_reloading(buffer))
+        {
+            return Ok(JumpRestore::Unavailable);
+        }
+        if self.stack_layer_view(layer) != Some(view) && !self.unfold_jump_layer(target)? {
+            return Ok(JumpRestore::Unavailable);
+        }
         match &target.position {
             Position::Document { buffer, jump } => {
-                if !self.documents.contains(*buffer)
-                    || !is_document(state, *buffer)
-                    || self.documents.is_reloading(*buffer)
-                {
-                    return Ok(JumpRestore::Unavailable);
-                }
-                if live {
-                    self.reveal_stack_layer(layer)?;
-                    if matches!(self.pane_surface(view), PaneSurface::Comparison) {
-                        self.close_document_comparison();
-                    }
-                } else if self
-                    .stack
-                    .jumps
-                    .get_mut(&view)
-                    .is_some_and(|history| history.folded.remove(&layer))
-                {
-                    self.capture_stacks();
-                    self.stack.layers.get_mut(&view).unwrap().push(Layer {
-                        id: layer,
-                        temporary: true,
-                        content: LayerContent::Document {
-                            buffer_id: *buffer,
-                            position: None,
-                        },
-                    });
-                    self.project_stacks()?;
-                } else {
-                    return Ok(JumpRestore::Unavailable);
+                self.reveal_stack_layer(layer)?;
+                if matches!(self.pane_surface(view), PaneSurface::Comparison) {
+                    self.close_document_comparison();
                 }
                 self.documents.edit(*buffer, view, |text| {
                     text.restore_jump(view, jump);
                     Ok(TextEffect::default())
                 })?;
             }
-            _ if !live => return Ok(JumpRestore::Unavailable),
+            Position::Covered {
+                child,
+                item,
+                sidebar,
+            } => {
+                if self.stack_top(view) != Some(*child) {
+                    return Ok(JumpRestore::Unavailable);
+                }
+                if let Some(item) = item
+                    && let Some(LayerContent::Page(page)) = self.stack.layers[&view]
+                        .iter()
+                        .find(|entry| entry.id == layer)
+                        .map(|entry| &entry.content)
+                {
+                    self.pages.restore_jump_item(page.page_id, item);
+                }
+                self.reveal_stack_layer(layer)?;
+                if let Some(id) = sidebar
+                    && let Some(view) = self.stack_layer_view(*id)
+                    && self.stack_top(view) == Some(*id)
+                {
+                    self.focus_pane(view);
+                }
+            }
+            Position::PreviewList => {
+                if self.stack_top(view) != Some(layer) || !self.pages.return_to_list() {
+                    return Ok(JumpRestore::Unavailable);
+                }
+            }
             Position::Item(item) => {
                 let Some(LayerContent::Page(page)) = self.stack.layers[&view]
                     .iter()
@@ -278,7 +426,7 @@ impl Workbench {
                 }
                 self.reveal_stack_layer(layer)?;
             }
-            Position::Excerpts(None) => {
+            Position::Layer | Position::Excerpts(None) => {
                 self.reveal_stack_layer(layer)?;
             }
             Position::Excerpts(Some(location)) => {
@@ -294,12 +442,49 @@ impl Workbench {
             }
             Position::Git(location) => return self.restore_git_jump(layer, location, state),
         }
-        Ok(JumpRestore::Restored)
+        Ok(match target.position.item() {
+            Some(item) => self.pages.restore_history_preview(item),
+            None => JumpRestore::Restored,
+        })
+    }
+
+    pub(in crate::workbench) fn resume_history_jump(
+        &mut self,
+        state: &SessionSnapshot,
+    ) -> Result<()> {
+        let Some(replay) = &self.stack.replay else {
+            return Ok(());
+        };
+        let Some(item) = replay.target.position.item() else {
+            return Ok(());
+        };
+        if !self.jump_origin_is_current(&replay.target) {
+            self.cancel_jump_replay();
+            return Ok(());
+        }
+        match self.pages.restore_history_preview(item) {
+            JumpRestore::Waiting => Ok(()),
+            JumpRestore::Restored => {
+                let replay = self.stack.replay.take().unwrap();
+                self.commit_jump(replay.origin, replay.forward, state)?;
+                self.navigate_jumps(replay.forward, replay.count - 1, state)
+            }
+            JumpRestore::Unavailable => {
+                let replay = self.stack.replay.take().unwrap();
+                self.navigate_jumps(replay.forward, replay.count, state)
+            }
+        }
     }
 
     pub(in crate::workbench) fn cancel_jump_replay(&mut self) {
         if let Some(replay) = self.stack.replay.take() {
-            self.cancel_pending_git_jump();
+            if replay.target.position.item().is_some() {
+                if self.jump_origin_is_current(&replay.target) {
+                    self.pages.focus_changed();
+                }
+            } else {
+                self.cancel_pending_git_jump();
+            }
             if let Some(history) = self.stack.jumps.get_mut(&replay.origin.view) {
                 history.direction(replay.forward).push(replay.target);
             }
@@ -327,6 +512,10 @@ impl Workbench {
         let Some(replay) = self.stack.replay.as_ref() else {
             return Ok(false);
         };
+        if replay.target.position.item().is_some() {
+            // History previews resume on resource publication.
+            return Ok(false);
+        }
         if self.confirm_git_jump(replay.target.layer).is_none() {
             self.cancel_jump_replay();
             return Ok(false);
@@ -376,6 +565,38 @@ impl Workbench {
         Ok(())
     }
 
+    fn folded_page_origin(&self) -> Option<JumpLocation> {
+        let active = self.active_pane()?.view_id;
+        let sidebar = self.focused_sidebar_layer();
+        let view = match &self.stack.layers.get(&active)?.last()?.content {
+            LayerContent::GitSidebar {
+                target: Some(target),
+                ..
+            } => self.stack_layer_view(*target)?,
+            _ => active,
+        };
+        let history = self.stack.jumps.get(&view)?;
+        let child = history.forward.last()?.layer;
+        let Folded::Page {
+            sidebar: previous, ..
+        } = history.folded.get(&child)?
+        else {
+            return None;
+        };
+        if sidebar.is_some() && *previous != sidebar {
+            return None;
+        }
+        Some(JumpLocation {
+            view,
+            layer: self.stack_top(view)?,
+            position: Position::Covered {
+                child,
+                item: None,
+                sidebar,
+            },
+        })
+    }
+
     pub(in crate::workbench) fn navigate_jumps(
         &mut self,
         forward: bool,
@@ -383,7 +604,12 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Result<()> {
         while count > 0 {
-            let Some(origin) = self.jump_location() else {
+            let origin = if forward {
+                self.folded_page_origin().or_else(|| self.jump_location())
+            } else {
+                self.jump_location()
+            };
+            let Some(origin) = origin else {
                 break;
             };
             let view = origin.view;

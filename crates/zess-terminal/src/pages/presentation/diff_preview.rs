@@ -118,8 +118,7 @@ impl DiffPreview {
             if let Some(old) = &previous.text {
                 text.side = old.side;
                 text.layout = old.layout;
-                let explicit =
-                    crate::pages::live_diff::has_explicit_selection(old.buffer(), PREVIEW_VIEW);
+                let explicit = old.has_explicit_selection();
                 if (old.patch_selected() && !explicit)
                     || !text.restore_selection(old, &previous.diff, &self.diff)
                 {
@@ -239,6 +238,7 @@ impl DiffPreview {
     ) {
         let index = &self.diff.index;
         let mut selection = self.patch_selection_at_cursor();
+        let previous = selection.row();
         match command {
             DiffSelectionCommand::MoveHunk(motion) => {
                 selection.move_hunk(index, motion, count);
@@ -274,6 +274,21 @@ impl DiffPreview {
         self.show_search_match = false;
         if let Some(text) = &mut self.text {
             text.goto_raw(self.selection.row());
+            if let Some(row) = self.selection.row()
+                && Some(row) != previous
+            {
+                match command {
+                    DiffSelectionCommand::MoveHunk(_)
+                        if let Some(block) = index.rows[row].block =>
+                    {
+                        text.reveal_hunk(block);
+                    }
+                    DiffSelectionCommand::GotoEdge(_) => {
+                        text.buffer_mut().reveal_jump(PREVIEW_VIEW)
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -298,7 +313,7 @@ impl DiffPreview {
     ) -> bool {
         let Some(hit) = hit else { return false };
         if let Some(text) = &mut self.text
-            && !text.focus_hit(hit, extend)
+            && !text.select_at(hit, position, extend)
         {
             return false;
         }
@@ -319,14 +334,6 @@ impl DiffPreview {
         if selected {
             self.follow_selection = extend;
             self.show_search_match = false;
-            if let Some(text) = &mut self.text {
-                if let Some(position) = position {
-                    text.buffer_mut().select_at(PREVIEW_VIEW, position, extend);
-                    text.mark_patch_selection();
-                } else {
-                    text.goto_raw(self.selection.row());
-                }
-            }
         }
         selected
     }
@@ -460,7 +467,7 @@ impl DiffPreview {
     pub(super) fn begin_search(&mut self, viewport: &PreviewViewport, forward: bool) {
         self.search = Some(Search {
             forward,
-            selection: self.selection.clone(),
+            selection: self.patch_selection_at_cursor(),
             scroll: viewport.scroll,
             horizontal_scroll: viewport.horizontal_scroll,
             follow_selection: self.follow_selection,
@@ -501,19 +508,26 @@ impl DiffPreview {
         Ok(found.is_some())
     }
 
-    pub(super) const fn accept_search(&mut self) {
-        self.search = None;
+    pub(super) fn accept_search(&mut self) {
+        if self.search.take().is_some()
+            && self.show_search_match
+            && let Some(text) = &mut self.text
+        {
+            text.buffer_mut().reveal_jump(PREVIEW_VIEW);
+        }
     }
 
     pub(super) fn repeat_search(&mut self, pattern: &str, forward: bool) -> anyhow::Result<bool> {
         if pattern.is_empty() {
             return Ok(false);
         }
+        self.selection = self.patch_selection_at_cursor();
         let found = self.diff.search(pattern, self.selection.row(), forward)?;
         if let Some(found) = found {
             self.selection.set_head(Some(found));
             if let Some(text) = &mut self.text {
                 text.goto_raw(self.selection.row());
+                text.buffer_mut().reveal_jump(PREVIEW_VIEW);
             }
             self.follow_selection = true;
             self.show_search_match = true;

@@ -99,6 +99,9 @@ pub(super) fn run_client<C: Clipboard>(
         if let Some(remote) = &session.remote {
             ui.dirty |= session.workbench.poll_git_jump(&remote.state)?;
         }
+        if let Some(message) = session.workbench.take_git_selection_notice() {
+            ui.show_notice(message);
+        }
         screen.prepare_confirmation(terminal, editing, &mut connection, &mut session, &mut ui)?;
         screen.render(terminal, &connection, &mut session, &mut ui, editing)?;
         if !connection.draining()

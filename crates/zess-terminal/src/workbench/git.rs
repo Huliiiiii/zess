@@ -369,6 +369,12 @@ impl Workbench {
             .is_some_and(|git| git.visible && git.focused)
     }
 
+    pub(super) fn focused_sidebar_layer(&self) -> Option<u64> {
+        self.visible_git()
+            .filter(|git| git.visible && git.focused)?
+            .sidebar_layer
+    }
+
     pub(super) fn focus_git_sidebar(&mut self, focused: bool) {
         if let Some(git) = &self.git
             && git.sidebar_layer.is_some()
@@ -1153,8 +1159,9 @@ impl Workbench {
             self.activate_git_project();
         }
         let hunk_changed = self.poll_git_project_hunk_jump();
+        let moved = self.poll_project_motion();
         self.read_git_project(ProjectRead::Selection);
-        project_changed || comparison_changed || hunk_changed
+        project_changed || comparison_changed || hunk_changed || moved
     }
 
     fn open_git_comparison(
@@ -1371,15 +1378,6 @@ impl Workbench {
             name if let Some(command) = zess_plugin::ProjectDiffFoldCommand::parse(name) => {
                 project.fold_command(command, &mut self.documents);
             }
-            "move-left" | "move-right"
-                if project.move_across_line_break(name == "move-right", &mut self.documents) => {}
-            "move-down" | "move-up"
-                if project.move_across_sections(name == "move-down", &mut self.documents) =>
-            {
-                self.sync_git_project_sidebar();
-                self.activate_git_project();
-                self.read_git_project(ProjectRead::Active);
-            }
             "move-down" | "move-up" if project.active_unavailable() => {}
             "move-down" | "move-up" => {
                 let Some(editor) = project
@@ -1543,12 +1541,7 @@ impl Workbench {
                     self.git_project_selection_mode().is_none(),
                     "press Escape to clear the cross-file selection before jumping to a hunk"
                 );
-                let origin = self
-                    .git
-                    .as_ref()
-                    .and_then(GitWorkspace::project)
-                    .and_then(|project| self.panes.as_ref()?.get(project.view_id))
-                    .and_then(|pane| self.pane_jump_location(pane));
+                let origin = self.project_jump_origin();
                 self.begin_git_project_hunk_jump(motion, origin);
                 return Ok(true);
             }
@@ -1569,7 +1562,15 @@ impl Workbench {
         {
             return self.git_project_hunk_command(action, state, effects);
         }
-        if TextCommand::parse(name).is_some()
+        let text = TextCommand::parse(name);
+        if let Some(command) = text
+            && command != TextCommand::Escape
+            && self.active_git_project()
+            && let Some(project) = self.git.as_ref().and_then(GitWorkspace::project)
+        {
+            project.ensure_motion_ready()?;
+        }
+        if text.is_some()
             || matches!(
                 zess_plugin::ProjectDiffFoldCommand::parse(name),
                 Some(
@@ -1654,9 +1655,10 @@ impl Workbench {
                             effects,
                         )?;
                     } else {
+                        let origin = self.project_jump_origin();
                         self.reveal_git_target(true, state)?;
-                        self.select_git_project_file(state);
-                        self.focus_git_project_editor();
+                        self.enter_git_project_file(state);
+                        self.record_jump(origin);
                     }
                 }
             }
@@ -1893,6 +1895,10 @@ impl Workbench {
             return Ok(true);
         }
         let count = std::mem::take(&mut self.page_count).value().unwrap_or(1);
+        if let Some(direction) = crate::pages::preview_scroll_direction(name) {
+            self.scroll_git_preview(direction, count);
+            return Ok(true);
+        }
         let git = self.git.as_mut().unwrap();
         if name == "data.escape"
             && git.pages.escape_closes_page()

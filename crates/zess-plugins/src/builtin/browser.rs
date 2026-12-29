@@ -580,6 +580,10 @@ pub(super) fn register_file_actions(
 
 pub(super) fn register_preview(registry: &mut dyn PluginRegistrar, kind: &str) {
     register_buffer_command(registry, kind, "preview", "Read preview");
+    bind_preview_scroll(registry, kind);
+}
+
+pub(super) fn bind_preview_scroll(registry: &mut dyn PluginRegistrar, kind: &str) {
     for (key, command) in [
         ("H", "preview.move-left"),
         ("J", "preview.move-down"),

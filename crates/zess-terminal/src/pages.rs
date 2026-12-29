@@ -26,7 +26,7 @@ use zess_protocol::{
 use zess_text::TextPromptKind;
 use zess_ui::{Display, Frame, MouseEvent, MouseKind, RowColumns};
 
-use crate::{documents::Documents, statusline::Statuslines};
+use crate::{documents::Documents, statusline::Statuslines, workbench::JumpRestore};
 
 mod cache;
 mod files;
@@ -51,8 +51,8 @@ use git::{GitFiles, GitWorktree, WorktreePublication};
 pub(crate) use git::{GitWorktreeChange, GitWorktreeChanges, StageWorktreePublication};
 pub(crate) use multi_buffer::SymbolSelection;
 use outline::{ClientOutline, OutlineBackend};
-pub(crate) use presentation::item_rows;
 use presentation::{PreviewSource, Previews};
+pub(crate) use presentation::{item_rows, preview_scroll_direction};
 use project_symbols::ProjectDocuments;
 use render_cache::RenderCache;
 pub(crate) use result_request::ResultRequest;
@@ -66,10 +66,16 @@ struct ItemViewport {
 }
 
 #[derive(PartialEq)]
+struct JumpPreview {
+    position: PreviewPosition,
+    history: Option<Box<presentation::HistoryPreviewJump>>,
+}
+
+#[derive(PartialEq)]
 pub(crate) struct ItemJumpOrigin {
     selection: ItemSelection,
     viewport: ItemViewport,
-    preview: Option<PreviewPosition>,
+    preview: Option<JumpPreview>,
     selecting: bool,
 }
 
@@ -83,6 +89,7 @@ enum PreviewFocus {
     Local(u64),
     Requested(u64),
     RequestedCommitDiff(u64),
+    ReplayingDiff,
 }
 
 #[expect(
@@ -188,6 +195,7 @@ struct Page {
     filter_edit: Option<PageFilterEdit>,
     pending_filter_anchors: Option<ItemAnchors>,
     preview_focus: PreviewFocus,
+    preview_jump: bool,
     document_scoped: bool,
     jump: Option<zess_ui::ItemJump>,
     register: RegisterSelection,
@@ -242,6 +250,7 @@ impl Page {
             filter_edit: None,
             pending_filter_anchors: None,
             preview_focus: PreviewFocus::Automatic,
+            preview_jump: false,
             document_scoped: true,
             jump: None,
             register: RegisterSelection::default(),
@@ -260,6 +269,21 @@ impl Page {
             self.position.source.kind.as_str(),
             "git-history" | "git-commit-files"
         )
+    }
+
+    fn preview_focused(&self) -> bool {
+        self.previews.focused_slot().is_some()
+            || self
+                .position
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.focused)
+    }
+
+    fn preview_focus_changed(&mut self, was_focused: bool) {
+        if !was_focused && self.is_git() && self.previews.focused_slot().is_some() {
+            self.preview_jump = true;
+        }
     }
 
     fn preview_selection_pending(&mut self) {
@@ -297,12 +321,36 @@ impl Page {
         } else {
             None
         };
+        let preview = preview.map(|position| JumpPreview {
+            history: if position.focused
+                && self.is_git()
+                && self.preview_primary == selection.primary
+            {
+                self.previews.history_preview_jump()
+            } else {
+                None
+            },
+            position,
+        });
         Some(ItemJumpOrigin {
             selection: selection.clone(),
             viewport: self.item_viewport(),
             preview,
             selecting: self.position.mode == ModeId::SELECT,
         })
+    }
+
+    fn restore_jump_preview(&mut self, origin: &ItemJumpOrigin) {
+        if self.is_git() {
+            self.preview_focus = PreviewFocus::Local(self.generation());
+            self.previews.leave();
+        }
+        self.position.preview = origin
+            .preview
+            .as_ref()
+            .filter(|preview| preview.history.is_none())
+            .map(|preview| preview.position.clone());
+        self.restore_preview_position();
     }
 
     fn preview_key(&self, width: u16, height: u16) -> Option<PageCacheKey> {
@@ -350,7 +398,8 @@ impl Page {
     }
 
     const fn can_focus_preview(&self, generation: u64) -> bool {
-        !matches!(self.preview_focus, PreviewFocus::Local(current) if current == generation)
+        !matches!(self.preview_focus, PreviewFocus::ReplayingDiff)
+            && !matches!(self.preview_focus, PreviewFocus::Local(current) if current == generation)
     }
 
     fn filter_pending(&self) -> bool {
@@ -495,6 +544,10 @@ impl Page {
             position.source_buffer,
             transport.clone(),
         );
+        if page.is_git() {
+            // A folded history page reuses its PageId, but old commands no longer own it.
+            page.activated_at = transport.subscription.get() + 1;
+        }
         page.position = position.map_mode(|name| transport.identities.intern_mode(&name));
         page.restore_project_symbols();
 
@@ -631,6 +684,25 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
+    pub(crate) fn is_git_history(&self) -> bool {
+        !self.suspended && self.stack.last().is_some_and(Page::is_git)
+    }
+
+    pub(crate) fn take_preview_jump(&mut self) -> bool {
+        self.stack.last_mut().is_some_and(|page| {
+            std::mem::take(&mut page.preview_jump) && !self.inactive && page.preview_focused()
+        })
+    }
+
+    pub(crate) fn return_to_list(&mut self) -> bool {
+        let Some(page) = self.stack.last_mut().filter(|page| page.preview_focused()) else {
+            return false;
+        };
+        page.previews.leave();
+        self.focus_changed();
+        true
+    }
+
     pub(crate) fn has_git_preview(&self) -> bool {
         self.stack
             .last()
@@ -703,6 +775,13 @@ impl Pages {
             if !page.reveal_search_match(primary, self.height) {
                 return false;
             }
+        } else if page.is_git()
+            && page.display.rows.is_empty()
+            && page.position.selection.primary == origin.selection.primary
+        {
+            // A folded page can be reopened before its first rows arrive.
+            page.restore_jump_preview(origin);
+            return true;
         } else if !page.display.rows.iter().any(|row| row.id == primary) {
             return false;
         }
@@ -724,10 +803,60 @@ impl Pages {
                 navigation: ItemNavigation::Jump,
             });
         }
-        let page = &mut self.stack[index];
-        page.position.preview.clone_from(&origin.preview);
-        page.restore_preview_position();
+        self.stack[index].restore_jump_preview(origin);
         true
+    }
+
+    pub(crate) fn restore_history_preview(&mut self, origin: &ItemJumpOrigin) -> JumpRestore {
+        let Some(JumpPreview {
+            position,
+            history: Some(history),
+        }) = &origin.preview
+        else {
+            return JumpRestore::Restored;
+        };
+        let Some(page) = self.stack.last_mut() else {
+            return JumpRestore::Unavailable;
+        };
+        let listed = page
+            .display
+            .rows
+            .iter()
+            .any(|row| Some(&row.id) == origin.selection.primary.as_ref());
+        if page.position.selection.primary != origin.selection.primary {
+            return if !page.display.loading && !listed {
+                page.preview_focus = PreviewFocus::Local(page.generation());
+                JumpRestore::Unavailable
+            } else {
+                JumpRestore::Waiting
+            };
+        }
+        if page.preview_primary == origin.selection.primary {
+            let result = page.previews.restore_history_preview(position, history);
+            if !matches!(result, JumpRestore::Waiting) {
+                page.preview_focus = PreviewFocus::Local(page.generation());
+                return result;
+            }
+        }
+        // Commit files publish their diff on selection. History defaults to a summary
+        // and needs an explicit command once the selected commit is available.
+        if history.is_diff()
+            && !matches!(page.preview_focus, PreviewFocus::ReplayingDiff)
+            && page.position.source.kind.as_str() == "git-history"
+            && listed
+            && let Some(target) = page.command_target(None)
+        {
+            page.preview_focus = PreviewFocus::ReplayingDiff;
+            self.actions.push(CommandAction::Request {
+                target,
+                request: HostRequest::BufferEvent {
+                    kind: "git-history".into(),
+                    event: "show-commit-diff".into(),
+                    argument: Value::Null,
+                },
+            });
+        }
+        JumpRestore::Waiting
     }
 
     pub(crate) fn primary_item(&self) -> Option<&str> {
@@ -1750,7 +1879,7 @@ impl Pages {
 
     pub(crate) fn text_command(
         &mut self,
-        name: &str,
+        command: zess_text::TextCommand,
         count: usize,
         registers: zess_text::Registers,
     ) -> Option<anyhow::Result<zess_text::TextEffect>> {
@@ -1758,7 +1887,7 @@ impl Pages {
             .last_mut()
             .filter(|page| page.subscription.is_some())?
             .previews
-            .text_command(name, count, registers)
+            .text_command(command, count, registers)
     }
 
     pub(crate) fn text_input(
@@ -1964,6 +2093,7 @@ impl Pages {
         let focused_slot = page.previews.focused_slot().map(str::to_owned);
         if page.previews.command(name, count) {
             if page.previews.focused_slot() != focused_slot.as_deref() {
+                page.preview_focus_changed(focused_slot.is_some());
                 self.focus_changed();
             }
             return true;
@@ -2124,6 +2254,7 @@ impl Pages {
                 page.gesture = ItemGesture::Idle;
             }
             let focus_changed = page.previews.focused_slot() != previous_focus.as_deref();
+            page.preview_focus_changed(previous_focus.is_some());
             if register_cleared {
                 self.update(ResourceEvent::Register);
             }

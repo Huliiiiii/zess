@@ -3,15 +3,17 @@ use std::collections::HashMap;
 use perceive_color::{Color, Oklch, apca::apca_contrast};
 use zess_ui::{StyleColor, TextStyle};
 
+use crate::presentation::DiffEmphasis;
+
 type Rgb = (u8, u8, u8);
 
 #[derive(Default)]
 pub(crate) struct DiffContrast {
-    foregrounds: HashMap<(Rgb, Rgb), StyleColor>,
+    foregrounds: HashMap<(Rgb, Rgb, DiffEmphasis), StyleColor>,
 }
 
 impl DiffContrast {
-    pub(crate) fn apply(&mut self, style: &mut TextStyle) {
+    pub(crate) fn apply(&mut self, style: &mut TextStyle, emphasis: DiffEmphasis) {
         let rgb = |color| match color {
             Some(StyleColor::Rgb { red, green, blue }) => Some((red, green, blue)),
             _ => None,
@@ -22,42 +24,46 @@ impl DiffContrast {
         style.foreground = Some(
             *self
                 .foregrounds
-                .entry((text, background))
+                .entry((text, background, emphasis))
                 .or_insert_with(|| {
-                    let (red, green, blue) = readable_foreground(text, background);
+                    let (red, green, blue) = readable_foreground(text, background, emphasis);
                     StyleColor::Rgb { red, green, blue }
                 }),
         );
     }
 }
 
-fn readable_foreground(text: Rgb, background: Rgb) -> Rgb {
-    const BOOST_BELOW: f64 = 45.0;
+fn readable_foreground(text: Rgb, background: Rgb, emphasis: DiffEmphasis) -> Rgb {
+    const READABLE: f64 = 45.0;
     let color = |(red, green, blue)| Color::from_srgb8(red, green, blue);
     let background = color(background);
     let foreground = color(text);
     let contrast = apca_contrast(foreground, background);
-    if contrast.abs() >= BOOST_BELOW {
+    if contrast.abs() >= READABLE && emphasis == DiffEmphasis::Changed {
         return text;
     }
 
-    // Closing only half the gap keeps muted comments distinct from identifiers.
-    let desired = f64::midpoint(contrast.abs(), BOOST_BELOW);
-    let dark = apca_contrast(Color::BLACK, background);
-    let light = -apca_contrast(Color::WHITE, background);
-    let dark_text = if contrast != 0.0 && dark.min(light) >= desired {
-        contrast > 0.0
+    // Only shared text gives up contrast above the readability threshold.
+    // Closing half the gap below it keeps muted comments distinct from identifiers.
+    let desired = f64::midpoint(contrast.abs(), READABLE);
+    let original = foreground.to_oklch();
+    let (mut insufficient, mut target, mut best) = if contrast.abs() > READABLE {
+        (background.to_oklch().l, original.l, text)
     } else {
-        dark > light
-    };
-    let (mut target, mut best) = if dark_text {
-        (0.0, Color::BLACK.to_srgb8())
-    } else {
-        (1.0, Color::WHITE.to_srgb8())
+        let dark = apca_contrast(Color::BLACK, background);
+        let light = -apca_contrast(Color::WHITE, background);
+        let dark_text = if contrast != 0.0 && dark.min(light) >= desired {
+            contrast > 0.0
+        } else {
+            dark > light
+        };
+        if dark_text {
+            (original.l, 0.0, Color::BLACK.to_srgb8())
+        } else {
+            (original.l, 1.0, Color::WHITE.to_srgb8())
+        }
     };
 
-    let original = foreground.to_oklch();
-    let mut insufficient = original.l;
     // Vary only OKLCH lightness and check the actual 8-bit color after rounding.
     for _ in 0..10 {
         let l = f64::midpoint(insufficient, target);

@@ -508,7 +508,10 @@ impl Workbench {
         Ok(())
     }
 
-    fn release_removed_pages<'a>(&mut self, removed: impl IntoIterator<Item = &'a Layer>) {
+    pub(super) fn release_removed_pages<'a>(
+        &mut self,
+        removed: impl IntoIterator<Item = &'a Layer>,
+    ) {
         for layer in removed {
             if let LayerContent::Page(page) = &layer.content {
                 let model = page.model_id();

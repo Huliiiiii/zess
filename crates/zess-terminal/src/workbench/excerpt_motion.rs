@@ -4,12 +4,18 @@ use super::*;
 
 impl Workbench {
     fn navigation_source(&self, state: &SessionSnapshot) -> Option<(&TextBuffer, u64)> {
+        if let Some((text, _)) = self.active_git_baseline() {
+            return Some((text, BASELINE_VIEW));
+        }
         let pane = self.active_document(state)?;
         Some((self.documents.text(pane.buffer_id)?, pane.view_id))
     }
 
     pub(super) fn excerpt_motion(&mut self, name: &str, state: &SessionSnapshot) -> Result<bool> {
-        if !matches!(self.active_surface(), PaneSurface::Excerpts(_)) || self.git_sidebar_focused()
+        if !matches!(
+            self.active_surface(),
+            PaneSurface::Excerpts(_) | PaneSurface::ProjectDiff
+        ) || self.git_sidebar_focused()
         {
             return Ok(false);
         }
@@ -66,7 +72,13 @@ impl Workbench {
                 motion
             }
         };
-        if command == TextCommand::SelectAll {
+        if (matches!(self.active_surface(), PaneSurface::Excerpts(_))
+            && command == TextCommand::SelectAll)
+            || (matches!(self.active_surface(), PaneSurface::ProjectDiff)
+                && matches!(command, TextCommand::PageHalfDown | TextCommand::PageHalfUp)
+                && view.mode() == "normal"
+                && self.git_project_selection_mode().is_none())
+        {
             return Ok(false);
         }
         let origin = command
@@ -93,6 +105,7 @@ impl Workbench {
                 self.record_jump(origin);
                 Ok(())
             }
+            PaneSurface::ProjectDiff => self.start_project_motion(command, motion, origin),
             _ => Ok(()),
         }
     }

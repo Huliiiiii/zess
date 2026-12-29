@@ -3,6 +3,12 @@ use std::ops::Range;
 use imara_diff::{Algorithm, Diff, InternedInput};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[derive(Default)]
+pub(super) struct WordChanges {
+    pub(super) matched_lines: Vec<usize>,
+    pub(super) ranges: Vec<Range<usize>>,
+}
+
 fn matching_tokens<'a>(
     before: Vec<(usize, &'a str)>,
     after: Vec<(usize, &'a str)>,
@@ -88,8 +94,9 @@ fn highlighted_ranges(
     text: &str,
     words: impl Iterator<Item = usize>,
     changes: &[Range<usize>],
-) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
+) -> WordChanges {
+    let mut result = WordChanges::default();
+    let mut line = 0;
     let mut previous_end = 0;
     let (mut cursor, mut offset) = (0, 0);
     // A matching bracket alone doesn't make a deleted or inserted line a rewrite.
@@ -97,6 +104,8 @@ fn highlighted_ranges(
         if word < previous_end {
             continue;
         }
+        line += text[previous_end..word].matches('\n').count();
+        result.matched_lines.push(line);
         let line_start = text[previous_end..word]
             .rfind('\n')
             .map_or(previous_end, |i| previous_end + i + 1);
@@ -119,21 +128,21 @@ fn highlighted_ranges(
             }
             offset += text[cursor..from].chars().count();
             let next = offset + text[from..to].chars().count();
-            ranges.push(offset..next);
+            result.ranges.push(offset..next);
             cursor = to;
             offset = next;
         }
     }
-    ranges
+    result
 }
 
-pub(super) fn changed_ranges(before: &str, after: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+pub(super) fn changed_ranges(before: &str, after: &str) -> (WordChanges, WordChanges) {
     let words = matching_tokens(
         before.unicode_word_indices().collect(),
         after.unicode_word_indices().collect(),
     );
     if words.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (WordChanges::default(), WordChanges::default());
     }
     let mut removed = Vec::new();
     let mut added = Vec::new();
@@ -180,9 +189,13 @@ mod tests {
         let before = "let x = f(y);\n(x, Some(a),\n Some(b),\n)\n";
         let after = "(Some(a), Some(b))\n";
         let (removed, added) = changed_ranges(before, after);
-        let removed: Vec<_> = removed.into_iter().map(|range| &before[range]).collect();
+        let removed: Vec<_> = removed
+            .ranges
+            .into_iter()
+            .map(|range| &before[range])
+            .collect();
         assert_eq!(removed, ["x,", ","]);
-        assert!(added.is_empty());
+        assert!(added.ranges.is_empty());
     }
 
     #[test]
@@ -191,15 +204,15 @@ mod tests {
         let after = "let result = call(\n    one,\n    two);\n";
 
         let (removed, added) = changed_ranges(before, after);
-        assert!(removed.is_empty());
-        assert!(added.is_empty());
+        assert!(removed.ranges.is_empty());
+        assert!(added.ranges.is_empty());
     }
 
     #[test]
     fn highlights_extra_space_inside_a_string_in_character_offsets() {
         let (removed, added) = changed_ranges(r#""你 好""#, r#""你  好""#);
-        assert!(removed.is_empty());
-        assert_eq!(added.len(), 1);
-        assert_eq!(added[0], 3..4);
+        assert!(removed.ranges.is_empty());
+        assert_eq!(added.ranges.len(), 1);
+        assert_eq!(added.ranges[0], 3..4);
     }
 }

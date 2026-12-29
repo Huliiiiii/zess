@@ -158,12 +158,12 @@ fn git_help_opens_from_browser_keys_and_restores_the_source_view() {
     open_git_sidebar(&mut session);
     let source = session.client_state.focus;
     for (open, key, description) in [
-        (None, "i g", "Ignore in .gitignore"),
-        (Some("H"), "Enter", "Browse commit files"),
-        (Some("Enter"), "g f", "Open historical file"),
+        (&[][..], "i g", "Ignore in .gitignore"),
+        (&["space", "g", "h"], "Enter", "Browse commit files"),
+        (&["Enter"], "g f", "Open historical file"),
     ] {
-        if let Some(open) = open {
-            session.input(open);
+        for key in open {
+            session.input(key);
         }
         for keys in [
             vec!["?"],

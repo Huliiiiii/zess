@@ -63,7 +63,7 @@ fn diff_contrast_lifts_muted_text_without_flattening_the_theme() {
 }
 
 #[test]
-fn diff_contrast_preserves_readable_text_gutter_colors_and_overlays() {
+fn diff_contrast_softens_only_shared_text_and_preserves_gutters_and_overlays() {
     use zess_ui::Span;
 
     let tint = StyleColor::Rgb {
@@ -119,6 +119,23 @@ fn diff_contrast_preserves_readable_text_gutter_colors_and_overlays() {
             "{role}"
         );
     }
+    let source = |syntax: &str, role: &str| {
+        row.style(&Span {
+            text: "a".into(),
+            style: syntax.into(),
+            base_style: Some(role.into()),
+        })
+    };
+    let shared = source("keyword", "diff.added.shared");
+    let Some(StyleColor::Rgb { red, green, blue }) = shared.foreground else {
+        panic!("the keyword should keep its syntax color")
+    };
+    assert!(red < 172 && green < 178 && blue < 190);
+    assert_eq!(shared.background, Some(tint));
+    assert_eq!(
+        source("comment", "diff.added.shared"),
+        source("comment", "diff.added")
+    );
     let untinted = Span {
         text: "a".into(),
         style: "comment".into(),

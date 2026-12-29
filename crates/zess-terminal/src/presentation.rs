@@ -38,10 +38,12 @@ pub(crate) fn diff_filler_char(options: Option<&Value>) -> char {
         .unwrap_or(' ')
 }
 
-pub(crate) fn diff_filler(ch: char, width: usize) -> Span {
+pub(crate) fn diff_filler(ch: char, width: usize, change: Option<ChangedLineStyle>) -> Span {
     Span {
         text: std::iter::repeat_n(ch, width).collect(),
-        style: "diff.filler".into(),
+        style: change
+            .map_or("diff.filler", ChangedLineStyle::body_style)
+            .into(),
         base_style: None,
     }
 }
@@ -71,8 +73,15 @@ impl ChangedLine {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DiffEmphasis {
+    Changed,
+    Shared,
+}
+
 pub(crate) enum InlineChange<'a> {
     Words(&'a [Range<usize>]),
+    Replacement(&'a [Range<usize>]),
     Indentation(Range<usize>),
 }
 
@@ -97,22 +106,32 @@ impl ChangedLineStyle {
         }
     }
 
-    pub(crate) fn is_source(span: &Span) -> bool {
+    pub(crate) fn source_emphasis(span: &Span) -> Option<DiffEmphasis> {
         let role = span.base_style.as_deref().unwrap_or(&span.style);
+        let shared = role.strip_suffix(".shared");
+        let role = shared.unwrap_or(role);
         let role = role.strip_suffix(".staged").unwrap_or(role);
         if !matches!(
             role.strip_suffix(".word").unwrap_or(role),
             "diff.added" | "diff.deleted"
         ) {
-            return false;
+            return None;
         }
         // Gutters and editor overlays can inherit the line tint but own their foreground.
         let top = span.style.as_str();
-        !matches!(
+        if matches!(
             top,
             JUMP_LABEL_STYLE | MATCH_STYLE | zess_ui::WRAP_INDICATOR_STYLE
-        ) && !matches!(top.split('.').next(), Some("added" | "deleted" | "cursor"))
-            && SelectionStyle::parse(top).is_none()
+        ) || matches!(top.split('.').next(), Some("added" | "deleted" | "cursor"))
+            || SelectionStyle::parse(top).is_some()
+        {
+            return None;
+        }
+        Some(if shared.is_some() {
+            DiffEmphasis::Shared
+        } else {
+            DiffEmphasis::Changed
+        })
     }
 
     const fn body_style(self) -> &'static str {
@@ -121,6 +140,15 @@ impl ChangedLineStyle {
             (ChangedLine::Deleted, HunkMarker::Staged) => "diff.deleted.staged",
             (ChangedLine::Added, HunkMarker::Unstaged) => "diff.added",
             (ChangedLine::Deleted, HunkMarker::Unstaged) => "diff.deleted",
+        }
+    }
+
+    const fn shared_style(self) -> &'static str {
+        match (self.change, self.marker) {
+            (ChangedLine::Added, HunkMarker::Staged) => "diff.added.staged.shared",
+            (ChangedLine::Deleted, HunkMarker::Staged) => "diff.deleted.staged.shared",
+            (ChangedLine::Added, HunkMarker::Unstaged) => "diff.added.shared",
+            (ChangedLine::Deleted, HunkMarker::Unstaged) => "diff.deleted.shared",
         }
     }
 
@@ -169,19 +197,13 @@ impl ChangedLineStyle {
         positions: &[usize],
         inline: &InlineChange<'_>,
     ) {
-        let (ranges, highlight) = match inline {
-            InlineChange::Words(ranges) => (*ranges, self.word_style()),
-            InlineChange::Indentation(range) => (std::slice::from_ref(range), self.word_style()),
+        let (ranges, rest) = match inline {
+            InlineChange::Words(ranges) => (*ranges, self.body_style()),
+            InlineChange::Replacement(ranges) => (*ranges, self.shared_style()),
+            InlineChange::Indentation(range) => (std::slice::from_ref(range), self.shared_style()),
         };
         paint_source_ranges(spans, positions, ranges, |span, matched| {
-            self.paint_span(
-                span,
-                if matched {
-                    highlight
-                } else {
-                    self.body_style()
-                },
-            );
+            self.paint_span(span, if matched { self.word_style() } else { rest });
         });
         self.pad(spans, width);
     }

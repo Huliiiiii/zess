@@ -728,13 +728,41 @@ fn trailing_split_padding_maps_selection_to_eof_and_cursor_to_the_last_line() {
 }
 
 #[test]
-fn single_file_hunk_jumps_reveal_both_sides_and_keep_visible_changes_in_place() {
+fn worktree_hunk_motion_and_stage_advance_center_offscreen_destinations() {
+    let context = "context\n".repeat(20);
+    let baseline = format!("{context}old one\n{context}old two\n{context}");
+    let current = format!("{context}new one\n{context}new two\n{context}");
+    let (editor, mut documents) = staged_comparison(&baseline, &current);
+    let pane = editor.pane;
+    let text = documents.text_for_view(pane).unwrap();
+    let lines = ComparisonLines::default();
+    lines.set_changes(text, compare_lines(&baseline, &current));
+    text.render(pane.view_id, 40, 11, true);
+
+    lines
+        .move_worktree_hunk(pane, HunkMotion::Next, &mut documents)
+        .unwrap();
+    let text = documents.text_for_view(pane).unwrap();
+    assert_eq!(text.view(pane.view_id).cursor().0, 20);
+    assert_eq!(text.render(pane.view_id, 40, 11, true).cursor.unwrap().1, 5);
+
+    lines.advance_worktree_hunk(pane, &mut documents);
+    let text = documents.text_for_view(pane).unwrap();
+    assert_eq!(text.view(pane.view_id).cursor().0, 41);
+    assert_eq!(text.render(pane.view_id, 40, 11, true).cursor.unwrap().1, 5);
+}
+
+#[test]
+fn single_file_jumps_center_visible_hunks_and_reveal_both_sides_after_staging() {
+    let opening = "opening\n".repeat(6);
     let context = "context\n".repeat(30);
     let old = format!(
-        "header\nold first\n{context}old one\nold two\nold three\nold four\n{context}old last"
+        "{opening}old first\n{context}old one\nold two\nold three\nold four\n{context}old last"
     );
-    let new = format!("header\nnew first\n{context}new one\nnew two\n{context}new last");
-    for (layout, expected_row, last_old) in [(Layout::Split, 4, 7), (Layout::Unified, 7, 6)] {
+    let new = format!("{opening}new first\n{context}new one\nnew two\n{context}new last");
+    for (layout, first_row, expected_row, last_old) in
+        [(Layout::Split, 5, 4, 7), (Layout::Unified, 6, 7, 6)]
+    {
         let (mut editor, mut documents) = staged_comparison(&old, &new);
         editor.layout = layout;
         let area = PreviewArea {
@@ -769,7 +797,8 @@ fn single_file_hunk_jumps_reveal_both_sides_and_keep_visible_changes_in_place() 
         let before = render(&mut editor, &mut documents);
         editor.move_hunk(HunkMotion::First, &mut documents).unwrap();
         let first = render(&mut editor, &mut documents);
-        assert_eq!(row(&before, "new first"), row(&first, "new first"));
+        assert_eq!(row(&before, "new first"), first_row + 2);
+        assert_eq!(row(&first, "new first"), first_row);
 
         editor.prepare_stage_jump(&documents);
         editor.advance_stage();

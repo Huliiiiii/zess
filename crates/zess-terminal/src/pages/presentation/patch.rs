@@ -1,10 +1,12 @@
+mod motion;
+
 use std::{ops::Range, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use zess_git::{DiffSide, DiffSource, patch::LineKind};
-use zess_plugin::PreviewArea;
 use zess_plugin::review::{IndexRepresentation, ReviewQuote, ReviewSource};
+use zess_plugin::{MultiBuffer, PreviewArea};
 use zess_text::{
     PreviewViewport, RenderResult, TextBuffer,
     diff::{Diff, Selection},
@@ -13,6 +15,7 @@ use zess_ui::{FrameRow, SELECTION_MATCH_STYLE, scroll_with_margin, spans_width};
 
 use super::{PREVIEW_VIEW, span};
 use crate::{
+    multi_buffer::{SectionLayout, SectionPosition, render_lines},
     pages::live_diff::{Layout, PatchProjection, SectionSource, header},
     presentation::{ChangedLine, DiffRowLayout, HunkMarker, diff_filler, diff_filler_char},
 };
@@ -25,10 +28,11 @@ struct Source {
 }
 
 impl Source {
-    fn new(diff: &Diff, side: SectionSource) -> Self {
+    fn new(diff: &Diff, rows: Range<usize>, side: SectionSource, path: &str) -> Self {
         let mut content = String::new();
         let mut raw = Vec::new();
-        for (row, metadata) in diff.index.rows.iter().enumerate() {
+        for row in rows {
+            let metadata = &diff.index.rows[row];
             if match side {
                 SectionSource::Baseline => metadata.old_line.is_none(),
                 SectionSource::Current => metadata.new_line.is_none(),
@@ -49,16 +53,6 @@ impl Source {
             .strip_suffix("\r\n")
             .or_else(|| content.strip_suffix('\n'))
             .unwrap_or(&content);
-        let path = match diff.files.as_slice() {
-            [file] if side == SectionSource::Baseline => file
-                .target
-                .original_path
-                .as_ref()
-                .unwrap_or(&file.target.path)
-                .as_str(),
-            [file] => &file.target.path,
-            _ => "",
-        };
         Self {
             buffer: TextBuffer::new_remote_preview(content, Path::new(path)),
             raw,
@@ -81,140 +75,219 @@ impl Source {
     }
 }
 
-#[derive(Default)]
-struct PatchLayout {
-    len: usize,
-    headers: Vec<usize>,
-}
-
-impl PatchLayout {
-    fn add_headers(&mut self, files: usize) {
-        while self.headers.len() < files {
-            self.headers.push(self.len);
-            self.len += 1;
-        }
-    }
-
-    fn push(&mut self, diff: &Diff, raw: usize) -> usize {
-        if diff.files.len() > 1
-            && let Some(file) = diff.file_index(raw)
-        {
-            self.add_headers(file + 1);
-        }
-        let row = self.len;
-        self.len += 1;
-        row
-    }
-
-    fn finish(&mut self, diff: &Diff) {
-        if diff.files.len() > 1 {
-            self.add_headers(diff.files.len());
-        }
-    }
-
-    fn paint(&self, diff: &Diff, width: usize, render: &mut RenderResult) {
-        let start = self.headers.partition_point(|&row| row < render.scroll);
-        for (&row, file) in self.headers[start..].iter().zip(&diff.files[start..]) {
-            let Some(line) = render.rows.get_mut(row - render.scroll) else {
-                break;
-            };
-            *line = header(&file.target.path, width);
-        }
-    }
-}
-
-pub(super) struct Highlight<'a> {
-    pub(super) selection: &'a Selection,
-    pub(super) search_match: bool,
-}
-
-pub(super) struct DiffText {
+struct Section {
+    raw: Range<usize>,
     before: Source,
     after: Source,
     projection: PatchProjection,
-    split: PatchLayout,
-    unified: PatchLayout,
-    pub(super) layout: Layout,
-    pub(super) side: SectionSource,
-    patch_selection: Option<(Vec<zess_text::Cursor>, zess_text::TextMode)>,
-    last_cursor: Option<usize>,
+    split_rows: usize,
+    unified_rows: usize,
 }
 
-impl DiffText {
-    pub(super) fn new(diff: &Diff, raw: Option<usize>) -> Option<Box<Self>> {
-        let mut before = Source::new(diff, SectionSource::Baseline);
-        let mut after = Source::new(diff, SectionSource::Current);
-        if before.raw.is_empty() && after.raw.is_empty() {
-            return None;
-        }
+impl Section {
+    fn new(diff: &Diff, file: usize, raw: Range<usize>) -> Self {
+        let target = &diff.files[file].target;
+        let mut before = Source::new(
+            diff,
+            raw.clone(),
+            SectionSource::Baseline,
+            target.original_path.as_deref().unwrap_or(&target.path),
+        );
+        let mut after = Source::new(diff, raw.clone(), SectionSource::Current, &target.path);
+        let blocks = &diff.index.blocks;
+        let start = blocks.partition_point(|b| *b.start() < raw.start);
+        let end = blocks.partition_point(|b| *b.start() < raw.end);
         let projection = PatchProjection::new(
             (&before.buffer, &before.raw),
             (&after.buffer, &after.raw),
-            &diff.index.blocks,
+            &blocks[start..end],
         );
-        let mut split = PatchLayout::default();
+        let mut split_rows = 0;
         for (left, right) in projection.rows() {
-            let raw = match (left, right) {
-                (Some(line), _) => before.raw[line],
-                (_, Some(line)) => after.raw[line],
-                _ => unreachable!("each projected row belongs to at least one side"),
-            };
-            let row = split.push(diff, raw);
             if left.is_some() {
-                before.split.push(row);
+                before.split.push(split_rows);
             }
             if right.is_some() {
-                after.split.push(row);
+                after.split.push(split_rows);
             }
+            split_rows += 1;
         }
-        split.finish(diff);
-        let mut unified = PatchLayout::default();
-        for raw in 0..diff.index.rows.len() {
-            let left = before.raw.get(before.unified.len()) == Some(&raw);
-            let right = after.raw.get(after.unified.len()) == Some(&raw);
-            if !left && !right {
-                continue;
-            }
-            let row = unified.push(diff, raw);
+        let mut unified_rows = 0;
+        for row in raw.clone() {
+            let left = before.raw.get(before.unified.len()) == Some(&row);
+            let right = after.raw.get(after.unified.len()) == Some(&row);
             if left {
-                before.unified.push(row);
+                before.unified.push(unified_rows);
             }
             if right {
-                after.unified.push(row);
+                after.unified.push(unified_rows);
             }
+            unified_rows += usize::from(left || right);
         }
-        unified.finish(diff);
-        let mut text = Box::new(Self {
+        Self {
+            raw,
             before,
             after,
             projection,
-            split,
-            unified,
-            layout: Layout::Split,
-            side: SectionSource::Current,
-            patch_selection: None,
-            last_cursor: None,
-        });
-        text.goto_raw(raw);
-        Some(text)
+            split_rows,
+            unified_rows,
+        }
     }
 
-    const fn source(&self) -> &Source {
-        match self.side {
+    const fn source(&self, side: SectionSource) -> &Source {
+        match side {
             SectionSource::Baseline => &self.before,
             SectionSource::Current => &self.after,
         }
     }
 
-    const fn opposite(&self) -> (&Source, SectionSource) {
+    const fn rows(&self, layout: Layout) -> usize {
+        match layout {
+            Layout::Split => self.split_rows,
+            Layout::Unified => self.unified_rows,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Highlight<'a> {
+    pub(super) selection: &'a Selection,
+    pub(super) search_match: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Point {
+    file: usize,
+    offset: usize,
+}
+
+#[derive(PartialEq)]
+pub(super) struct PatchJump {
+    file: zess_git::DiffTarget,
+    side: SectionSource,
+    cursors: Vec<zess_text::Cursor>,
+    primary: usize,
+    mode: zess_text::TextMode,
+    anchor: Option<(zess_git::DiffTarget, usize)>,
+    patch_selected: bool,
+}
+
+pub(super) struct DiffText {
+    sections: MultiBuffer<Section>,
+    active: usize,
+    pub(super) layout: Layout,
+    pub(super) side: SectionSource,
+    patch_selection: Option<(Vec<zess_text::Cursor>, zess_text::TextMode)>,
+    // Helix owns the full selection whenever both endpoints are in one document.
+    other_anchor: Option<Point>,
+    last_cursor: Option<usize>,
+    pending_hunk: Option<usize>,
+}
+
+impl DiffText {
+    pub(super) fn new(diff: &Diff, raw: Option<usize>) -> Option<Box<Self>> {
+        let mut end = 0;
+        let sections: Vec<_> = (0..diff.files.len())
+            .map(|file| {
+                let start = end;
+                while diff.file_index(end) == Some(file) {
+                    end += 1;
+                }
+                Section::new(diff, file, start..end)
+            })
+            .collect();
+        let active = sections
+            .iter()
+            .position(|section| section.unified_rows > 0)?;
+        let mut text = Box::new(Self {
+            sections: MultiBuffer::new(sections),
+            active,
+            layout: Layout::Split,
+            side: SectionSource::Current,
+            patch_selection: None,
+            other_anchor: None,
+            last_cursor: None,
+            pending_hunk: None,
+        });
+        text.goto_raw(raw);
+        Some(text)
+    }
+
+    fn file_index(&self, raw: usize) -> usize {
+        self.sections
+            .documents()
+            .partition_point(|section| section.raw.end <= raw)
+    }
+
+    fn source(&self) -> &Source {
+        self.sections.documents()[self.active].source(self.side)
+    }
+
+    const fn opposite(&self) -> SectionSource {
         match self.side {
-            SectionSource::Baseline => (&self.after, SectionSource::Current),
-            SectionSource::Current => (&self.before, SectionSource::Baseline),
+            SectionSource::Baseline => SectionSource::Current,
+            SectionSource::Current => SectionSource::Baseline,
         }
     }
 
-    pub(super) const fn buffer(&self) -> &TextBuffer {
+    pub(super) fn buffer(&self) -> &TextBuffer {
         &self.source().buffer
+    }
+
+    pub(super) fn jump(&self, diff: &Diff) -> PatchJump {
+        let view = self.buffer().view(PREVIEW_VIEW);
+        PatchJump {
+            file: diff.files[self.active].target.clone(),
+            side: self.side,
+            cursors: self.buffer().selections(PREVIEW_VIEW),
+            primary: view.selection().primary_index(),
+            mode: view.text_mode(),
+            anchor: self
+                .other_anchor
+                .map(|point| (diff.files[point.file].target.clone(), point.offset)),
+            patch_selected: self.patch_selected(),
+        }
+    }
+
+    pub(super) fn restore_jump(&mut self, diff: &Diff, jump: &PatchJump) -> bool {
+        let file_index = |target: &zess_git::DiffTarget| {
+            diff.files.iter().position(|file| file.target == *target)
+        };
+        let Some(file) = file_index(&jump.file) else {
+            return false;
+        };
+        let source = self.sections.documents()[file].source(jump.side);
+        if jump
+            .cursors
+            .iter()
+            .any(|cursor| cursor.row.max(cursor.anchor_row) >= source.raw.len())
+        {
+            return false;
+        }
+        let anchor = if let Some((target, offset)) = &jump.anchor {
+            let Some(file) = file_index(target) else {
+                return false;
+            };
+            Some(Point {
+                file,
+                offset: *offset,
+            })
+        } else {
+            None
+        };
+        self.focus(file, jump.side);
+        self.other_anchor = anchor;
+        let buffer = self.buffer_mut();
+        buffer.set_selections(PREVIEW_VIEW, &jump.cursors, jump.primary);
+        buffer
+            .set_text_mode(PREVIEW_VIEW, jump.mode.clone())
+            .expect("the jump captured a read-only preview mode");
+        self.patch_selection = None;
+        if jump.patch_selected {
+            self.mark_patch_selection();
+        }
+        self.last_cursor = None;
+        true
     }
 
     pub(super) fn restore_selection(&mut self, previous: &Self, old: &Diff, new: &Diff) -> bool {
@@ -229,6 +302,7 @@ impl DiffText {
             let Some(raw) = new.matching_row(old, rows[0]) else {
                 return false;
             };
+            self.active = self.file_index(raw);
             let source = &self.source().raw;
             let Ok(start) = source.binary_search(&raw) else {
                 return false;
@@ -247,6 +321,34 @@ impl DiffText {
             cursor.row = start + (cursor.row - origin);
             cursor.anchor_row = start + (cursor.anchor_row - origin);
         }
+        if let Some(anchor) = previous.other_anchor {
+            let old_sections = previous.sections.documents();
+            let start = anchor.file.min(previous.active);
+            let end = anchor.file.max(previous.active);
+            let Some(first) = self.active.checked_sub(previous.active - start) else {
+                return false;
+            };
+            let Some(sections) = self.sections.documents().get(first..=first + (end - start))
+            else {
+                return false;
+            };
+            for (current, prior) in sections.iter().zip(&old_sections[start..=end]) {
+                let current = &current.source(self.side).raw;
+                let prior = &prior.source(self.side).raw;
+                if current.len() != prior.len()
+                    || !current
+                        .iter()
+                        .zip(prior)
+                        .all(|(&row, &original)| new.same_source_row(row, old, original))
+                {
+                    return false;
+                }
+            }
+            self.other_anchor = Some(Point {
+                file: first + (anchor.file - start),
+                offset: anchor.offset,
+            });
+        }
         let view = previous.buffer().view(PREVIEW_VIEW);
         let buffer = self.buffer_mut();
         buffer.set_selections(PREVIEW_VIEW, &cursors, view.selection().primary_index());
@@ -261,21 +363,27 @@ impl DiffText {
         true
     }
 
-    pub(super) const fn buffer_mut(&mut self) -> &mut TextBuffer {
+    pub(super) fn buffer_mut(&mut self) -> &mut TextBuffer {
+        let section = &mut self.sections.documents_mut()[self.active];
         match self.side {
-            SectionSource::Baseline => &mut self.before.buffer,
-            SectionSource::Current => &mut self.after.buffer,
+            SectionSource::Baseline => &mut section.before.buffer,
+            SectionSource::Current => &mut section.after.buffer,
         }
     }
 
     pub(super) fn poll_syntax(&mut self) -> bool {
-        self.before.buffer.poll_syntax() | self.after.buffer.poll_syntax()
+        let mut changed = false;
+        for section in self.sections.documents_mut() {
+            changed |= section.before.buffer.poll_syntax() | section.after.buffer.poll_syntax();
+        }
+        changed
     }
 
     pub(super) fn split(&self, diff: &Diff) -> anyhow::Result<Box<Self>> {
         let mut copy = Self::new(diff, self.cursor_raw_row())
             .expect("a preview with source text still has selectable patch rows");
         copy.side = self.side;
+        copy.other_anchor = self.other_anchor;
         copy.layout = self.layout;
         let state = self.buffer().view(PREVIEW_VIEW).workspace_state();
         copy.buffer_mut().restore_view(
@@ -291,7 +399,7 @@ impl DiffText {
         Ok(copy)
     }
 
-    pub(super) fn focus_side(&mut self, diff: &Diff, side: SectionSource) -> bool {
+    pub(super) fn focus_side(&mut self, side: SectionSource) -> bool {
         if self.side == side {
             return false;
         }
@@ -299,39 +407,30 @@ impl DiffText {
         let Some(&display) = self.source().display(self.layout).get(line) else {
             return false;
         };
-        let target = match side {
-            SectionSource::Baseline => &self.before,
-            SectionSource::Current => &self.after,
-        };
-        let file = diff.file_index(self.source().raw[line]);
-        let first = target
-            .raw
-            .partition_point(|&row| diff.file_index(row) < file);
-        let end = target
-            .raw
-            .partition_point(|&row| diff.file_index(row) <= file);
-        if first == end {
+        let target = self.sections.documents()[self.active].source(side);
+        if target.raw.is_empty() {
             return false;
         }
-        let line = first
-            + target.display(self.layout)[first..end]
-                .partition_point(|&row| row < display)
-                .min(end - first - 1);
-        self.side = side;
+        let line = target
+            .display(self.layout)
+            .partition_point(|&row| row < display)
+            .min(target.raw.len() - 1);
+        self.focus(self.active, side);
         self.buffer_mut().goto_line(PREVIEW_VIEW, line);
         self.patch_selection = None;
         true
     }
 
     pub(super) fn goto_raw(&mut self, raw: Option<usize>) {
+        self.pending_hunk = None;
+        self.other_anchor = None;
         if let Some(row) = raw {
-            if self.before.raw.binary_search(&row).is_err() {
-                self.side = SectionSource::Current;
-            } else if self.after.raw.binary_search(&row).is_err() {
-                self.side = SectionSource::Baseline;
+            self.active = self.file_index(row);
+            if self.source().raw.binary_search(&row).is_err() {
+                self.side = self.opposite();
             }
         } else if self.source().raw.is_empty() {
-            self.side = self.opposite().1;
+            self.side = self.opposite();
         }
         let line = raw
             .and_then(|r| self.source().raw.binary_search(&r).ok())
@@ -341,12 +440,14 @@ impl DiffText {
         self.last_cursor = None;
     }
 
-    pub(super) fn mark_patch_selection(&mut self) {
+    fn mark_patch_selection(&mut self) {
         let cursors = self.buffer().selections(PREVIEW_VIEW);
-        if cursors.iter().any(|cursor| {
-            self.selected_rows(cursor)
-                .is_some_and(|rows| rows.windows(2).any(|pair| pair[1] != pair[0] + 1))
-        }) {
+        if self.other_anchor.is_some()
+            || cursors.iter().any(|cursor| {
+                self.selected_rows(cursor)
+                    .is_some_and(|rows| rows.windows(2).any(|pair| pair[1] != pair[0] + 1))
+            })
+        {
             // A drag on one side must not select changes from the opposite column.
             self.patch_selection = None;
             return;
@@ -369,6 +470,11 @@ impl DiffText {
         }
     }
 
+    pub(super) fn has_explicit_selection(&self) -> bool {
+        self.other_anchor.is_some()
+            || crate::pages::live_diff::has_explicit_selection(self.buffer(), PREVIEW_VIEW)
+    }
+
     fn selected_rows(&self, cursor: &zess_text::Cursor) -> Option<&[usize]> {
         let start = cursor.row.min(cursor.anchor_row);
         let end = cursor.row.max(cursor.anchor_row);
@@ -376,6 +482,10 @@ impl DiffText {
     }
 
     pub(super) fn review_quote(&self, diff: &Diff, selection: &Selection) -> Result<ReviewQuote> {
+        ensure!(
+            self.other_anchor.is_none(),
+            "Select consecutive lines from one file and one side of the diff"
+        );
         if self.patch_selected() {
             let row = selection.row().context("Select a source line to comment")?;
             // The default block highlight follows the cursor without extending its selection.
@@ -468,25 +578,72 @@ impl DiffText {
         self.source().raw.get(line).copied()
     }
 
-    pub(super) fn visible_target(&self, diff: &Diff, visible: Range<usize>) -> Option<usize> {
+    fn layout_rows(&self) -> SectionLayout<impl Fn(usize) -> usize + '_> {
+        let sections = self.sections.documents();
+        SectionLayout::new(sections.len(), move |file| sections[file].rows(self.layout))
+    }
+
+    // The compact single-file preview omits the file header.
+    fn origin(&self) -> SectionPosition {
+        SectionPosition {
+            file: 0,
+            row: usize::from(self.sections.documents().len() == 1),
+        }
+    }
+
+    fn position(&self, row: usize) -> SectionPosition {
+        self.layout_rows()
+            .shifted(self.origin(), isize::try_from(row).unwrap_or(isize::MAX))
+    }
+
+    fn cursor_row(&self) -> Option<usize> {
         let source = self.source();
-        let lines = source.visible(self.layout, &visible);
-        if lines.contains(&source.buffer.view(PREVIEW_VIEW).cursor().0) {
+        let line = source.buffer.view(PREVIEW_VIEW).cursor().0;
+        let cursor = SectionPosition {
+            file: self.active,
+            row: source.display(self.layout).get(line)? + 1,
+        };
+        self.layout_rows()
+            .offset(self.origin(), cursor, usize::MAX)
+            .map(isize::unsigned_abs)
+    }
+
+    pub(super) fn visible_target(&self, diff: &Diff, visible: Range<usize>) -> Option<usize> {
+        if self.cursor_row().is_some_and(|row| visible.contains(&row)) {
             return None;
         }
-        let target = |source: &Source| {
-            let lines = source.visible(self.layout, &visible);
-            let rows = &source.raw[lines];
-            rows.iter()
-                .copied()
-                .find(|&row| diff.index.rows[row].block.is_some())
-                .or_else(|| rows.get(rows.len() / 2).copied())
+        let area = PreviewArea {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: visible.len(),
         };
-        target(source).or_else(|| target(self.opposite().0))
+        let sections = self
+            .layout_rows()
+            .visible(self.position(visible.start), area);
+        for section in sections {
+            let rows = section.first_display_row..section.first_display_row + section.body.height;
+            for side in [self.side, self.opposite()] {
+                let source = self.sections.documents()[section.file].source(side);
+                let raw = &source.raw[source.visible(self.layout, &rows)];
+                if !raw.is_empty() {
+                    return raw
+                        .iter()
+                        .copied()
+                        .find(|&row| diff.index.rows[row].block.is_some())
+                        .or_else(|| raw.get(raw.len() / 2).copied());
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn hit(&self, area: PreviewArea, x: usize, row: usize) -> Option<PatchHit> {
-        let hit = |source: &Source, side| {
+        let position = self.position(row);
+        let section = &self.sections.documents()[position.file];
+        let row = position.row.checked_sub(1)?;
+        let hit = |side| {
+            let source = section.source(side);
             let line = source.display(self.layout).binary_search(&row).ok()?;
             Some(PatchHit {
                 raw: source.raw[line],
@@ -494,26 +651,67 @@ impl DiffText {
             })
         };
         if self.layout == Layout::Unified {
-            let (other, side) = self.opposite();
-            return hit(self.source(), self.side).or_else(|| hit(other, side));
+            return hit(self.side).or_else(|| hit(self.opposite()));
         }
         let (left, right) = area.split_preview();
         if x < left.x + left.width {
-            hit(&self.before, SectionSource::Baseline)
+            hit(SectionSource::Baseline)
         } else if x >= right.x {
-            hit(&self.after, SectionSource::Current)
+            hit(SectionSource::Current)
         } else {
             None
         }
     }
 
-    pub(super) fn focus_hit(&mut self, hit: PatchHit, extend: bool) -> bool {
-        let Some(side) = hit.side else { return false };
+    pub(super) fn select_at(
+        &mut self,
+        hit: PatchHit,
+        position: Option<usize>,
+        extend: bool,
+    ) -> bool {
+        let (Some(side), Some(position)) = (hit.side, position) else {
+            return false;
+        };
         if extend && self.side != side {
             return false;
         }
-        self.side = side;
+        let anchor = extend.then(|| self.anchor());
+        let file = self.file_index(hit.raw);
+        self.focus(file, side);
+        self.select_point(anchor, position);
+        self.mark_patch_selection();
         true
+    }
+
+    pub(super) fn reveal_hunk(&mut self, block: usize) {
+        self.pending_hunk = Some(block);
+        self.buffer_mut().reveal_jump(PREVIEW_VIEW);
+    }
+
+    fn hunk_offset(&self, diff: &Diff, block: usize, height: usize) -> usize {
+        let block = &diff.index.blocks[block];
+        let section = &self.sections.documents()[self.active];
+        let source = self.source();
+        let cursor = source.display(self.layout)[source.buffer.view(PREVIEW_VIEW).cursor().0];
+        let mut rows = cursor..cursor + 1;
+        for side in [&section.before, &section.after] {
+            let start = side.raw.partition_point(|row| row < block.start());
+            let end = side.raw.partition_point(|row| row <= block.end());
+            if start < end {
+                let display = side.display(self.layout);
+                rows.start = rows.start.min(display[start]);
+                rows.end = rows.end.max(display[end - 1] + 1);
+            }
+        }
+        zess_ui::jump_cursor_offset(height, rows.len(), cursor - rows.start)
+    }
+
+    pub(super) fn display_len(&self) -> usize {
+        let layout = self.layout_rows();
+        (0..self.sections.documents().len())
+            .map(|file| layout.rows(file))
+            .sum::<usize>()
+            - self.origin().row
     }
 
     pub(super) fn render(
@@ -525,70 +723,110 @@ impl DiffText {
         follow: bool,
         options: Option<&Value>,
     ) -> RenderResult {
-        let source = self.source();
-        let cursor = source
-            .display(self.layout)
-            .get(source.buffer.view(PREVIEW_VIEW).cursor().0)
-            .copied();
-        let layout = match self.layout {
-            Layout::Split => &self.split,
-            Layout::Unified => &self.unified,
-        };
-        let len = layout.len;
-        if (follow || focus && self.last_cursor.is_some() && self.last_cursor != cursor)
+        let cursor = self.cursor_row();
+        let len = self.display_len();
+        let height = viewport.height;
+        if height > 0
             && let Some(row) = cursor
         {
-            viewport.scroll = scroll_with_margin(viewport.scroll, row, viewport.height, 5);
+            let hunk = self.pending_hunk.take();
+            if self.buffer().view(PREVIEW_VIEW).jump_pending() {
+                let offset = match hunk {
+                    Some(block)
+                        if self.cursor_raw_row() == Some(*diff.index.blocks[block].start()) =>
+                    {
+                        self.hunk_offset(diff, block, height)
+                    }
+                    _ => zess_ui::jump_cursor_offset(height, 1, 0),
+                };
+                viewport.scroll = row.saturating_sub(offset);
+            } else if (follow || focus && self.last_cursor.is_some()) && self.last_cursor != cursor
+            {
+                let limit = len.saturating_sub(height).max(viewport.scroll);
+                viewport.scroll = scroll_with_margin(viewport.scroll, row, height, 5).min(limit);
+            } else if follow {
+                viewport.scroll = scroll_with_margin(viewport.scroll, row, height, 0);
+            }
+            self.last_cursor = cursor;
         }
-        self.last_cursor = cursor;
-        viewport.scroll = viewport
-            .scroll
-            .min(len.saturating_sub(viewport.height.max(1)));
-        let mut render = RenderResult {
-            scroll: viewport.scroll,
-            cursor: None,
-            source_lines: Vec::new(),
-            rows: vec![FrameRow::default(); viewport.height.min(len)],
-            hit_positions: vec![Vec::new(); viewport.height.min(len)],
-        };
-        let paint = PatchPaint {
-            diff,
-            projection: &self.projection,
-            layout: self.layout,
-            side: self.side,
-            highlight: (focus && self.patch_selected()).then_some(highlight),
-            options,
-        };
+        viewport.scroll = viewport.scroll.min(len.saturating_sub(1));
         let area = PreviewArea {
             x: 0,
             y: 0,
             width: viewport.width,
             height: viewport.height,
         };
+        let mut render = RenderResult {
+            scroll: viewport.scroll,
+            cursor: None,
+            source_lines: Vec::new(),
+            rows: Vec::with_capacity(viewport.height.min(len)),
+            hit_positions: Vec::with_capacity(viewport.height.min(len)),
+        };
+        let visible = self
+            .layout_rows()
+            .visible(self.position(viewport.scroll), area);
+        let highlight = (focus && self.patch_selected()).then_some(highlight);
         let (left, right) = match self.layout {
             Layout::Split => area.split_preview(),
             Layout::Unified => (area, area),
         };
-        paint.column(
-            &mut self.before,
-            SectionSource::Baseline,
-            left,
-            focus,
-            &mut render,
-        );
-        if self.layout == Layout::Split {
-            for row in &mut render.rows {
-                row.spans.push(span("│", "ui.window"));
+        for part in visible {
+            if part.header.is_some() {
+                render
+                    .rows
+                    .push(header(&diff.files[part.file].target.path, area.width));
+                render.hit_positions.push(Vec::new());
             }
+            if part.body.height == 0 {
+                continue;
+            }
+            let selection = self.section_selection(part.file);
+            let section = &mut self.sections.documents_mut()[part.file];
+            let mut body = RenderResult {
+                scroll: part.first_display_row,
+                cursor: None,
+                source_lines: Vec::new(),
+                rows: vec![FrameRow::default(); part.body.height],
+                hit_positions: vec![Vec::new(); part.body.height],
+            };
+            let paint = PatchPaint {
+                diff,
+                projection: &section.projection,
+                layout: self.layout,
+                side: self.side,
+                highlight,
+                selection,
+                active: part.file == self.active,
+                options,
+            };
+            paint.column(
+                &mut section.before,
+                SectionSource::Baseline,
+                left,
+                focus,
+                &mut body,
+            );
+            if self.layout == Layout::Split {
+                for row in &mut body.rows {
+                    row.spans.push(span("│", "ui.window"));
+                }
+            }
+            paint.column(
+                &mut section.after,
+                SectionSource::Current,
+                right,
+                focus,
+                &mut body,
+            );
+            if let Some((x, y)) = body.cursor {
+                render.cursor = u16::try_from(part.body.y + usize::from(y))
+                    .ok()
+                    .map(|y| (x, y));
+            }
+            render.rows.extend(body.rows);
+            render.hit_positions.extend(body.hit_positions);
         }
-        paint.column(
-            &mut self.after,
-            SectionSource::Current,
-            right,
-            focus,
-            &mut render,
-        );
-        layout.paint(diff, area.width, &mut render);
         viewport.horizontal_scroll = self.buffer().view(PREVIEW_VIEW).horizontal_scroll();
         render
     }
@@ -599,6 +837,8 @@ struct PatchPaint<'a> {
     projection: &'a PatchProjection,
     layout: Layout,
     side: SectionSource,
+    selection: Option<Range<usize>>,
+    active: bool,
     highlight: Option<Highlight<'a>>,
     options: Option<&'a Value>,
 }
@@ -612,7 +852,7 @@ impl PatchPaint<'_> {
         focused: bool,
         render: &mut RenderResult,
     ) {
-        let focused = focused && self.side == side;
+        let focused = focused && self.side == side && (self.active || self.selection.is_some());
         let layout =
             DiffRowLayout::new(area.width, self.options, Some(self.diff.line_number_width))
                 .with_change_gutter();
@@ -620,14 +860,18 @@ impl PatchPaint<'_> {
             self.layout,
             &(render.scroll..render.scroll + render.rows.len()),
         );
-        let lines = source.buffer.render_projected(
+        let lines = render_lines(
+            &mut source.buffer,
             PREVIEW_VIEW,
             layout.body_width(),
-            vec![visible.clone()],
+            visible.clone(),
             focused,
-            None,
+            self.selection
+                .as_ref()
+                .filter(|_| focused)
+                .map(std::slice::from_ref),
         );
-        if let Some((x, y)) = lines.cursor.filter(|_| focused)
+        if let Some((x, y)) = lines.cursor.filter(|_| focused && self.active)
             && let Some(&row) = source
                 .display(self.layout)
                 .get(visible.start + usize::from(y))
@@ -660,7 +904,7 @@ impl PatchPaint<'_> {
             };
             let style = change.map(|c| c.with_marker(marker));
             if let (Some(change), Some(style)) = (change, style) {
-                let ranges = self.projection.inline(raw, change);
+                let ranges = self.projection.inline(raw, line, change);
                 style.paint_ranges(&mut body.spans, layout.body_width(), &hits, &ranges);
             }
             let width = spans_width(&body.spans);
@@ -700,15 +944,33 @@ impl PatchPaint<'_> {
                 .unwrap_or_else(|| source.buffer.line_to_char(line));
             positions.resize(area.x + area.width, end);
         }
-        if self.layout == Layout::Unified {
-            return;
+        if self.layout == Layout::Split {
+            self.fill_gaps(side, &layout, area, marker, render);
         }
+    }
+
+    fn fill_gaps(
+        &self,
+        side: SectionSource,
+        layout: &DiffRowLayout,
+        area: PreviewArea,
+        marker: Option<HunkMarker>,
+        render: &mut RenderResult,
+    ) {
         let filler = diff_filler_char(self.options);
-        for row in &mut render.rows {
-            let end = area.x + area.width;
-            let width = spans_width(&row.spans);
-            if end > width {
-                row.spans.push(diff_filler(filler, end - width));
+        let change = match side {
+            SectionSource::Baseline => ChangedLine::Deleted,
+            SectionSource::Current => ChangedLine::Added,
+        };
+        let style = Some(change.with_marker(marker));
+        for (offset, interior) in self.projection.gaps(side, render.scroll, render.rows.len()) {
+            let row = &mut render.rows[offset];
+            if interior {
+                let body = vec![diff_filler(filler, layout.body_width(), style)];
+                row.spans
+                    .extend(layout.decorate(body, None, style, false).spans);
+            } else {
+                row.spans.push(diff_filler(filler, area.width, None));
             }
         }
     }

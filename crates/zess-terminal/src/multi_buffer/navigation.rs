@@ -72,6 +72,16 @@ impl<S: Copy + Eq> Navigation<S> {
         path
     }
 
+    /// A fold marker sits between visible lines. Its source cursor can be
+    /// anywhere inside the fold, so the next run starts without a text cursor.
+    pub fn start_after_gap(&mut self) -> bool {
+        if self.started {
+            return false;
+        }
+        self.started = true;
+        true
+    }
+
     pub fn visit(&mut self, source: S, text: &TextBuffer, lines: Range<usize>) -> bool {
         let first = self.origin.file == self.file && self.origin.source == source;
         let at_origin = first && {

@@ -501,7 +501,7 @@ impl Row {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SelectableRow(usize);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Selection {
     Block {
         head: Option<SelectableRow>,

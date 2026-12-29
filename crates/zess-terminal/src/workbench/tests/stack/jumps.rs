@@ -1016,3 +1016,403 @@ fn undoing_a_close_keeps_the_jump_layer_until_redo_closes_it() {
     native(&mut w, &state, "jump-forward");
     assert_eq!(buffers(&w, 1), [7]);
 }
+
+fn open_history(terminal: &mut Terminal) {
+    terminal
+        .workbench
+        .apply_request(
+            HostRequest::OpenBuffer {
+                focus: true,
+                kind: "git-history".into(),
+                argument: json!({}),
+            },
+            &terminal.state,
+        )
+        .unwrap();
+}
+
+fn publish_history(terminal: &mut Terminal, rows: &[&str], requests: Vec<HostRequest>) {
+    let subscription_id = terminal.workbench.pages.subscription().unwrap();
+    terminal
+        .workbench
+        .apply_resource(
+            ResourceUpdate {
+                subscription_id,
+                generation: 0,
+                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                kind: ResourceUpdateKind::default(),
+                document: None,
+                document_scoped: false,
+                metadata: None,
+                output: PluginOutput {
+                    display: Some(zess_ui::Display {
+                        rows: rows.iter().map(|id| item(id)).collect(),
+                        ..Default::default()
+                    }),
+                    selection: Some(single_selection(rows[0])),
+                    requests,
+                    ..Default::default()
+                },
+            },
+            &terminal.state,
+        )
+        .unwrap();
+}
+
+#[test]
+fn history_jumps_restore_the_file_list_then_the_requested_commit_then_the_previous_page() {
+    let mut terminal = Terminal::document("source");
+    terminal.bindings(&[
+        ("global", "normal", &["C-o"], "jump-backward"),
+        ("global", "normal", &["C-i"], "jump-forward"),
+    ]);
+    terminal.open_files(vec![item("original")], vec![]);
+    let previous = terminal.active_page().page_id;
+    open_history(&mut terminal);
+    publish_history(&mut terminal, &["one", "two"], vec![]);
+    let commits = terminal.active_page().page_id;
+    let subscription = terminal.workbench.pages.subscription().unwrap();
+    let origin = terminal
+        .workbench
+        .page_command_origin(subscription, &single_selection("one"));
+    terminal.native("data.move-down");
+    assert_eq!(terminal.workbench.pages.primary_item(), Some("two"));
+    terminal
+        .workbench
+        .apply_page_result(
+            commits,
+            subscription,
+            vec![Navigation::Push {
+                focus: false,
+                kind: "git-commit-files".into(),
+                argument: json!({"commit": "one"}),
+            }],
+            None,
+            origin,
+            &terminal.state,
+        )
+        .unwrap()
+        .unwrap();
+    let files = terminal.active_page().page_id;
+    let preview = || HostRequest::Preview {
+        path: "file".into(),
+        content: zess_plugin::PreviewContent::Text {
+            text: "historical".into(),
+        },
+        focus: true,
+    };
+    publish_history(&mut terminal, &["file"], vec![preview()]);
+    assert!(terminal.active_page().preview.unwrap().focused);
+
+    terminal.key("C-o");
+    publish_history(&mut terminal, &["file"], vec![preview()]);
+    assert_eq!(terminal.active_page().page_id, files);
+    assert!(!terminal.active_page().preview.unwrap().focused);
+    terminal.key("C-o");
+    assert_eq!(terminal.active_page().page_id, commits);
+    assert_eq!(terminal.workbench.pages.primary_item(), Some("one"));
+    terminal.key("C-o");
+    assert_eq!(terminal.active_page().page_id, previous);
+    assert_eq!(terminal.workbench.pages.stack_positions().len(), 1);
+
+    terminal.key("C-i");
+    assert_eq!(terminal.active_page().page_id, commits);
+    terminal.key("C-i");
+    assert_eq!(terminal.active_page().page_id, files);
+    terminal.key("C-i");
+    publish_history(&mut terminal, &["file"], vec![preview()]);
+    assert!(terminal.active_page().preview.unwrap().focused);
+    terminal.key("3");
+    terminal.key("C-o");
+    assert_eq!(terminal.active_page().page_id, previous);
+    terminal.key("C-i");
+    terminal
+        .workbench
+        .apply_request(HostRequest::Close, &terminal.state)
+        .unwrap();
+    terminal.key("C-o");
+    assert_eq!(terminal.active_page().page_id, previous);
+}
+
+#[test]
+fn history_returns_to_the_sidebar_before_the_project_diff_or_commits_load() {
+    let mut terminal = Terminal::document("source");
+    terminal
+        .workbench
+        .open_git_sidebar(&terminal.state)
+        .unwrap();
+    let sidebar = terminal.active_view();
+    assert!(terminal.workbench.git_sidebar_focused());
+    open_history(&mut terminal);
+    let target = terminal.active_view();
+    assert_ne!(target, sidebar);
+    let commits = terminal.active_page().page_id;
+    terminal.native("jump-backward");
+    assert_eq!(terminal.active_view(), sidebar);
+    assert!(terminal.workbench.git_sidebar_focused());
+    assert!(matches!(
+        terminal.workbench.pane_surface(target),
+        PaneSurface::ProjectDiff
+    ));
+    terminal.native("jump-forward");
+    assert_eq!(terminal.active_view(), target);
+    assert_eq!(terminal.active_page().page_id, commits);
+}
+
+fn commit_summary(commit: &str, rows: Vec<zess_ui::DisplayRow>) -> HostRequest {
+    HostRequest::PreviewGroup {
+        panes: vec![zess_plugin::PreviewPane::View {
+            id: "commit-summary".into(),
+            path: commit.into(),
+            header: "Files changed".into(),
+            loading: false,
+            key_scope: Some("git-history-preview".into()),
+            content: zess_plugin::PreviewContent::Items {
+                rows,
+                column_alignment: zess_ui::ColumnAlignment::None,
+            },
+        }],
+        layout: zess_plugin::PreviewLayout::Rows,
+        focus: false,
+    }
+}
+
+fn commit_diff(commit: &str, focus: bool) -> HostRequest {
+    let file = |path: &str, raw: &str| zess_git::FileDiff {
+        target: zess_git::DiffTarget {
+            path: path.into(),
+            original_path: None,
+        },
+        raw: raw.into(),
+        rendered: None,
+    };
+    HostRequest::PreviewGroup {
+        panes: vec![zess_plugin::PreviewPane::View {
+            id: "commit-diff".into(),
+            path: commit.into(),
+            header: String::new(),
+            loading: false,
+            key_scope: Some("git-commit-preview".into()),
+            content: zess_plugin::PreviewContent::GitDiff {
+                diff: zess_git::GitDiff {
+                    source: zess_git::DiffSource::Commit {
+                        commit: commit.into(),
+                    },
+                    commit_parent: Some("b".repeat(40)),
+                    files: vec![
+                        file("first", "@@ -1 +1 @@\n-old\n+new\n"),
+                        file(
+                            "second",
+                            "@@ -7 +12 @@\n-old_name\n+new_name\n@@ -21,2 +26,2 @@\n-old_tail\n-old_end\n+new_tail\n+new_end\n",
+                        ),
+                    ],
+                },
+            },
+        }],
+        layout: zess_plugin::PreviewLayout::Rows,
+        focus,
+    }
+}
+
+#[test]
+fn jumping_back_from_a_commit_diff_returns_to_commits_before_older_text_jumps() {
+    let mut terminal = Terminal::document("source\nsecond");
+    terminal.native("goto-file-end");
+    assert_eq!(terminal.workbench.documents.position(7, 1), Some((1, 0)));
+    open_history(&mut terminal);
+    publish_history(&mut terminal, &["one"], vec![]);
+    terminal
+        .workbench
+        .pages
+        .allow_preview_focus("git-history", "show-commit-diff");
+    publish_history(&mut terminal, &["one"], vec![commit_diff("one", false)]);
+    assert!(terminal.active_page().preview.unwrap().focused);
+    terminal.native("jump-backward");
+    assert_eq!(terminal.workbench.pages.scope(), Some("git-history"));
+    terminal.native("jump-backward");
+    assert!(
+        terminal
+            .workbench
+            .active_document(&terminal.state)
+            .is_some()
+    );
+    assert_eq!(terminal.workbench.documents.position(7, 1), Some((1, 0)));
+    terminal.native("jump-backward");
+    assert_eq!(terminal.workbench.documents.position(7, 1), Some((0, 0)));
+}
+
+#[test]
+fn jumping_back_from_the_end_of_a_commit_diff_returns_to_the_first_file_before_the_list() {
+    let mut terminal = Terminal::document("source");
+    open_history(&mut terminal);
+    publish_history(&mut terminal, &["one"], vec![commit_diff("one", true)]);
+    for (command, path) in [
+        ("goto-file-end", "second"),
+        ("jump-backward", "first"),
+        ("jump-forward", "second"),
+        ("jump-backward", "first"),
+    ] {
+        terminal.native(command);
+        assert_eq!(
+            terminal
+                .workbench
+                .pages
+                .file_references()
+                .unwrap()
+                .0
+                .as_deref(),
+            Some(path)
+        );
+    }
+    terminal.native("jump-backward");
+    assert_eq!(terminal.workbench.pages.scope(), Some("git-history"));
+}
+
+#[test]
+fn jumping_forward_restores_the_files_changed_selection_by_file_id() {
+    use zess_protocol::editor_events::EditorSelection;
+    use zess_ui::MouseKind;
+
+    let mut terminal = Terminal::document("source");
+    terminal.state.editor_options.mouse = true;
+    open_history(&mut terminal);
+    let files = vec![item("first.rs"), item("second.rs")];
+    publish_history(
+        &mut terminal,
+        &["one"],
+        vec![commit_summary("one", files.clone())],
+    );
+    let second = cell(&terminal.render(), "second.rs");
+    terminal.mouse(MouseKind::Press, second);
+    terminal.mouse(MouseKind::Release, second);
+    terminal.native("data.select-mode");
+    terminal.native("data.move-up");
+    let selection = Some(EditorSelection::Items {
+        selection: zess_plugin::ItemSelection {
+            primary: Some("first.rs".into()),
+            anchor: Some("second.rs".into()),
+            selected: vec!["first.rs".into(), "second.rs".into()],
+        },
+    });
+    assert_eq!(terminal.workbench.pages.event_selection(), selection);
+    terminal.native("jump-backward");
+    assert_eq!(terminal.workbench.pages.scope(), Some("git-history"));
+    terminal.native("jump-backward");
+    terminal.native("jump-forward");
+    let mut rows = vec![zess_ui::DisplayRow::default()];
+    rows.extend(files);
+    publish_history(&mut terminal, &["one"], vec![commit_summary("one", rows)]);
+    terminal.native("jump-forward");
+    assert_eq!(terminal.workbench.pages.mode(), Some(ModeId::SELECT));
+    assert_eq!(terminal.workbench.pages.event_selection(), selection);
+}
+
+#[test]
+fn a_failed_file_list_ends_the_pending_commit_diff_jump() {
+    let mut terminal = Terminal::document("source");
+    open_history(&mut terminal);
+    publish_history(&mut terminal, &["one"], vec![commit_diff("one", true)]);
+    terminal.native("jump-backward");
+    terminal.native("jump-backward");
+    terminal.native("jump-forward");
+    let summary = commit_summary("one", vec![item("first"), item("second")]);
+    publish_history(&mut terminal, &["one"], vec![summary]);
+    terminal.native("jump-forward");
+    let error = zess_ui::DisplayRow {
+        text: "failed to load files".into(),
+        style: "error".into(),
+        ..Default::default()
+    };
+    publish_history(
+        &mut terminal,
+        &["one"],
+        vec![commit_summary("one", vec![error])],
+    );
+    publish_history(&mut terminal, &["one"], vec![commit_diff("one", false)]);
+    assert_eq!(terminal.workbench.pages.scope(), Some("git-history"));
+}
+
+#[test]
+fn jumping_forward_waits_for_the_requested_commit_and_restores_the_old_file_selection() {
+    use zess_plugin::review::{ReviewQuote, ReviewSource};
+    use zess_ui::MouseKind;
+
+    let commit = "a".repeat(40);
+    let mut terminal = Terminal::document("source");
+    terminal.width = 200;
+    terminal.state.editor_options.mouse = true;
+    terminal.bindings(&[
+        ("global", "normal", &["C-o"], "jump-backward"),
+        ("global", "normal", &["C-i"], "jump-forward"),
+    ]);
+    open_history(&mut terminal);
+    publish_history(&mut terminal, &[&commit], vec![commit_diff(&commit, true)]);
+    let frame = terminal.render();
+    let (column, row) = cell(&frame, "old_tail");
+    terminal.mouse(MouseKind::Press, cell(&frame, "old_end"));
+    terminal.mouse(MouseKind::Drag, (column + 3, row));
+    terminal.mouse(MouseKind::Release, (column + 3, row));
+    let quote = ReviewQuote {
+        source: ReviewSource::Commit {
+            path: "second".into(),
+            commit: "b".repeat(40),
+        },
+        start_line: 21,
+        end_line: 22,
+        code: "old_tail\nold_end\n".into(),
+    };
+    assert_eq!(
+        terminal.workbench.review_quote(&terminal.state).unwrap(),
+        quote
+    );
+    let (buffer, view) = terminal.workbench.pages.preview_text().unwrap();
+    assert_eq!(buffer.view(view).cursor(), (1, 3));
+    terminal.key("C-o");
+    terminal.key("C-o");
+    assert!(
+        terminal
+            .workbench
+            .active_document(&terminal.state)
+            .is_some()
+    );
+
+    terminal.key("C-i");
+    let summary = commit_summary(&commit, vec![item("first"), item("second")]);
+    publish_history(&mut terminal, &[&commit], vec![summary.clone()]);
+    let subscription = terminal.workbench.pages.subscription().unwrap();
+    let effects = terminal.key("C-i");
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Command(CommandAction::Request {
+            target: CommandTarget::Page { subscription_id, input },
+            request: HostRequest::BufferEvent { kind, event, .. },
+        }) if *subscription_id == subscription && input.selection.primary.as_ref() == Some(&commit)
+            && kind == "git-history" && event == "show-commit-diff"
+    )));
+    for late in [
+        summary,
+        commit_summary("other", vec![zess_ui::DisplayRow::default()]),
+        commit_diff("other", true),
+    ] {
+        publish_history(&mut terminal, &[&commit], vec![late]);
+        assert_eq!(terminal.workbench.pages.scope(), Some("git-history"));
+    }
+
+    publish_history(&mut terminal, &[&commit], vec![commit_diff(&commit, false)]);
+    let (buffer, view) = terminal.workbench.pages.preview_text().unwrap();
+    assert_eq!(buffer.text(), "old_name\nold_tail\nold_end");
+    assert_eq!(buffer.view(view).cursor(), (1, 3));
+    assert_eq!(
+        terminal.workbench.review_quote(&terminal.state).unwrap(),
+        quote
+    );
+    terminal.key("C-o");
+    assert_eq!(terminal.workbench.pages.scope(), Some("git-history"));
+    terminal.key("C-o");
+    assert!(
+        terminal
+            .workbench
+            .active_document(&terminal.state)
+            .is_some()
+    );
+}

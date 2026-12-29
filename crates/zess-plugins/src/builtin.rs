@@ -282,6 +282,7 @@ impl BuiltinPlugins {
         for kind in ["files", "git-history", "git-commit-files"] {
             browser::register_preview(registry, kind);
         }
+        browser::bind_preview_scroll(registry, "git-sidebar");
         for kind in ["files", "git-sidebar"] {
             browser::register_file_actions(registry, kind, "Open source file", "Edit file");
         }
@@ -404,7 +405,6 @@ impl BuiltinPlugins {
             },
         );
         for mode in ["normal", "select"] {
-            registry.binding("git-sidebar", mode, &["H"], "git.sidebar.history");
             for scope in scopes {
                 registry.binding(scope, mode, &["space", "g", "h"], "git.sidebar.history");
             }
