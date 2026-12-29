@@ -40,11 +40,17 @@ impl ItemJump {
 
     pub fn prompt(&self) -> String {
         self.first.map_or_else(
-            || "Goto item: type a highlighted label · Esc to cancel".into(),
+            || {
+                format!(
+                    "Goto item: type a highlighted label · {} to cancel",
+                    crate::KeyLabel("Esc")
+                )
+            },
             |first| {
                 format!(
-                    "Goto item: {}_ · type the second letter · Esc to cancel",
-                    char::from(LETTERS[usize::from(first)])
+                    "Goto item: {}_ · type the second letter · {} to cancel",
+                    char::from(LETTERS[usize::from(first)]),
+                    crate::KeyLabel("Esc")
                 )
             },
         )

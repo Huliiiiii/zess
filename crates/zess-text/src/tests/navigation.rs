@@ -7,12 +7,12 @@ fn word_jump_prompts_show_which_label_letter_is_still_needed() {
     buffer.execute_command(1, "goto-word").unwrap();
     assert_eq!(
         buffer.pending_input(1),
-        "Goto word: type a two-letter label · Esc to cancel"
+        "Goto word: type a two-letter label · [Esc] to cancel"
     );
     buffer.input_text(1, "a").unwrap();
     assert_eq!(
         buffer.pending_input(1),
-        "Goto word: a_ (type the second letter) · Esc to cancel"
+        "Goto word: a_ (type the second letter) · [Esc] to cancel"
     );
     buffer.input_text(1, "a").unwrap();
     assert!(buffer.pending_input(1).is_empty());

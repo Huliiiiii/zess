@@ -182,7 +182,13 @@ impl ClientDetach {
                 );
             }
             Self::Waiting(LeaveTarget::Restart(_)) => {
-                "Synchronizing before restart… (Esc to cancel)"
+                return Some(
+                    format!(
+                        "Synchronizing before restart… ({} to cancel)",
+                        zess_ui::KeyLabel("Esc")
+                    )
+                    .into(),
+                );
             }
             Self::Sent(LeaveTarget::Restart(_)) => "Waiting for restart approval…",
             _ => return None,

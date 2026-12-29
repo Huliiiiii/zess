@@ -67,8 +67,12 @@ impl CodeActions {
     }
 
     pub(super) fn notice(&self) -> Option<SessionStatus> {
-        matches!(self.opening, Some((_, Feedback::Visible)))
-            .then(|| SessionStatus::from("Loading code actions…  Esc to cancel"))
+        matches!(self.opening, Some((_, Feedback::Visible))).then(|| {
+            SessionStatus::from(format!(
+                "Loading code actions…  {} to cancel",
+                zess_ui::KeyLabel("Esc")
+            ))
+        })
     }
 
     pub(super) fn interrupt(&mut self, escape: bool, active: &mut Connection) -> Result<bool> {

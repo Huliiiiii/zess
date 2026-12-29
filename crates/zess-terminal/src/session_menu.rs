@@ -14,7 +14,9 @@ use zess_plugin::{
     BindingCatalog, CommandCount, ConfirmationAction, ConfirmationKeys, KeyScopeId, ModeId,
 };
 use zess_protocol::SessionStatus;
-use zess_ui::{DisplayCell, DisplayRow, Frame, Span, TextStyle, fit_matches, fitting_prefix};
+use zess_ui::{
+    DisplayCell, DisplayRow, Frame, KeyLabel, Span, TextStyle, fit_matches, fitting_prefix,
+};
 
 use crate::{
     ClickTracker, ConnectionFactory, ConnectionPage, EVENT_POLL_INTERVAL, ReceivedInput,
@@ -432,7 +434,7 @@ impl SessionManagerLayer {
             }
         };
         if let Some(key) = self.editor.command_key(&context, command) {
-            append(format_args!("{key} {label}"));
+            append(format_args!("{} {label}", KeyLabel(&key)));
         }
         if !self.list.filter.is_empty() {
             append(format_args!("Filter: {}", self.list.filter.query().text));
@@ -441,7 +443,7 @@ impl SessionManagerLayer {
             && !self.list.rows.is_empty()
             && let Some(key) = self.editor.command_key(&context, FILTER)
         {
-            append(format_args!("{key} filter"));
+            append(format_args!("{} filter", KeyLabel(&key)));
         }
         status
     }

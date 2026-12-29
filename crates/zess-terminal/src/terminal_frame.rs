@@ -15,7 +15,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_error::ErrorReport;
 use zess_protocol::SessionStatus;
-use zess_ui::{CursorShape, Frame, FrameRow, Span, StyleAttribute, TextStyle, fitting_prefix};
+use zess_ui::{
+    CursorShape, Frame, FrameRow, KeyLabel, Span, StyleAttribute, TextStyle, fitting_prefix,
+};
 
 use crate::{presentation::ChangedLineStyle, style};
 
@@ -478,64 +480,47 @@ impl ErrorPages {
         let end = (self.start + self.page_size).min(self.rows.len());
         let mut rows = self.rows[self.start..end].to_vec();
         let hint = match (self.target(KeyCode::PageUp), self.target(KeyCode::PageDown)) {
-            (None, _) => "… [PgDn]",
-            (_, None) => "… [PgUp]",
-            _ => "… [PgUp]/[PgDn]",
+            (None, _) => format!("… {}", KeyLabel("PgDn")),
+            (_, None) => format!("… {}", KeyLabel("PgUp")),
+            _ => format!("… {}/{}", KeyLabel("PgUp"), KeyLabel("PgDn")),
         };
-        rows.push(clip_to_width(hint, width).0.to_owned());
+        rows.push(clip_to_width(&hint, width).0.to_owned());
         rows
     }
 }
 
 #[derive(PartialEq)]
 struct TerminalFooter {
-    left: String,
-    right: Option<(u16, String)>,
+    text: String,
     style: Option<TextStyle>,
 }
 
 impl TerminalFooter {
     fn new(frame: &Frame, width: u16, on_prompt: bool, notice: Option<&str>) -> Self {
-        let style = frame.styles.get("status").cloned();
-        if let Some(notice) = notice {
-            return Self {
-                left: clip_to_width(&sanitize(notice), usize::from(width))
-                    .0
-                    .to_owned(),
-                right: None,
-                style,
-            };
-        }
-
-        let prompt = sanitize(&frame.prompt);
-        if on_prompt {
-            return Self {
-                left: clip_to_width(&prompt, usize::from(width.saturating_sub(1)))
-                    .0
-                    .to_owned(),
-                right: None,
-                style,
-            };
-        }
-
-        let (pending, pending_width) = clip_to_width(&prompt, usize::from(width));
-        let right = (pending_width > 0).then(|| {
-            (
-                width
-                    - u16::try_from(pending_width)
-                        .expect("the clipped prompt fits the terminal width"),
-                pending.to_owned(),
-            )
-        });
-        let message_width = right
-            .as_ref()
-            .map_or(width, |(column, _)| column.saturating_sub(1));
-        Self {
-            left: clip_to_width(&sanitize(&frame.status), usize::from(message_width))
+        let width = usize::from(width);
+        let text = if let Some(notice) = notice {
+            clip_to_width(&sanitize(notice), width).0.to_owned()
+        } else if on_prompt {
+            clip_to_width(&sanitize(&frame.prompt), width.saturating_sub(1))
                 .0
-                .to_owned(),
-            right,
-            style,
+                .to_owned()
+        } else {
+            let prompt = sanitize(&frame.prompt);
+            let (pending, used) = clip_to_width(&prompt, width);
+            let status = sanitize(&frame.status);
+            let remaining = width.saturating_sub(used + usize::from(!pending.is_empty()));
+            let (message, _) = clip_to_width(&status, remaining);
+            if pending.is_empty() {
+                message.to_owned()
+            } else if message.is_empty() {
+                pending.to_owned()
+            } else {
+                format!("{pending} {message}")
+            }
+        };
+        Self {
+            text,
+            style: frame.styles.get("status").cloned(),
         }
     }
 
@@ -549,16 +534,10 @@ impl TerminalFooter {
         if let Some(style) = &self.style {
             style::apply(stdout, style)?;
         }
-        queue!(stdout, Print(&self.left))?;
+        queue!(stdout, Print(&self.text))?;
         if self.style.is_some() {
-            let end = self.right.as_ref().map_or(width, |(column, _)| *column);
-            let padding = usize::from(end) - clip_to_width(&self.left, usize::from(end)).1;
+            let padding = usize::from(width) - clip_to_width(&self.text, usize::from(width)).1;
             queue!(stdout, Print(" ".repeat(padding)))?;
-        }
-        if let Some((column, pending)) = &self.right {
-            queue!(stdout, MoveTo(*column, row), Print(pending))?;
-        }
-        if self.style.is_some() {
             queue!(stdout, ResetColor)?;
         }
         Ok(())

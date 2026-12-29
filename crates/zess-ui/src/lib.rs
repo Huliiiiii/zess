@@ -29,6 +29,14 @@ pub use viewport::{
     scroll_by_rows, scroll_limit_with_margin, scroll_margin, scroll_with_margin,
 };
 
+pub struct KeyLabel<'a>(pub &'a str);
+
+impl std::fmt::Display for KeyLabel<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}]", self.0)
+    }
+}
+
 pub const fn tree_disclosure(expanded: bool) -> &'static str {
     if expanded { "▾ " } else { "▸ " }
 }

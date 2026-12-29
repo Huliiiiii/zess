@@ -11,10 +11,11 @@ use std::{
 use anyhow::{Context, Result};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use zess_ipc::WakeSignal;
 use zess_platform::{Cancellation, CancellationToken};
 use zess_protocol::{SessionId, SessionStatus};
-use zess_ui::{Frame, FrameRow, Span};
+use zess_ui::{Frame, FrameRow, KeyLabel, Span};
 
 use crate::terminal_frame::wrapped_error_rows;
 use crate::{clip_to_width, sanitize};
@@ -106,7 +107,8 @@ impl Interaction {
         active.load(Ordering::Acquire)
     }
 
-    fn append_panel(&self, lines: &mut Vec<String>, height: u16) -> &'static str {
+    fn append_panel(&self, lines: &mut Vec<String>, height: u16) -> String {
+        let cancel = format!("{}/{} cancel", KeyLabel("Esc"), KeyLabel("Ctrl-c"));
         match self {
             Self::Sessions {
                 sessions, selected, ..
@@ -122,11 +124,16 @@ impl Interaction {
                         session.workspace
                     ));
                 }
-                "Up/Down select · Enter connect · Esc/Ctrl-c cancel"
+                format!(
+                    "{}/{} select · {} connect · {cancel}",
+                    KeyLabel("Up"),
+                    KeyLabel("Down"),
+                    KeyLabel("Enter")
+                )
             }
             Self::Confirmation { message, .. } => {
                 lines.push(message.clone());
-                "[Y]/[N] · [Esc]/[Ctrl-c] cancel"
+                format!("{}/{} · {cancel}", KeyLabel("Y"), KeyLabel("N"))
             }
             Self::Authentication {
                 message,
@@ -140,9 +147,9 @@ impl Interaction {
                     _ => input.clone(),
                 });
                 if matches!(kind, AuthenticationInputKind::Confirmation) {
-                    "Type yes or no · Enter submit · Esc/Ctrl-c cancel"
+                    format!("Type yes or no · {} submit · {cancel}", KeyLabel("Enter"))
                 } else {
-                    "Enter submit · Esc/Ctrl-c cancel"
+                    format!("{} submit · {cancel}", KeyLabel("Enter"))
                 }
             }
         }
@@ -557,6 +564,20 @@ impl ConnectionPage {
         }
     }
 
+    fn failure_hints(width: usize) -> String {
+        let retry = format!("{} retry", KeyLabel("r"));
+        let full = format!("{retry} · {}/{} exit", KeyLabel("Esc"), KeyLabel("Ctrl-c"));
+        if full.width() <= width {
+            return full;
+        }
+        let compact = format!("{retry} · {} exit", KeyLabel("Esc"));
+        if compact.width() <= width {
+            compact
+        } else {
+            retry
+        }
+    }
+
     pub fn frame(&mut self, width: u16, height: u16, previous: Option<&Frame>) -> Frame {
         self.frame_with_notice(width, height, previous, None)
     }
@@ -572,14 +593,14 @@ impl ConnectionPage {
         let mut lines = vec![format!("Connecting to {}", self.target), String::new()];
         self.append_progress(&mut lines, width, notice);
         let status = if self.cancelling {
-            ""
+            String::new()
         } else if let Some(interaction) = &self.interaction {
             lines.push(String::new());
             interaction.append_panel(&mut lines, height)
         } else if self.failed {
-            "r retry · Esc/Ctrl-c exit"
+            Self::failure_hints(usize::from(width))
         } else {
-            "Esc/Ctrl-c cancel"
+            format!("{}/{} cancel", KeyLabel("Esc"), KeyLabel("Ctrl-c"))
         };
         if !self.notifications.is_empty() {
             lines.push(String::new());
@@ -594,7 +615,7 @@ impl ConnectionPage {
         frame.height = height;
         frame.cursor = None;
         frame.prompt.clear();
-        frame.status = status.into();
+        frame.status = status;
         let mut rows = Vec::new();
         for line in lines {
             for line in line.split('\n') {
@@ -625,11 +646,12 @@ impl ConnectionPage {
         let scroll_limit = rows.len().saturating_sub(body_height);
         self.scroll = self.scroll.min(scroll_limit);
         if scroll_limit > 0 {
-            frame.status = if status.is_empty() {
-                "PgUp/PgDn scroll".into()
-            } else {
-                format!("PgUp/PgDn scroll · {status}")
-            };
+            let scroll = format!("{}/{} scroll", KeyLabel("PgUp"), KeyLabel("PgDn"));
+            if frame.status.is_empty() {
+                frame.status = scroll;
+            } else if scroll.width() + " · ".width() + frame.status.width() <= usize::from(width) {
+                frame.status = format!("{scroll} · {}", frame.status);
+            }
         }
         let rows = rows
             .into_iter()

@@ -214,7 +214,7 @@ fn item_jump_waits_for_both_letters_and_can_be_cancelled() {
             .as_ref()
             .unwrap()
             .prompt(),
-        "Goto item: type a highlighted label · Esc to cancel"
+        "Goto item: type a highlighted label · [Esc] to cancel"
     );
     session.input("a");
     assert_eq!(
@@ -223,7 +223,7 @@ fn item_jump_waits_for_both_letters_and_can_be_cancelled() {
             .as_ref()
             .unwrap()
             .prompt(),
-        "Goto item: a_ · type the second letter · Esc to cancel"
+        "Goto item: a_ · type the second letter · [Esc] to cancel"
     );
     session.input("Esc");
     assert!(

@@ -742,7 +742,8 @@ impl Workbench {
                     frame.prompt.clear();
                     frame.cursor = None;
                 } else {
-                    frame.prompt = format!("{} · Esc to cancel", prompt.title);
+                    frame.prompt =
+                        format!("{} · {} to cancel", prompt.title, zess_ui::KeyLabel("Esc"));
                 }
             }
             let count = self.command_count(state);

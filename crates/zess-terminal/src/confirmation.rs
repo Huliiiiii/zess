@@ -4,7 +4,7 @@ use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-use zess_plugin::{ConfirmationAction, ConfirmationKeys, command_menu::render_key_hints};
+use zess_plugin::{ConfirmationAction, ConfirmationKeys};
 use zess_ui::{Frame, FrameRow, Span};
 
 use crate::{TerminalIo, clip_to_width, encode_key, sanitize};
@@ -70,19 +70,6 @@ pub(super) fn render_confirmation(
 
     let height = usize::from(frame.height.saturating_sub(1));
     frame.rows.resize_with(height, FrameRow::default);
-    // The key popup caps its title at 62 cells and key labels at 20.
-    let key_width = confirm.width().max(cancel.width());
-    if let Some(warning) = &warning
-        && warning.width() <= width
-        && question.width() + 2 <= width.min(64)
-        && key_width <= 20
-        && key_width + submit.width().max(abort.width()) + 4 <= width
-        && height >= choices.len() + 2
-        && render_key_hints(&mut frame.rows, width, &question, &choices)
-    {
-        return warning.to_string();
-    }
-
     let mut lines = Vec::new();
     wrap(&mut lines, &question, width);
     let question_lines = lines.len();

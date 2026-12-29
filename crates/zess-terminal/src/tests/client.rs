@@ -233,7 +233,7 @@ impl TerminalIo for ScriptedTerminal {
     }
     fn poll_event(&mut self, timeout: Duration) -> Result<Option<Event>> {
         std::thread::sleep(timeout);
-        if self.events.is_empty() && String::from_utf8_lossy(&self.output).contains("r retry") {
+        if self.events.is_empty() && String::from_utf8_lossy(&self.output).contains("[r] retry") {
             return Ok(key(KeyCode::Esc));
         }
         if !self.phase.transport_ready.load(Ordering::SeqCst) {
@@ -712,8 +712,8 @@ fn standalone_session_manager_uses_the_filtered_session_id_for_attach() {
         "remote-beta",
         "current",
         "cached",
-        "c create",
-        "a switch",
+        "[c] create",
+        "[a] switch",
     ] {
         assert!(output.contains(field), "missing {field:?} in {output:?}");
     }

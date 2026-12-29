@@ -1,5 +1,9 @@
+use std::fmt::Write as _;
+
 use anyhow::{Result, bail, ensure};
 use unicode_width::UnicodeWidthChar;
+
+use zess_ui::KeyLabel;
 
 use crate::{CommandCatalog, Keymap};
 
@@ -74,8 +78,16 @@ impl ConfirmationKeys {
     }
 
     pub fn choices(&self) -> [(String, &'static str); 2] {
-        [(&self.confirm, "Confirm"), (&self.cancel, "Cancel")]
-            .map(|(keys, label)| (format!("[{}]", keys.join("]/[")), label))
+        [(&self.confirm, "Confirm"), (&self.cancel, "Cancel")].map(|(keys, label)| {
+            let mut choices = String::new();
+            for key in keys {
+                if !choices.is_empty() {
+                    choices.push('/');
+                }
+                write!(choices, "{}", KeyLabel(key)).unwrap();
+            }
+            (choices, label)
+        })
     }
 }
 

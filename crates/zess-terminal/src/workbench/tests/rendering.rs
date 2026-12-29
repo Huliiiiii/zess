@@ -586,7 +586,7 @@ fn the_document_register_prompt_stays_visible_until_cancelled() {
         .native("select-register", Value::Null, &state, &mut Vec::new())
         .unwrap();
     let frame = workbench.render(&state, 80, 10).unwrap();
-    assert_eq!(frame.prompt, "Register: type a name · Esc to cancel");
+    assert_eq!(frame.prompt, "Register: type a name · [Esc] to cancel");
 
     workbench.key("a", &state, 80).unwrap();
     let frame = workbench.render(&state, 80, 10).unwrap();

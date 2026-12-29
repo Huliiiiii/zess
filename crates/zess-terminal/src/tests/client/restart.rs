@@ -320,6 +320,19 @@ fn session_restart_shows_the_reset_warning_and_both_choices_on_narrow_and_wide_t
             ..Default::default()
         };
         let notice = detach.render_restart_notice(&mut frame, &editor);
+        if width < 120 {
+            assert_eq!(
+                frame.rows[frame.rows.len() - 2].spans[0].text,
+                "Restart this session?"
+            );
+            assert!(
+                notice
+                    .as_ref()
+                    .unwrap()
+                    .message
+                    .starts_with("[Enter] Confirm")
+            );
+        }
         let mut output = Vec::new();
         render(
             &mut output,
@@ -620,8 +633,8 @@ fn cancelled_recovery_keeps_the_original_client_for_retries_after_launch_failure
         deadline: Instant::now() + ATTACH_TIMEOUT,
         keys: VecDeque::from([
             ("SSH password", KeyCode::Esc),
-            ("r retry", KeyCode::Char('r')),
-            ("r retry", KeyCode::Char('r')),
+            ("[r] retry", KeyCode::Char('r')),
+            ("[r] retry", KeyCode::Char('r')),
         ]),
     };
     let first = ClientConnection::disconnected(Box::new(AuthFactory {
@@ -649,7 +662,7 @@ fn cancelled_recovery_keeps_the_original_client_for_retries_after_launch_failure
     let (failed, resume) = restart.launch().unwrap().unwrap();
     assert!(matches!(failed, ClientConnection::Failed { .. }));
     terminal.output.clear();
-    terminal.keys.push_back(("r retry", KeyCode::Char('r')));
+    terminal.keys.push_back(("[r] retry", KeyCode::Char('r')));
     let replacement = retry(failed, resume, &mut terminal);
     assert!(replacement.launch().unwrap().is_none());
     assert!(terminal.keys.is_empty());

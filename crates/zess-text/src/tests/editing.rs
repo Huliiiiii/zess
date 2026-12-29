@@ -328,7 +328,7 @@ fn pending_commands_explain_the_expected_input_and_allow_escape_to_cancel() {
         assert!(buffer.has_pending_input(1), "{command}");
         assert_eq!(
             buffer.pending_input(1),
-            format!("{label} · Esc to cancel"),
+            format!("{label} · [Esc] to cancel"),
             "{command}"
         );
         buffer.input_text(1, "Esc").unwrap();
@@ -353,7 +353,7 @@ fn replacing_a_surround_explains_when_to_enter_the_new_delimiter() {
     buffer.input_text(1, "(").unwrap();
     assert_eq!(
         buffer.pending_input(1),
-        "Replace surround: type the new delimiter · Esc to cancel"
+        "Replace surround: type the new delimiter · [Esc] to cancel"
     );
     buffer.input_text(1, "Esc").unwrap();
     assert!(buffer.pending_input(1).is_empty());

@@ -1293,7 +1293,7 @@ impl TextBuffer {
             ),
             _ => view.pending.label().to_owned(),
         };
-        format!("{label} · Esc to cancel")
+        format!("{label} · {} to cancel", zess_ui::KeyLabel("Esc"))
     }
 
     pub fn replace_readonly(&mut self, contents: &str) -> Result<()> {

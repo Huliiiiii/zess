@@ -69,6 +69,22 @@ fn progress_uses_actual_byte_counts_and_stays_within_narrow_unicode_rows() {
 }
 
 #[test]
+fn a_scrolling_connection_failure_keeps_retry_and_exit_visible_before_scroll_hints() {
+    let mut page = ConnectionPage::new("host".into());
+    page.failed = true;
+    page.progress.message = "first line\nsecond line".into();
+
+    for (width, expected) in [
+        (12, "[r] retry"),
+        (26, "[r] retry · [Esc] exit"),
+        (40, "[r] retry · [Esc]/[Ctrl-c] exit"),
+        (80, "[PgUp]/[PgDn] scroll · [r] retry · [Esc]/[Ctrl-c] exit"),
+    ] {
+        assert_eq!(page.frame(width, 3, None).status, expected, "{width}");
+    }
+}
+
+#[test]
 fn a_narrow_connection_message_keeps_wrapping_after_an_oversized_grapheme() {
     let mut page = ConnectionPage::new("host".into());
     page.failed = true;
@@ -319,7 +335,7 @@ fn a_password_can_be_submitted_while_a_security_key_notification_is_active() {
     assert!(page.awaiting_input());
     assert!(page.event(&Event::Paste("secret".into())));
     let frame = page.frame(80, 7, None);
-    assert!(frame.status.contains("Enter submit"));
+    assert!(frame.status.contains("[Enter] submit"));
     assert!(frame.rows.iter().any(|row| row.spans[0].text == "Password"));
     assert!(frame.rows.iter().any(|row| row.spans[0].text == "******"));
     assert!(page.event(&enter));

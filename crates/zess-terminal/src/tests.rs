@@ -251,7 +251,7 @@ fn status_changes_repaint_the_footer_only_when_visible() {
         let mut output = Vec::new();
         render(&mut output, &frame, 20, 3, None, &mut presented).unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("updated"), "{output:?}");
+        assert!(output.contains("\x1b[2Kfind: updated"), "{output:?}");
     }
 }
 
