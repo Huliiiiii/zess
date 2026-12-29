@@ -658,6 +658,26 @@ fn idle_motion_and_other_buttons_do_not_generate_editor_input() {
 }
 
 #[test]
+fn repeating_a_control_key_preserves_the_modifier_until_release() {
+    let mut input = ClickTracker::default();
+    let keys = [
+        KeyEventKind::Press,
+        KeyEventKind::Repeat,
+        KeyEventKind::Release,
+    ]
+    .into_iter()
+    .filter_map(|kind| {
+        let key = KeyEvent::new_with_kind(KeyCode::Char('d'), KeyModifiers::CONTROL, kind);
+        let ReceivedInput::Key(key) = input.receive(Event::Key(key))? else {
+            panic!("expected keyboard input")
+        };
+        encode_key(key)
+    })
+    .collect::<Vec<_>>();
+    assert_eq!(keys, ["C-d", "C-d"]);
+}
+
+#[test]
 fn two_clicks_in_the_same_cell_generate_one_double_click() {
     let mut clicks = ClickTracker::default();
     let now = Instant::now();

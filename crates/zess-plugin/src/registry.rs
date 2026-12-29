@@ -9,8 +9,8 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::{
     BindingCatalog, BindingCommand, BufferKindId, BufferKindName, BufferPluginHandle, CliHandler,
-    CommandCatalog, CommandImplementation, EditorOptions, HostRequest, IdentityRegistry, Keymap,
-    ModeId, OUTLINE, OutlineAction, PluginRegistrar,
+    CommandCatalog, CommandImplementation, EditorOptions, HostRequest, IdentityRegistry,
+    KeySequence, Keymap, ModeId, OUTLINE, OutlineAction, PluginRegistrar,
 };
 
 const OUTLINE_SYMBOLS: &str = "text.symbols";
@@ -619,13 +619,9 @@ impl<H> PluginRegistrar for Registry<H> {
         );
     }
 
-    fn binding(&mut self, scope: &str, mode: &str, keys: &[&str], command: &str) {
-        self.keymap.map(
-            scope,
-            mode,
-            keys.iter().map(|key| (*key).to_owned()).collect(),
-            Some(command.into()),
-        );
+    fn bind_sequence(&mut self, scope: &str, mode: &str, sequence: KeySequence, command: &str) {
+        self.keymap
+            .map_sequence(scope, mode, sequence, Some(command.into()), None);
     }
 
     fn mode(&mut self, kind: &str, name: &str) {

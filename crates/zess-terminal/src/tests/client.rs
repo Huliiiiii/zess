@@ -392,6 +392,12 @@ fn review_snapshot(revision: u64) -> ServerMessage {
         );
         registry.binding("review", "normal", &[key], command);
     }
+    registry.bind_sequence(
+        "review",
+        "normal",
+        zess_plugin::KeySequence::with_ctrl_alias("C-w", "z").unwrap(),
+        "review.defer",
+    );
     registry.register_action(
         "command-prompt",
         "Enter a command",
@@ -1303,6 +1309,47 @@ fn resynchronization_restores_the_workspace_before_quitting() {
             ..
         }
     )));
+}
+
+#[test]
+fn control_z_completes_a_pending_chord_without_detaching() {
+    let phase = Arc::new(Phase::default());
+    let stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (0, vec![attached(), review_snapshot(1)]),
+            (3, vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    let output = stream.output.clone();
+    let control = |c| {
+        Some(Event::Key(KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::CONTROL,
+        )))
+    };
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: VecDeque::from([control('w'), control('z'), None]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([stream])),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+    let sent = messages(&output);
+    assert_eq!(invoked_commands(&sent), ["review.defer"]);
+    assert!(
+        !sent
+            .iter()
+            .any(|message| matches!(message, ClientMessage::Detach))
+    );
 }
 
 #[test]

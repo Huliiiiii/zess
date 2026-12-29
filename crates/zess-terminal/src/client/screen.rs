@@ -544,7 +544,10 @@ impl ClientScreen {
         }
         let result = match event {
             ReceivedInput::Key(key) => {
-                if key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                if !session.workbench.editor.has_key_prefix()
+                    && key.code == KeyCode::Char('z')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
                     let notice =
                         match session
                             .detach

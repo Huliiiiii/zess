@@ -645,8 +645,12 @@ impl ClientEditor {
         Some(&self.bindings.as_ref()?.catalog)
     }
 
+    pub(super) fn has_key_prefix(&self) -> bool {
+        !self.prefix.keys.is_empty()
+    }
+
     pub(super) fn command_key(&self, context: &KeyContext<'_>, command: &str) -> Option<String> {
-        if self.prompt_active() || self.help_focused() || !self.prefix.keys.is_empty() {
+        if self.prompt_active() || self.help_focused() || self.has_key_prefix() {
             return None;
         }
         let bindings = self.bindings.as_ref()?;
@@ -960,7 +964,7 @@ impl ClientEditor {
                 return Ok(ClientInput::Consumed);
             }
             KeyResolution::Unbound => {
-                if !self.prefix.keys.is_empty() {
+                if self.has_key_prefix() {
                     self.prefix.clear();
                     return Ok(ClientInput::CancelledKeySequence);
                 }
@@ -970,10 +974,10 @@ impl ClientEditor {
         };
         self.prefix.clear();
         if matching_scopes != key_scopes.as_ref()
-            && !bindings
-                .keymap
-                .effective_bindings_ids(&key_scopes, key_mode)
-                .contains(&binding)
+            && !matches!(
+                bindings.keymap.resolve_binding_ids(&key_scopes, key_mode, binding.keys),
+                KeyResolution::Command(current) if current == binding
+            )
         {
             return Ok(ClientInput::CancelledKeySequence);
         }
@@ -1195,7 +1199,7 @@ impl ClientEditor {
         }
         if let Some(prompt) = &self.prompt {
             prompt.render(bindings, frame);
-        } else if !self.prefix.keys.is_empty() {
+        } else if self.has_key_prefix() {
             let (scopes, mode) = key_context(
                 &self.identities,
                 self.prompt.as_ref(),
@@ -1217,7 +1221,7 @@ impl ClientEditor {
             if keymap.synchronize_ids(&mut self.matching.clone(), original, mode) {
                 return;
             }
-            let mut bindings = keymap.effective_bindings_ids(&scopes, mode);
+            let mut bindings = keymap.prefix_bindings(&scopes, mode);
             if original != scopes.as_ref() {
                 let previous = keymap.effective_bindings_ids(original, mode);
                 bindings.retain(|binding| {

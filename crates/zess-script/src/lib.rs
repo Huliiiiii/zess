@@ -17,8 +17,8 @@ use steel::{
 };
 use zess_platform::{FileSystem, NativeFileSystem};
 use zess_plugin::{
-    BufferBackend, BufferPluginHandle, CliHandler, CommandCatalog, CommandImplementation, Keymap,
-    PluginRegistrar, Registry,
+    BufferBackend, BufferPluginHandle, CliHandler, CommandCatalog, CommandImplementation,
+    KeySequence, Keymap, PluginRegistrar, Registry,
 };
 use zess_plugin::{
     BufferId, EditorOptions, HostRequest, ItemFilterDomain, PageCachePolicy, PluginInput,
@@ -1020,11 +1020,11 @@ impl PluginRegistrar for ScriptRuntime {
         );
     }
 
-    fn binding(&mut self, scope: &str, mode: &str, keys: &[&str], command: &str) {
+    fn bind_sequence(&mut self, scope: &str, mode: &str, sequence: KeySequence, command: &str) {
         self.registry
             .borrow_mut()
             .plugins
-            .binding(scope, mode, keys, command);
+            .bind_sequence(scope, mode, sequence, command);
     }
 
     fn mode(&mut self, kind: &str, name: &str) {

@@ -514,7 +514,21 @@ fn register_commands(engine: &mut Engine, id: usize) {
     );
 }
 
+#[derive(Clone)]
+struct ScriptKeySequence(KeySequence);
+
+impl steel::rvals::Custom for ScriptKeySequence {}
+
 fn register_keymap(engine: &mut Engine, id: usize) {
+    engine.register_fn(
+        "%with-ctrl-alias",
+        |prefix: SteelVal, key: SteelVal| -> steel::rvals::Result<ScriptKeySequence> {
+            KeySequence::with_ctrl_alias(&name_string(prefix)?, &name_string(key)?)
+                .map(ScriptKeySequence)
+                .map_err(|error| SteelErr::new(ErrorKind::TypeMismatch, error.to_string()))
+        },
+    );
+
     engine.register_fn(
         "%register-key-scope",
         move |scope: SteelVal, label: String| -> steel::rvals::Result<()> {
@@ -563,7 +577,7 @@ fn register_keymap(engine: &mut Engine, id: usize) {
                 registry
                     .plugins
                     .keymap
-                    .map_with_argument(&scope, &mode, keys, command, argument);
+                    .map_sequence(&scope, &mode, keys, command, argument);
             }
             Ok(())
         },
@@ -672,8 +686,9 @@ fn status_element(value: SteelVal) -> steel::rvals::Result<zess_plugin::StatusEl
     }
 }
 
-fn key_sequence(value: SteelVal) -> steel::rvals::Result<Vec<String>> {
+fn key_sequence(value: SteelVal) -> steel::rvals::Result<KeySequence> {
     let keys = match value {
+        SteelVal::Custom(_) => return Ok(ScriptKeySequence::from_steelval(&value)?.0),
         SteelVal::StringV(key) | SteelVal::SymbolV(key) => vec![key.to_string()],
         value @ (SteelVal::ListV(_) | SteelVal::VectorV(_)) => {
             Vec::<SteelVal>::from_steelval(&value)?
@@ -696,7 +711,7 @@ fn key_sequence(value: SteelVal) -> steel::rvals::Result<Vec<String>> {
         ));
     }
 
-    Ok(keys)
+    Ok(keys.into())
 }
 
 fn unsigned_integer(value: &SteelVal) -> Option<u64> {

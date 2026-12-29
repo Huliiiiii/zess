@@ -12,24 +12,24 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
     "\"                    Choose the register for the next command"
   ],
   [
-    "C-y a, y a",
-    "C-y a, y a           Yank absolute paths"
+    "C-y C-a, C-y a, y a",
+    "C-y C-a, C-y a, y a  Yank absolute paths"
   ],
   [
-    "C-y d, y d",
-    "C-y d, y d           Yank file diffs"
+    "C-y C-d, C-y d, y d",
+    "C-y C-d, C-y d, y d  Yank file diffs"
   ],
   [
-    "C-y f, y f",
-    "C-y f, y f           Yank file contents"
+    "C-y C-f, C-y f, y f",
+    "C-y C-f, C-y f, y f  Yank file contents"
   ],
   [
-    "C-y n, y n",
-    "C-y n, y n           Yank file names"
+    "C-y C-n, C-y n, y n",
+    "C-y C-n, C-y n, y n  Yank file names"
   ],
   [
-    "C-y p, y p",
-    "C-y p, y p           Yank relative paths"
+    "C-y C-p, C-y p, y p",
+    "C-y C-p, C-y p, y p  Yank relative paths"
   ],
   [
     "Enter",
@@ -212,8 +212,20 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
     "C-w C-l, C-w l       Focus right"
   ],
   [
+    "C-w C-o, C-w o",
+    "C-w C-o, C-w o       Close all other panes"
+  ],
+  [
+    "C-w C-q, C-w q",
+    "C-w C-q, C-w q       Close the current pane and its pages"
+  ],
+  [
     "C-w C-s, C-w s",
     "C-w C-s, C-w s       Split horizontally"
+  ],
+  [
+    "C-w C-u, C-w u",
+    "C-w C-u, C-w u       Undo the last stack edit"
   ],
   [
     "C-w C-v, C-w v",
@@ -222,6 +234,10 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   [
     "C-w C-w, C-w w",
     "C-w C-w, C-w w       Focus next window"
+  ],
+  [
+    "C-w C-z, C-w z",
+    "C-w C-z, C-w z       Toggle pane zoom"
   ],
   [
     "C-w H",
@@ -242,22 +258,6 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   [
     "C-w U",
     "C-w U                Redo the last stack edit"
-  ],
-  [
-    "C-w o",
-    "C-w o                Close all other panes"
-  ],
-  [
-    "C-w q",
-    "C-w q                Close the current pane and its pages"
-  ],
-  [
-    "C-w u",
-    "C-w u                Undo the last stack edit"
-  ],
-  [
-    "C-w z",
-    "C-w z                Toggle pane zoom"
   ],
   [
     "space /",

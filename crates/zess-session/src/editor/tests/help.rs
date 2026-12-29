@@ -126,10 +126,14 @@ fn file_yank_bindings_are_exported_in_both_modes() {
     };
     for mode in ["normal", "select"] {
         let mode = keymap.identities().intern_mode(mode);
+        assert!(matches!(
+            keymap.resolve_ids(context.scopes, mode, &["C-y".into(), "C-n".into()]),
+            KeyResolution::Command("files.yank-name")
+        ));
         for prefix in ["y", "C-y"] {
             let entries = zess_plugin::command_menu::binding_entries(
                 &catalog.commands,
-                keymap.effective_bindings_ids(context.scopes, mode),
+                keymap.prefix_bindings(context.scopes, mode),
                 context,
                 &[prefix.into()],
             );
@@ -682,6 +686,12 @@ fn the_git_sidebar_and_diff_editor_use_the_global_window_keys() {
                     keymap.resolve(&scopes, mode, &["C-w".into(), key.into()]),
                     KeyResolution::Command(actual) if actual == command
                 ));
+                let held = keymap.resolve(&scopes, mode, &["C-w".into(), format!("C-{key}")]);
+                if key.chars().all(|ch| ch.is_ascii_lowercase()) {
+                    assert!(matches!(held, KeyResolution::Command(actual) if actual == command));
+                } else {
+                    assert!(matches!(held, KeyResolution::Unbound));
+                }
             }
         }
         for key in ["Tab", "v", "w"] {
@@ -849,7 +859,7 @@ configure
   keys files normal
     "r" #f
     "b" "files.rename"
-    ("C-y" "n") #f
+    ,(with-ctrl-alias "C-y" "n") #f
 "#,
     )
     .unwrap();

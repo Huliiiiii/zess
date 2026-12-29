@@ -10,7 +10,7 @@ pub use command::{
 pub mod command_menu;
 
 mod keymap;
-pub use keymap::{KeyResolution, KeyState, Keymap, ResolvedBinding};
+pub use keymap::{KeyResolution, KeySequence, KeyState, Keymap, ResolvedBinding};
 
 mod bindings;
 pub use bindings::{BindingCatalog, BindingCommand, FILTER_LIST_KEY_SCOPE, ITEM_FILTER_MODE};
@@ -187,7 +187,11 @@ pub trait PluginRegistrar {
     fn buffer_command(&mut self, name: &str, description: &str, kind: &str, event: &str) {
         self.scoped_buffer_command(name, description, CommandScope::buffer(kind), kind, event);
     }
-    fn binding(&mut self, scope: &str, mode: &str, keys: &[&str], command: &str);
+    fn binding(&mut self, scope: &str, mode: &str, keys: &[&str], command: &str) {
+        let sequence = keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>();
+        self.bind_sequence(scope, mode, sequence.into(), command);
+    }
+    fn bind_sequence(&mut self, scope: &str, mode: &str, sequence: KeySequence, command: &str);
     fn mode(&mut self, kind: &str, name: &str);
     fn mode_id(&mut self, kind: &str, mode: ModeId);
 }

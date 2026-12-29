@@ -528,6 +528,38 @@ fn help_shows_only_the_groups_with_matching_bindings() {
 }
 
 #[test]
+fn a_ctrl_prefix_requires_the_declared_following_keys() {
+    let mut registry = commands();
+    registry.keymap.map(
+        "global",
+        "normal",
+        vec!["C-x".into(), "p".into(), "a".into()],
+        Some("al".into()),
+    );
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
+    assert!(matches!(send(&mut editor, "C-x"), ClientInput::Consumed));
+    assert!(matches!(
+        send(&mut editor, "C-p"),
+        ClientInput::CancelledKeySequence
+    ));
+    for key in ["C-x", "p"] {
+        assert!(matches!(send(&mut editor, key), ClientInput::Consumed));
+    }
+    assert!(
+        frame(&editor)
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|span| span.text.contains("Align selected lines"))
+    );
+    assert!(matches!(
+        send(&mut editor, "a"),
+        ClientInput::Command(CommandInvocation { name, .. }) if name == "custom.align"
+    ));
+}
+
+#[test]
 fn key_hints_identify_the_script_that_receives_a_completed_chord() {
     let mut editor = ClientEditor::default();
     editor.set_catalog(commands().binding_catalog(), editor.identities.clone());

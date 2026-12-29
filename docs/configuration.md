@@ -46,6 +46,18 @@ configure
     left '(mode " " title)
 ```
 
+普通键位按声明的按键精确匹配。要让用户按完前缀后可以松开 Ctrl，也可以继续按住 Ctrl，用 `with-ctrl-alias` 同时注册两种按法。第一个参数是前缀键，第二个参数是小写英文字母。开头的逗号让 `configure` 求值这个函数调用。
+
+```wisp
+configure
+  keys global (normal select)
+    ,(with-ctrl-alias "C-w" "h") "focus-left"
+```
+
+这样，`C-w h` 和 `C-w C-h` 都会把焦点移到左侧。按下 `C-w` 后，自动提示默认只列出 `h`。手动打开 Help 时，两种按法会列在同一行。
+
+要单独改绑或解除其中一种按法，直接写完整序列，例如 `("C-w" "C-h") #f`。如果只解除 `C-w h`，自动提示会列出仍然有效的 `C-h`。要同时解除两种按法，写 `,(with-ctrl-alias "C-w" "h") #f`。
+
 用 `zess .` 或 `zess DIR` 打开目录时，`directory-page` 默认为 `"files"`，显示文件树。设为 `"git"` 后，如果指定的目录是工作区根目录且位于 Git 工作树内，Zess 会打开 Git 侧栏和 Project Diff，并将焦点移到侧栏。即使仓库没有改动，也会打开这两个视图。目录不在 Git 工作树内，或指定的是当前工作区下的子目录时，Zess 仍显示该目录的文件树。
 
 这个选项使用会话的配置，重载后从下次打开目录起生效。仅指定 `--workspace`、打开文件或恢复会话时，Zess 不会根据这个选项切换页面。按 `Space e` 或执行 `:files` 仍可打开文件树。

@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 
 use anyhow::{Context, Result, bail, ensure};
 use zess_plugin::{
-    HostRequest, OperationCompletion, OperationResult, PluginInput, PluginOutput, PluginRegistrar,
+    HostRequest, KeySequence, OperationCompletion, OperationResult, PluginInput, PluginOutput,
+    PluginRegistrar,
 };
 use zess_services::{FileRead, QueryRequest, QueryResult};
 
@@ -40,9 +41,10 @@ pub(super) fn register(registry: &mut dyn PluginRegistrar, kind: &str) {
     ] {
         let command = super::browser::register_buffer_command(registry, kind, event, description);
         for mode in ["normal", "select"] {
-            for prefix in ["y", "C-y"] {
-                registry.binding(kind, mode, &[prefix, key], &command);
-            }
+            registry.binding(kind, mode, &["y", key], &command);
+            let sequence = KeySequence::with_ctrl_alias("C-y", key)
+                .expect("file actions use lowercase letters after C-y");
+            registry.bind_sequence(kind, mode, sequence, &command);
         }
     }
 }

@@ -1,6 +1,69 @@
 use super::*;
 
 #[test]
+fn ctrl_aliases_can_be_rebound_or_removed_individually() {
+    let mut keymap = Keymap::default();
+    for (key, command) in [("p", "path"), ("s", "symbol"), ("n", "name")] {
+        keymap.map_sequence(
+            "global",
+            "normal",
+            KeySequence::with_ctrl_alias("C-y", key).unwrap(),
+            Some(command.into()),
+            None,
+        );
+    }
+    keymap.map(
+        "global",
+        "normal",
+        vec!["C-y".into(), "f".into()],
+        Some("file".into()),
+    );
+    keymap.map("text", "normal", vec!["C-y".into(), "C-n".into()], None);
+    keymap.map("text", "normal", vec!["C-y".into(), "p".into()], None);
+    keymap.map(
+        "text",
+        "normal",
+        vec!["C-y".into(), "C-s".into()],
+        Some("save".into()),
+    );
+    let scopes = &["global", "text"];
+    for (key, command) in [
+        ("C-p", "path"),
+        ("C-s", "save"),
+        ("s", "symbol"),
+        ("n", "name"),
+    ] {
+        assert!(matches!(
+            keymap.resolve(scopes, "normal", &["C-y".into(), key.into()]),
+            KeyResolution::Command(actual) if actual == command
+        ));
+    }
+    for key in ["C-n", "C-f", "p"] {
+        assert!(matches!(
+            keymap.resolve(scopes, "normal", &["C-y".into(), key.into()]),
+            KeyResolution::Unbound
+        ));
+    }
+    assert_eq!(
+        keymap
+            .prefix_bindings(
+                &scopes.map(|scope| keymap.identities().intern_scope(scope)),
+                ModeId::NORMAL
+            )
+            .iter()
+            .map(|binding| (binding.keys[1].as_str(), binding.command))
+            .collect::<Vec<_>>(),
+        [
+            ("C-p", "path"),
+            ("C-s", "save"),
+            ("f", "file"),
+            ("n", "name"),
+            ("s", "symbol")
+        ]
+    );
+}
+
+#[test]
 fn successive_keys_follow_the_prefix_and_restart_after_a_command_or_miss() {
     let mut keymap = Keymap::default();
     keymap.map(

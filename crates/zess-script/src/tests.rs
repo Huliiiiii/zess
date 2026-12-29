@@ -1293,6 +1293,7 @@ configure
   keys review normal
     "x" #f
     ("z" "i") "inspect"
+    ,(with-ctrl-alias "C-x" "i") "inspect"
   keys review accept
     "z" "say"
 "##,
@@ -1313,6 +1314,12 @@ configure
         KeyResolution::Command("say")
     ));
     let scopes = ["global", "review"];
+    for key in ["i", "C-i"] {
+        assert!(matches!(
+            keys.resolve(&scopes, "normal", &["C-x".into(), key.into()]),
+            KeyResolution::Command("inspect")
+        ));
+    }
     assert!(matches!(
         keys.resolve(&scopes, "normal", &["x".into()]),
         KeyResolution::Unbound
