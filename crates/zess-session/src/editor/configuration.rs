@@ -184,12 +184,15 @@ impl Session {
     }
 
     pub(super) fn reload(&mut self) -> Result<()> {
-        let runtime = self.build_runtime(true).context("reload failed")?;
+        let mut runtime = self.build_runtime(true).context("reload failed")?;
         let configured_theme = runtime
             .configured_theme()
             .map(|name| Theme::named(&name).with_context(|| format!("unknown theme {name:?}")))
             .transpose()?;
         self.close_help_overlay().context("reload failed")?;
+        if let Some(previous) = &mut self.scripts {
+            runtime.take_session_values(previous);
+        }
         self.scripts = Some(runtime);
         self.configured_theme = configured_theme.unwrap_or_default();
         self.generation += 1;

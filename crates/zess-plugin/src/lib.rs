@@ -145,10 +145,13 @@ pub trait BufferPlugin {
 pub type BufferPluginHandle = Rc<RefCell<dyn BufferPlugin>>;
 
 pub type CliHandler = Rc<dyn Fn(&[String], Option<&str>) -> Result<serde_json::Value>>;
+pub type NativeApiHandler = Rc<dyn Fn(serde_json::Value) -> Result<serde_json::Value>>;
 
 pub trait PluginRegistrar {
     /// Exposes this namespace to external callers through `zess session call`.
     fn register_cli(&mut self, namespace: &str, handler: CliHandler);
+    /// Exposes a structured operation to scripts in this editor session.
+    fn register_native_api(&mut self, name: &str, handler: NativeApiHandler);
     fn buffer(&mut self, kind: &str, backend: BufferPluginHandle);
     fn view_defaults(&mut self, kind: &str, options: serde_json::Map<String, serde_json::Value>);
     fn scope(&mut self, id: &str, label: &str);

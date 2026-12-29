@@ -69,6 +69,7 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
     REGISTRIES.with_borrow_mut(|registries| registries.insert(id, Rc::downgrade(registry)));
 
     register_handlers(engine, id);
+    register_cli(engine, id);
     register_statusline(engine, id);
     register_editor_options(engine, id);
     register_theme_colors(engine, id);
@@ -174,6 +175,107 @@ fn register_handlers(engine: &mut Engine, id: usize) {
             Ok(())
         },
     );
+}
+
+fn register_cli(engine: &mut Engine, id: usize) {
+    for (function, extend) in [("register-cli", false), ("extend-cli", true)] {
+        engine.register_fn(
+            function,
+            move |namespace: String, handler: SteelVal| -> steel::rvals::Result<()> {
+                if !handler.is_function() {
+                    return Err(SteelErr::new(
+                        ErrorKind::TypeMismatch,
+                        "CLI registration requires a function".into(),
+                    ));
+                }
+                let registry = configuration_registry(id)?;
+                let mut registry = registry.borrow_mut();
+                let native = registry.plugins.cli_handler(&namespace).is_ok();
+                if registry.cli.contains_key(&namespace) || (native && !extend) {
+                    return Err(SteelErr::new(
+                        ErrorKind::Generic,
+                        format!("duplicate plugin CLI namespace: {namespace}"),
+                    ));
+                }
+                if extend && !native {
+                    return Err(SteelErr::new(
+                        ErrorKind::Generic,
+                        format!("unknown native CLI namespace: {namespace}"),
+                    ));
+                }
+                registry
+                    .cli
+                    .insert(namespace, Handler { function: handler });
+                Ok(())
+            },
+        );
+    }
+
+    engine.register_fn(
+        "call-native-cli",
+        move |namespace: String,
+              args: Vec<String>,
+              input: SteelVal|
+              -> steel::rvals::Result<Json> {
+            let registry = active_registry(id)?;
+            let handler = registry
+                .borrow()
+                .plugins
+                .cli_handler(&namespace)
+                .map_err(script_error)?;
+            let input = match input {
+                SteelVal::BoolV(false) => None,
+                value => Some(String::from_steelval(&value)?),
+            };
+            handler(&args, input.as_deref())
+                .map(Json)
+                .map_err(script_error)
+        },
+    );
+    engine.register_fn(
+        "native-api-call",
+        move |name: String, argument: Json| -> steel::rvals::Result<Json> {
+            let registry = active_registry(id)?;
+            let registry = registry.borrow();
+            let handler = registry.plugins.native_apis.get(&name).ok_or_else(|| {
+                SteelErr::new(ErrorKind::Generic, format!("unknown native API: {name}"))
+            })?;
+            handler(argument.0).map(Json).map_err(script_error)
+        },
+    );
+    engine.register_fn(
+        "parse-json",
+        |input: String| -> steel::rvals::Result<Json> {
+            serde_json::from_str(&input)
+                .map(Json)
+                .map_err(|error| SteelErr::new(ErrorKind::ConversionError, error.to_string()))
+        },
+    );
+    engine.register_fn(
+        "session-get",
+        move |key: String, fallback: SteelVal| -> steel::rvals::Result<SteelVal> {
+            let registry = active_registry(id)?;
+            let registry = registry.borrow();
+            match registry.session_values.get(&key) {
+                Some(value) => Json(value.clone()).into_steelval(),
+                None => Ok(fallback),
+            }
+        },
+    );
+    engine.register_fn(
+        "session-set!",
+        move |key: String, value: Json| -> steel::rvals::Result<()> {
+            active_registry(id)?
+                .borrow_mut()
+                .session_values
+                .insert(key, value.0);
+            Ok(())
+        },
+    );
+}
+
+fn script_error(error: anyhow::Error) -> SteelErr {
+    SteelErr::new(ErrorKind::Generic, format!("{error:#}"))
 }
 
 fn register_statusline(engine: &mut Engine, id: usize) {
@@ -657,6 +759,19 @@ fn registry_for(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> 
                 "script runtime is no longer available".into(),
             )
         })
+}
+
+// A candidate configuration shares native plugins with the active session,
+// but it can still fail validation and be discarded.
+fn active_registry(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> {
+    let registry = registry_for(id)?;
+    if registry.borrow().configuration_open {
+        return Err(SteelErr::new(
+            ErrorKind::Generic,
+            "session operations are unavailable while loading configuration".into(),
+        ));
+    }
+    Ok(registry)
 }
 
 fn configuration_registry(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> {

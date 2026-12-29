@@ -244,7 +244,7 @@ impl Session {
         stdin: Option<&str>,
     ) -> Result<Value> {
         self.scripts
-            .as_ref()
+            .as_mut()
             .context("plugin runtime unavailable")?
             .call_cli(namespace, args, stdin)
     }

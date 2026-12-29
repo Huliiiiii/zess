@@ -92,6 +92,8 @@ struct ScriptState {
 
 struct ScriptRegistry {
     plugins: Registry<Handler>,
+    cli: BTreeMap<String, Handler>,
+    session_values: BTreeMap<String, Value>,
     configuration_open: bool,
     configured_theme: Option<String>,
     theme_overrides: BTreeMap<String, BTreeMap<String, TextStyle>>,
@@ -143,6 +145,8 @@ impl ScriptRuntime {
         bridge::register(&mut engine);
         let registry = Rc::new(RefCell::new(ScriptRegistry {
             plugins: Registry::with_identities(identities),
+            cli: BTreeMap::new(),
+            session_values: BTreeMap::new(),
             configuration_open: true,
             configured_theme: None,
             theme_overrides: BTreeMap::new(),
@@ -542,9 +546,32 @@ impl ScriptRuntime {
             .register_command_alias(alias, name);
     }
 
-    pub fn call_cli(&self, namespace: &str, args: &[String], stdin: Option<&str>) -> Result<Value> {
-        let handler = self.registry.borrow().plugins.cli_handler(namespace)?;
-        handler(args, stdin)
+    pub fn call_cli(
+        &mut self,
+        namespace: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> Result<Value> {
+        let handler = self.registry.borrow().cli.get(namespace).cloned();
+        let Some(handler) = handler else {
+            let native = self.registry.borrow().plugins.cli_handler(namespace)?;
+            return native(args, stdin);
+        };
+        let args = args.to_vec().into_steelval()?;
+        let input = match stdin {
+            Some(input) => input.into_steelval()?,
+            None => SteelVal::BoolV(false),
+        };
+        let result = self
+            .engine
+            .call_function_with_args(handler.function, vec![args, input])
+            .map_err(|error| self.source_error(error, None))?;
+        Ok(Json::from_steelval(&result)?.0)
+    }
+
+    pub fn take_session_values(&mut self, previous: &mut Self) {
+        self.registry.borrow_mut().session_values =
+            std::mem::take(&mut previous.registry.borrow_mut().session_values);
     }
 
     pub fn command(&mut self, name: &str, argument: &Value) -> Result<CommandOutput> {
@@ -957,6 +984,13 @@ const HELPERS: &str = r#"
 "#;
 
 impl PluginRegistrar for ScriptRuntime {
+    fn register_native_api(&mut self, name: &str, handler: zess_plugin::NativeApiHandler) {
+        self.registry
+            .borrow_mut()
+            .plugins
+            .register_native_api(name, handler);
+    }
+
     fn register_cli(&mut self, namespace: &str, handler: CliHandler) {
         self.registry
             .borrow_mut()

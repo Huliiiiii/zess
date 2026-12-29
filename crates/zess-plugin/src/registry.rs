@@ -65,6 +65,7 @@ pub struct Registry<H> {
     buffers: BTreeMap<BufferKindId, BufferBackend<H>>,
     catalog: CommandCatalog,
     cli: BTreeMap<String, Option<CliHandler>>,
+    pub native_apis: BTreeMap<String, crate::NativeApiHandler>,
     commands: BTreeMap<String, CommandImplementation<H>>,
     catalog_revision: u64,
     pub apis: BTreeMap<String, H>,
@@ -91,6 +92,7 @@ impl<H> Registry<H> {
             keymap: Keymap::with_identities(identities.clone()),
             catalog: CommandCatalog::default(),
             cli: BTreeMap::new(),
+            native_apis: BTreeMap::new(),
             identities,
             buffers: BTreeMap::new(),
             commands: BTreeMap::new(),
@@ -558,6 +560,10 @@ impl<H> Registry<H> {
 }
 
 impl<H> PluginRegistrar for Registry<H> {
+    fn register_native_api(&mut self, name: &str, handler: crate::NativeApiHandler) {
+        self.native_apis.insert(name.into(), handler);
+    }
+
     fn register_cli(&mut self, namespace: &str, handler: CliHandler) {
         // A conflict disables the namespace regardless of registration order.
         self.cli
