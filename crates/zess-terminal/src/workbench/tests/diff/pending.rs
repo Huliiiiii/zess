@@ -183,6 +183,47 @@ fn an_edit_conflict_releases_the_queued_document_stage() {
 }
 
 #[test]
+fn staging_an_already_staged_sidebar_file_wraps_to_the_first_unstaged_file_without_writing() {
+    let (mut workbench, state) = browser();
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = ["a/first", "b/second", "c/last"];
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        git_worktree_snapshot(&state, &files, &files[1..], &files[..1]),
+        &[],
+    );
+    let mut registry = Registry::<()>::default();
+    registry.buffer_command("git.sidebar.stage", "Stage", "git-sidebar", "stage");
+    registry.binding(
+        "git-sidebar-unstaged",
+        "normal",
+        &["a"],
+        "git.sidebar.stage",
+    );
+    workbench.set_catalog(registry.binding_catalog());
+    workbench
+        .git
+        .as_mut()
+        .unwrap()
+        .pages
+        .select_git_sidebar_item("file:c/last");
+
+    let effects = workbench.key("a", &state, 100).unwrap();
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Command(_)))
+    );
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:a/first")
+    );
+}
+
+#[test]
 fn staging_a_collapsed_directory_predicts_its_files_and_targets_the_next_unstaged_file() {
     use crate::client_commands::OperationCompletion;
 
@@ -219,7 +260,7 @@ fn staging_a_collapsed_directory_predicts_its_files_and_targets_the_next_unstage
     assert!(!workbench.pages.git_path_pending("dir2/c"));
     let pages = &workbench.git.as_ref().unwrap().pages;
     assert_eq!(pages.primary_item(), Some("directory:dir"));
-    assert!(!pages.git_sidebar_directory_has_changes());
+    assert!(!pages.git_sidebar_directory_has_changes(DiffSide::Unstaged));
     let OperationCompletion::GitSidebarStage {
         subscription_id,
         next_file,

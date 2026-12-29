@@ -319,7 +319,7 @@ impl Pages {
             .file_side
     }
 
-    pub(crate) fn git_sidebar_directory_has_changes(&self) -> bool {
+    pub(crate) fn git_sidebar_directory_has_changes(&self, side: DiffSide) -> bool {
         let Some(directory) = self
             .stack
             .last()
@@ -335,9 +335,34 @@ impl Pages {
             .pending
             .keys()
             .any(|path| directory.contains_file(path))
-            && snapshot.entries.iter().any(|entry| {
-                entry.has_changes(DiffSide::Unstaged) && directory.contains_file(&entry.path)
-            })
+            && snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.has_changes(side) && directory.contains_file(&entry.path))
+    }
+
+    fn next_unstaged_file(&self, selection: &ItemSelection) -> Option<String> {
+        let PageRows::Git(files) = &self.stack.last()?.rows else {
+            return None;
+        };
+        let worktree = self.transport.git_worktree.borrow();
+        files
+            .tree
+            .next_unstaged_file(selection, |path| worktree.pending.contains_key(path))
+    }
+
+    pub(crate) fn skip_staged_files(&mut self) -> bool {
+        if self.git_sidebar_selection_has_changes(DiffSide::Unstaged)
+            || self.git_sidebar_directory_has_changes(DiffSide::Unstaged)
+        {
+            return false;
+        }
+        if let Some(page) = self.stack.last()
+            && let Some(id) = self.next_unstaged_file(&page.position.selection)
+        {
+            self.select_git_sidebar_item(&id);
+        }
+        true
     }
 
     pub(crate) fn next_git_sidebar_file(
@@ -351,15 +376,7 @@ impl Pages {
         {
             return None;
         }
-        let PageRows::Git(files) = &self.stack.last()?.rows else {
-            return None;
-        };
-        let worktree = self.transport.git_worktree.borrow();
-        let id = files
-            .tree
-            .next_unstaged_file(&command.input.selection, |path| {
-                worktree.pending.contains_key(path)
-            })?;
+        let id = self.next_unstaged_file(&command.input.selection)?;
         Some((command.subscription_id, id))
     }
 

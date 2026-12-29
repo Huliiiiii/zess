@@ -420,7 +420,8 @@ impl GitTree {
         pending: impl Fn(&str) -> bool,
     ) -> Option<String> {
         let files = &self.tree.files;
-        let last = if let Some(directory) = ItemPath::sidebar_stage_directory(selection) {
+        let directory = ItemPath::sidebar_stage_directory(selection);
+        let last = if let Some(directory) = &directory {
             files
                 .iter()
                 .filter(|(path, _)| directory.contains_file(path))
@@ -434,10 +435,22 @@ impl GitTree {
                 .map(|file| file.match_index)
                 .max()?
         };
-        self.file_rows[last + 1..].iter().find_map(|row| {
-            let path = row.id.strip_prefix(FILE_ID_PREFIX)?;
-            (files[path].unstaged && !pending(path)).then(|| row.id.clone())
-        })
+        self.file_rows[last + 1..]
+            .iter()
+            .chain(&self.file_rows[..last])
+            .find_map(|row| {
+                let path = row.id.strip_prefix(FILE_ID_PREFIX)?;
+                if !files[path].unstaged
+                    || pending(path)
+                    || directory
+                        .as_ref()
+                        .is_some_and(|item| item.contains_file(path))
+                    || selection.selected_or_primary().contains(&row.id)
+                {
+                    return None;
+                }
+                Some(row.id.clone())
+            })
     }
 
     pub fn sidebar_file_near(&self, path: &str) -> Option<String> {

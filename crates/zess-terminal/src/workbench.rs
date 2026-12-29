@@ -685,16 +685,24 @@ impl Workbench {
             let unstaged_files = git
                 .pages
                 .git_sidebar_selection_has_changes(DiffSide::Unstaged);
-            if unstaged_files || git.pages.git_sidebar_directory_has_changes() {
+            let staged_files = git
+                .pages
+                .git_sidebar_selection_has_changes(DiffSide::Staged);
+            if unstaged_files
+                || staged_files
+                || git
+                    .pages
+                    .git_sidebar_directory_has_changes(DiffSide::Unstaged)
+                || git
+                    .pages
+                    .git_sidebar_directory_has_changes(DiffSide::Staged)
+            {
                 scopes.push(scope_id("git-sidebar-unstaged"));
             }
             if unstaged_files {
                 scopes.push(scope_id("git-sidebar-discard"));
             }
-            if git
-                .pages
-                .git_sidebar_selection_has_changes(DiffSide::Staged)
-            {
+            if staged_files {
                 scopes.push(scope_id("git-sidebar-staged"));
             }
             return;
@@ -3092,6 +3100,12 @@ impl Workbench {
             BindingCommand::Request(HostRequest::Action { name, .. }) => Some(name.as_str()),
             _ => None,
         };
+        if self.git_sidebar_focused()
+            && matches!(&binding, BindingCommand::BufferEvent { kind, event } if kind == "git-sidebar" && event == "stage")
+            && self.git.as_mut().unwrap().pages.skip_staged_files()
+        {
+            return self.jump_git_project(state);
+        }
         if self.focused_pages_mut().git_tree_command(name) {
             if self.git_sidebar_focused() {
                 self.jump_git_project(state)?;
