@@ -1868,11 +1868,11 @@ impl Pages {
         }
     }
 
-    pub(crate) fn review_quote(&self) -> anyhow::Result<zess_plugin::review::ReviewQuote> {
+    pub(crate) fn selected_lines(&self) -> anyhow::Result<zess_plugin::SelectedLines> {
         let Some(page) = self.stack.last().filter(|page| page.subscription.is_some()) else {
             anyhow::bail!("No source preview available");
         };
-        page.previews.review_quote(&self.workspace)
+        page.previews.selected_lines(&self.workspace)
     }
 
     pub(crate) fn file_references(&self) -> Option<(Option<String>, Vec<String>)> {

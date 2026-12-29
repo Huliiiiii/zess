@@ -217,7 +217,10 @@ impl<H> Registry<H> {
                 };
                 scopes.iter().any(|scope| scope == OUTLINE)
                     && match self.commands.get(&command.id) {
-                        Some(CommandImplementation::External(_)) => true,
+                        Some(
+                            CommandImplementation::External(_)
+                            | CommandImplementation::SelectedLines(_),
+                        ) => true,
                         Some(CommandImplementation::BufferEvent { kind, event }) => {
                             kind != OUTLINE || OutlineAction::from_event(event).is_none()
                         }
@@ -240,6 +243,7 @@ impl<H> Registry<H> {
                     CommandImplementation::OpenOutline | CommandImplementation::External(_) => {
                         BindingCommand::Script
                     }
+                    CommandImplementation::SelectedLines(_) => BindingCommand::SelectedLines,
                     CommandImplementation::Request(request) => {
                         BindingCommand::Request(request.clone())
                     }

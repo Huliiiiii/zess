@@ -25,7 +25,7 @@ fn review_quotes_of_index_snapshots_keep_the_original_line_ending_representation
             true,
         );
         assert_eq!(
-            workbench.review_quote(&state).unwrap(),
+            workbench.selected_lines(&state).unwrap(),
             ReviewQuote {
                 source: ReviewSource::Index {
                     path: "note.txt".into(),
@@ -58,7 +58,7 @@ fn review_quotes_from_raw_patches_use_index_blobs_on_either_side() {
         let frame = workbench.render(&state, 160, 16).unwrap();
         mouse(&mut workbench, &state, &frame, MouseKind::Press, marker);
         assert_eq!(
-            workbench.review_quote(&state).unwrap(),
+            workbench.selected_lines(&state).unwrap(),
             ReviewQuote {
                 source: ReviewSource::Index {
                     path: "note.txt".into(),
@@ -104,7 +104,7 @@ fn review_quotes_retain_both_revisions_of_a_renamed_file_and_their_line_endings(
             mouse(&mut workbench, &state, &frame, kind, marker);
         }
         assert_eq!(
-            workbench.review_quote(&state).unwrap(),
+            workbench.selected_lines(&state).unwrap(),
             ReviewQuote {
                 source: ReviewSource::Commit {
                     path: path.into(),
@@ -125,7 +125,7 @@ fn review_quotes_use_the_live_document_before_edits_are_sent() {
     text.set_mode(pane.view_id, "insert").unwrap();
     text.paste_text(pane.view_id, "unsaved ").unwrap();
     assert_eq!(
-        workbench.review_quote(&state).unwrap(),
+        workbench.selected_lines(&state).unwrap(),
         ReviewQuote {
             source: ReviewSource::Document {
                 path: "note.txt".into()
@@ -249,7 +249,7 @@ fn history_keeps_each_file_and_revision_in_its_own_source_document() {
         assert_eq!(buffer.text(), content);
     }
     assert_eq!(
-        workbench.review_quote(&state).unwrap(),
+        workbench.selected_lines(&state).unwrap(),
         ReviewQuote {
             source: ReviewSource::Commit {
                 path: "new.py".into(),
@@ -300,7 +300,7 @@ fn history_selection_crosses_file_headers_on_the_same_side_only() {
         workbench.pages.file_references().unwrap().0.as_deref(),
         Some("last.py")
     );
-    assert!(workbench.review_quote(&state).is_err());
+    assert!(workbench.selected_lines(&state).is_err());
     let copied = command(&mut workbench, &state, "yank-to-clipboard");
     assert!(copied.iter().any(|effect| matches!(effect,
         Effect::ClipboardWrite { text, .. } if text == "after\nn"

@@ -594,7 +594,11 @@ impl ScriptRuntime {
                 }))
             }
             CommandImplementation::Request(request) => Ok(CommandOutput::Request(request)),
-            CommandImplementation::External(handler) => {
+            CommandImplementation::SelectedLines(_) if argument.get("selected_lines").is_none() => {
+                anyhow::bail!("command {name} requires selected source lines from the terminal")
+            }
+            CommandImplementation::External(handler)
+            | CommandImplementation::SelectedLines(handler) => {
                 let argument = Json(argument.clone())
                     .into_steelval()
                     .with_context(|| format!("encode argument for script command {name}"))?;
@@ -954,14 +958,17 @@ impl Drop for ScriptRuntime {
 const HELPERS: &str = r#"
 (define (obj . entries) (apply hash entries))
 (define (array . entries) (list->vector entries))
-(define (register-command name scope description-or-handler . handler)
-  (if (null? handler)
-      (%register-command name scope "" description-or-handler)
-      (%register-command name scope description-or-handler (car handler))))
-(define (register-action name scope description-or-handler . handler)
-  (if (null? handler)
-      (%register-action name scope "" description-or-handler)
-      (%register-action name scope description-or-handler (car handler))))
+(struct selected-lines (handler))
+(define (%register-script-command register name scope description-or-handler handlers)
+  (let ((description (if (null? handlers) "" description-or-handler))
+        (implementation (if (null? handlers) description-or-handler (car handlers))))
+    (if (selected-lines? implementation)
+        (register name scope description (selected-lines-handler implementation) #t)
+        (register name scope description implementation #f))))
+(define (register-command name scope description-or-handler . handlers)
+  (%register-script-command %register-command name scope description-or-handler handlers))
+(define (register-action name scope description-or-handler . handlers)
+  (%register-script-command %register-action name scope description-or-handler handlers))
 (define (register-context kind field . events)
   (%register-context kind field (if (null? events) (array) (car events))))
 (define (get object key . fallback)

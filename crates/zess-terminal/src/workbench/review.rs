@@ -88,7 +88,7 @@ impl Workbench {
         );
         match command {
             ReviewCommand::Comment => {
-                let quote = self.review_quote(state)?;
+                let quote = self.selected_lines(state)?;
                 self.open_draft(
                     WorkspaceDraftTarget::Review(ReviewDraftTarget::New(quote)),
                     "",

@@ -1256,20 +1256,14 @@ fn transmitted_bindings_resolve_configured_keys_and_command_aliases() {
 
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
-    PluginRegistrar::command(
-        &mut runtime,
-        "announce",
-        "Show a message",
-        zess_plugin::CommandScope::Workspace,
-        HostRequest::Message {
-            text: "ready".into(),
-        },
-    );
     runtime
         .load(&directory.write(
             "keys.w",
             r##"
 require "zess/keys"
+require "zess/ui"
+register-command "announce" 'workspace "Show a message"
+  request-message "ready"
 register-key-scope "review" "Review changes"
 configure
   session
@@ -1368,6 +1362,48 @@ configure
     assert!(matches!(
         catalog.implementation("inspect"),
         Some(BindingCommand::Script)
+    ));
+}
+
+#[test]
+fn selected_lines_commands_receive_the_source_and_command_argument() {
+    let directory = SourceDirectory::new();
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
+    runtime
+        .load(&directory.write(
+            "excerpt.w",
+            r#"
+require "zess/ui"
+register-command "excerpt" 'workspace "Show selected lines"
+  selected-lines
+    lambda : input
+      let
+        : lines : get input 'selected_lines
+        request-message
+          string-append
+            get input 'argument
+            get (get lines 'source) 'path
+            get lines 'code
+"#,
+        ))
+        .unwrap();
+    let bindings = runtime.configuration().bindings;
+    assert!(matches!(
+        bindings.implementation("excerpt"),
+        Some(BindingCommand::SelectedLines)
+    ));
+    let argument = serde_json::json!({
+        "argument": "read ",
+        "selected_lines": {
+            "source": {"kind": "document", "path": "file.w"},
+            "start_line": 2,
+            "end_line": 2,
+            "code": " foo\r\n"
+        }
+    });
+    assert!(matches!(
+        runtime.command("excerpt", &argument).unwrap(),
+        CommandOutput::Request(HostRequest::Message { text }) if text == "read file.w foo\r\n"
     ));
 }
 

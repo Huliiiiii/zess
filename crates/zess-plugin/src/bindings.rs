@@ -17,6 +17,7 @@ pub enum BindingCommand {
     Request(HostRequest),
     BufferEvent { kind: String, event: String },
     Script,
+    SelectedLines,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

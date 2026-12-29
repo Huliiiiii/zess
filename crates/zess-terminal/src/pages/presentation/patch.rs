@@ -5,7 +5,7 @@ use std::{ops::Range, path::Path};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use zess_git::{DiffSide, DiffSource, patch::LineKind};
-use zess_plugin::review::{IndexRepresentation, ReviewQuote, ReviewSource};
+use zess_plugin::{IndexRepresentation, SelectedLines, SourceRevision};
 use zess_plugin::{MultiBuffer, PreviewArea};
 use zess_text::{
     PreviewViewport, RenderResult, TextBuffer,
@@ -481,13 +481,17 @@ impl DiffText {
         self.source().raw.get(start..=end)
     }
 
-    pub(super) fn review_quote(&self, diff: &Diff, selection: &Selection) -> Result<ReviewQuote> {
+    pub(super) fn selected_lines(
+        &self,
+        diff: &Diff,
+        selection: &Selection,
+    ) -> Result<SelectedLines> {
         ensure!(
             self.other_anchor.is_none(),
             "Select consecutive lines from one file and one side of the diff"
         );
         if self.patch_selected() {
-            let row = selection.row().context("Select a source line to comment")?;
+            let row = selection.row().context("Select a source line")?;
             // The default block highlight follows the cursor without extending its selection.
             if matches!(selection, Selection::Range { .. }) {
                 let range = selection
@@ -505,7 +509,7 @@ impl DiffText {
             .source()
             .raw
             .get(lines)
-            .context("Select source lines to comment")?;
+            .context("Select source lines")?;
         self.quote_rows(diff, rows.iter().copied())
     }
 
@@ -513,14 +517,14 @@ impl DiffText {
         &self,
         diff: &Diff,
         mut rows: impl Iterator<Item = usize>,
-    ) -> Result<ReviewQuote> {
-        let first = rows.next().context("Select a source line to comment")?;
+    ) -> Result<SelectedLines> {
+        let first = rows.next().context("Select a source line")?;
         let source = match diff.source.as_ref().context("No Git source revision")? {
             DiffSource::Commit { .. } => {
                 let line = diff
                     .commit_line(first, Some(self.side))
                     .context("No source for this revision")?;
-                ReviewSource::Commit {
+                SourceRevision::Commit {
                     path: line.path.into(),
                     commit: line.commit.into(),
                 }
@@ -531,13 +535,15 @@ impl DiffText {
                     .context("No Git source path")?
                     .into();
                 match (side, self.side) {
-                    (DiffSide::Staged, SectionSource::Baseline) => ReviewSource::Head { path },
+                    (DiffSide::Staged, SectionSource::Baseline) => SourceRevision::Head { path },
                     (DiffSide::Staged, SectionSource::Current)
-                    | (DiffSide::Unstaged, SectionSource::Baseline) => ReviewSource::Index {
+                    | (DiffSide::Unstaged, SectionSource::Baseline) => SourceRevision::Index {
                         path,
                         representation: IndexRepresentation::Blob,
                     },
-                    (DiffSide::Unstaged, SectionSource::Current) => ReviewSource::Worktree { path },
+                    (DiffSide::Unstaged, SectionSource::Current) => {
+                        SourceRevision::Worktree { path }
+                    }
                 }
             }
         };
@@ -546,14 +552,14 @@ impl DiffText {
             SectionSource::Current => diff.index.rows[row].new_line,
         };
         let start_line = line(first).context("No source on this side of the diff")?;
-        let mut quote = ReviewQuote {
+        let mut quote = SelectedLines {
             source,
             start_line,
             end_line: start_line,
             code: String::new(),
         };
         for (offset, row) in std::iter::once(first).chain(rows).enumerate() {
-            ensure!(offset < ReviewQuote::MAX_LINES, "Too many lines to quote");
+            ensure!(offset < SelectedLines::MAX_LINES, "Too many lines to quote");
             ensure!(
                 diff.file_index(row) == diff.file_index(first)
                     && line(row) == Some(start_line + offset),
@@ -563,7 +569,7 @@ impl DiffText {
                 .source_text(row)
                 .context("No source text on this row")?;
             ensure!(
-                quote.code.len() + text.len() <= ReviewQuote::MAX_BYTES,
+                quote.code.len() + text.len() <= SelectedLines::MAX_BYTES,
                 "Selection is too large to quote"
             );
             quote.end_line = start_line + offset;

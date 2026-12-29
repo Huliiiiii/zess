@@ -153,6 +153,7 @@ pub enum CommandImplementation<H> {
     OpenOutline,
     Request(HostRequest),
     External(H),
+    SelectedLines(H),
     BufferEvent { kind: String, event: String },
 }
 

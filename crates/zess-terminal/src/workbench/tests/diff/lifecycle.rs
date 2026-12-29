@@ -330,7 +330,7 @@ fn review_quotes_use_head_and_index_in_the_explicit_staged_comparison() {
             mouse(&mut workbench, &state, &frame, kind, marker);
         }
         assert_eq!(
-            workbench.review_quote(&state).unwrap(),
+            workbench.selected_lines(&state).unwrap(),
             ReviewQuote {
                 source,
                 start_line: 4,
@@ -371,7 +371,7 @@ fn review_quotes_in_a_combined_comparison_skip_the_intermediate_index() {
             mouse(&mut workbench, &state, &frame, kind, marker);
         }
         assert_eq!(
-            workbench.review_quote(&state).unwrap(),
+            workbench.selected_lines(&state).unwrap(),
             ReviewQuote {
                 source,
                 start_line: 1,

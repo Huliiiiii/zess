@@ -1,16 +1,16 @@
-use zess_plugin::review::{ReviewQuote, ReviewSource};
+use zess_plugin::{SelectedLines, SourceRevision};
 
 use super::*;
 
 impl Workbench {
-    pub(crate) fn review_quote(&self, state: &SessionSnapshot) -> Result<ReviewQuote> {
+    pub(crate) fn selected_lines(&self, state: &SessionSnapshot) -> Result<SelectedLines> {
         ensure!(
             self.draft.is_none() && !self.editor.help_focused() && !self.git_sidebar_focused(),
-            "Focus a source file or diff to comment"
+            "Focus a source file or diff"
         );
         match self.active_surface() {
-            PaneSurface::Page => return self.pages.review_quote(),
-            PaneSurface::Comparison | PaneSurface::ProjectDiff => return self.git_review_quote(),
+            PaneSurface::Page => return self.pages.selected_lines(),
+            PaneSurface::Comparison | PaneSurface::ProjectDiff => return self.git_selected_lines(),
             PaneSurface::PendingComparison => {
                 anyhow::bail!("Wait for the Git comparison to finish")
             }
@@ -18,7 +18,7 @@ impl Workbench {
             | PaneSurface::Document { .. }
             | PaneSurface::Excerpts(_) => {}
             PaneSurface::Hidden | PaneSurface::Manager(_) | PaneSurface::GitSidebar => {
-                anyhow::bail!("Focus a source file or diff to comment")
+                anyhow::bail!("Focus a source file or diff")
             }
         }
         let pane = self
@@ -34,15 +34,15 @@ impl Workbench {
             .find(|buffer| buffer.id == pane.buffer_id)
             .context("No active source document")?;
         match &buffer.kind {
-            BufferKind::Snapshot { id, .. } => text.quote_snapshot(pane.view_id, id),
+            BufferKind::Snapshot { id, .. } => text.selected_snapshot_lines(pane.view_id, id),
             BufferKind::Text { path: Some(path) } => {
                 let path =
                     crate::documents::workspace_relative_document_path(&state.workspace_root, path)
                         .context("The document must belong to this workspace")?;
-                let source = ReviewSource::Document {
+                let source = SourceRevision::Document {
                     path: path.into_owned().into(),
                 };
-                text.review_quote(pane.view_id, source, None)
+                text.selected_lines(pane.view_id, source, None)
             }
             _ => anyhow::bail!("The document has no source file"),
         }

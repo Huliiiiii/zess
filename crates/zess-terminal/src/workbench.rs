@@ -3292,7 +3292,12 @@ impl Workbench {
             } if self.pages.buffer_event(kind, event, 1) => Ok(()),
             BindingCommand::BufferEvent { .. }
             | BindingCommand::OpenOutline
+            | BindingCommand::SelectedLines
             | BindingCommand::Script => {
+                let mut argument = call.script_argument();
+                if matches!(binding, BindingCommand::SelectedLines) {
+                    argument["selected_lines"] = serde_json::to_value(self.selected_lines(state)?)?;
+                }
                 let mut target = self.target(state, register)?;
                 if matches!(target, CommandTarget::Page { .. })
                     && let BindingCommand::BufferEvent { kind, event } = &binding
@@ -3304,7 +3309,7 @@ impl Workbench {
                 }
                 effects.push(Effect::Command(CommandAction::Invoke {
                     target,
-                    argument: call.script_argument(),
+                    argument,
                     name: call.name,
                 }));
                 Ok(())

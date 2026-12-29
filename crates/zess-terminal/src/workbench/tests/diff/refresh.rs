@@ -388,7 +388,7 @@ fn editing_a_project_diff_line_keeps_the_published_geometry_until_comparison_fin
     assert_eq!(hit(&waiting, "#new opening").1, current);
     assert_eq!(assert_fold_marker(&workbench, &waiting), fold);
     assert!(workbench.git_cursor_hunk(&state).is_none());
-    assert!(workbench.review_quote(&state).is_err());
+    assert!(workbench.selected_lines(&state).is_err());
 
     mouse(
         &mut workbench,
@@ -427,7 +427,7 @@ fn editing_a_project_diff_line_keeps_the_published_geometry_until_comparison_fin
     assert_eq!(hit(&updated, "#new opening").1, current);
     assert_eq!(assert_fold_marker(&workbench, &updated), fold);
     assert_eq!(
-        workbench.review_quote(&state).unwrap().code,
+        workbench.selected_lines(&state).unwrap().code,
         "#new opening\n"
     );
 }

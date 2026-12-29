@@ -547,55 +547,51 @@ fn register_commands(engine: &mut Engine, id: usize) {
         },
     );
 
-    engine.register_fn(
-        "%register-command",
-        move |name: SteelVal,
-              scope: SteelVal,
-              description: String,
-              function: SteelVal|
-              -> steel::rvals::Result<()> {
-            if !function.is_function() {
-                return Err(SteelErr::new(
-                    ErrorKind::TypeMismatch,
-                    "command registration requires a function".into(),
-                ));
-            }
+    for (registration, command_line) in [("%register-command", true), ("%register-action", false)] {
+        engine.register_fn(
+            registration,
+            move |name: SteelVal,
+                  scope: SteelVal,
+                  description: String,
+                  handler: SteelVal,
+                  selected_lines: bool|
+                  -> steel::rvals::Result<()> {
+                let name = name_string(name)?;
+                let scope = command_scope(scope)?;
+                let implementation = if handler.is_function() {
+                    let handler = Handler { function: handler };
+                    if selected_lines {
+                        CommandImplementation::SelectedLines(handler)
+                    } else {
+                        CommandImplementation::External(handler)
+                    }
+                } else if !selected_lines
+                    && let Ok(request) = bridge::Request::from_steelval(&handler)
+                {
+                    CommandImplementation::Request(request.0)
+                } else {
+                    return Err(SteelErr::new(
+                        ErrorKind::TypeMismatch,
+                        "expected a command handler, a host request, or a selected-lines handler"
+                            .into(),
+                    ));
+                };
 
-            registry_for(id)?.borrow_mut().plugins.register_command(
-                &name_string(name)?,
-                &description,
-                command_scope(scope)?,
-                CommandImplementation::External(Handler { function }),
-            );
-
-            Ok(())
-        },
-    );
-
-    engine.register_fn(
-        "%register-action",
-        move |name: SteelVal,
-              scope: SteelVal,
-              description: String,
-              function: SteelVal|
-              -> steel::rvals::Result<()> {
-            if !function.is_function() {
-                return Err(SteelErr::new(
-                    ErrorKind::TypeMismatch,
-                    "command registration requires a function".into(),
-                ));
-            }
-
-            registry_for(id)?.borrow_mut().plugins.register_action(
-                &name_string(name)?,
-                &description,
-                command_scope(scope)?,
-                CommandImplementation::External(Handler { function }),
-            );
-
-            Ok(())
-        },
-    );
+                let registry = registry_for(id)?;
+                let mut registry = registry.borrow_mut();
+                if command_line {
+                    registry
+                        .plugins
+                        .register_command(&name, &description, scope, implementation);
+                } else {
+                    registry
+                        .plugins
+                        .register_action(&name, &description, scope, implementation);
+                }
+                Ok(())
+            },
+        );
+    }
 
     engine.register_fn(
         "register-buffer-command",

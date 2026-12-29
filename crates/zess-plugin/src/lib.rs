@@ -53,6 +53,9 @@ pub use file_tree::{
 
 pub mod git_tree;
 
+mod source;
+pub use source::{IndexRepresentation, SelectedLines, SourceRevision};
+
 pub mod review;
 
 mod results;

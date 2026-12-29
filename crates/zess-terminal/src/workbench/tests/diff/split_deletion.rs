@@ -73,7 +73,7 @@ fn review_quotes_track_the_source_when_the_right_column_visits_a_deletion() {
     let (_, row) = hit(&frame, "removed Ω");
     click(&mut workbench, &state, &frame, column, row);
     assert_eq!(
-        workbench.review_quote(&state).unwrap(),
+        workbench.selected_lines(&state).unwrap(),
         ReviewQuote {
             source: ReviewSource::Index {
                 path: "note.txt".into(),
@@ -86,7 +86,7 @@ fn review_quotes_track_the_source_when_the_right_column_visits_a_deletion() {
     );
     workbench.key("j", &state, 100).unwrap();
     assert_eq!(
-        workbench.review_quote(&state).unwrap(),
+        workbench.selected_lines(&state).unwrap(),
         ReviewQuote {
             source: ReviewSource::Document {
                 path: "note.txt".into()
@@ -95,6 +95,53 @@ fn review_quotes_track_the_source_when_the_right_column_visits_a_deletion() {
             end_line: 3,
             code: "last line".into(),
         }
+    );
+}
+
+#[test]
+fn a_script_command_captures_the_deletion_before_the_cursor_moves() {
+    let (mut workbench, state, frame) = split();
+    let (column, _) = hit(&frame, "current");
+    let (_, row) = hit(&frame, "removed Ω");
+    click(&mut workbench, &state, &frame, column, row);
+
+    let mut registry = Registry::<()>::default();
+    registry.register_command(
+        "excerpt",
+        "Show selected lines",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::SelectedLines(()),
+    );
+    workbench.set_catalog(registry.binding_catalog());
+    let mut effects = Vec::new();
+    workbench
+        .command(
+            zess_plugin::CommandInvocation {
+                name: "excerpt".into(),
+                argument: Some("read".into()),
+            },
+            &state,
+            &mut effects,
+        )
+        .unwrap();
+    text_bindings(&mut workbench);
+    workbench.key("j", &state, 100).unwrap();
+    assert_eq!(workbench.selected_lines(&state).unwrap().code, "last line");
+    let [Effect::Command(CommandAction::Invoke { name, argument, .. })] = effects.as_slice() else {
+        panic!("expected a script invocation");
+    };
+    assert_eq!(name, "excerpt");
+    assert_eq!(
+        argument,
+        &serde_json::json!({
+            "argument": "read",
+            "selected_lines": {
+                "source": {"kind": "index", "path": "note.txt", "representation": "worktree"},
+                "start_line": 5,
+                "end_line": 5,
+                "code": "removed Ω\n"
+            }
+        })
     );
 }
 
@@ -136,7 +183,7 @@ fn a_selection_from_the_current_side_copies_only_current_text_and_pure_deletions
     for key in ["v", "j", "j", "j", "j"] {
         workbench.key(key, &state, 100).unwrap();
     }
-    assert!(workbench.review_quote(&state).is_err());
+    assert!(workbench.selected_lines(&state).is_err());
     let effects = command(&mut workbench, &state, "yank-to-clipboard");
     assert!(effects.iter().any(|effect| matches!(effect,
         Effect::ClipboardWrite { primary: false, text } if text == "current\nfirst\nx\nremoved Ω\nl"

@@ -177,7 +177,7 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
     let frame = workbench.render(&state, 100, 12).unwrap();
     let (column, row) = hit(&frame, "Ω");
     assert_eq!(span_at(&frame, column, row).style, "selection");
-    assert!(workbench.review_quote(&state).is_err());
+    assert!(workbench.selected_lines(&state).is_err());
 
     let effects = workbench.key("y", &state, 100).unwrap();
     assert!(effects.iter().any(|effect| matches!(effect,

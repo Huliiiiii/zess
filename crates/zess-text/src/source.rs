@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use helix_core::{LineEnding, RopeSlice, chars::char_is_word};
 use helix_stdx::rope::RopeSliceExt;
 use unicode_width::UnicodeWidthStr;
-use zess_plugin::review::{ReviewQuote, ReviewSource};
+use zess_plugin::{SelectedLines, SourceRevision};
 
 use super::{PreviewViewport, TextBuffer, TextEffect};
 
@@ -78,33 +78,37 @@ impl TextBuffer {
         let text = self.rope.slice(..);
         view.check_visible_selection(text)?;
         let [range] = view.selection().ranges() else {
-            anyhow::bail!("Select a single continuous range to comment");
+            anyhow::bail!("Select a single continuous range");
         };
         let (first, last) = range.line_range(text);
         Ok(first..=last)
     }
 
-    pub fn quote_snapshot(&self, view: u64, id: &zess_plugin::SnapshotId) -> Result<ReviewQuote> {
+    pub fn selected_snapshot_lines(
+        &self,
+        view: u64,
+        id: &zess_plugin::SnapshotId,
+    ) -> Result<SelectedLines> {
         let path = id.path.clone().into();
         let source = match id.index_representation() {
-            Some(representation) => ReviewSource::Index {
+            Some(representation) => SourceRevision::Index {
                 path,
                 representation,
             },
-            None => ReviewSource::Commit {
+            None => SourceRevision::Commit {
                 path,
                 commit: id.commit.clone(),
             },
         };
-        self.review_quote(view, source, None)
+        self.selected_lines(view, source, None)
     }
 
-    pub fn review_quote(
+    pub fn selected_lines(
         &self,
         view: u64,
-        source: ReviewSource,
+        source: SourceRevision,
         projected: Option<Range<usize>>,
-    ) -> Result<ReviewQuote> {
+    ) -> Result<SelectedLines> {
         let lines = if let Some(range) = projected {
             let (first, last) =
                 helix_core::Range::new(range.start, range.end).line_range(self.rope.slice(..));
@@ -116,10 +120,10 @@ impl TextBuffer {
         let end = self.line_to_char(*lines.end() + 1);
         let code = self.rope.slice(start..end);
         ensure!(
-            code.len_bytes() <= ReviewQuote::MAX_BYTES,
+            code.len_bytes() <= SelectedLines::MAX_BYTES,
             "Selection is too large to quote"
         );
-        let quote = ReviewQuote {
+        let quote = SelectedLines {
             source,
             start_line: lines.start() + 1,
             end_line: lines.end() + 1,

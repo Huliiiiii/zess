@@ -1,5 +1,5 @@
 use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
-use zess_plugin::review::{IndexRepresentation, ReviewQuote, ReviewSource};
+use zess_plugin::{IndexRepresentation, SelectedLines, SourceRevision};
 use zess_protocol::resource::{GitComparison, GitComparisonOutcome, GitComparisonUnavailable};
 use zess_protocol::workspace_view::layout::SplitRatio;
 use zess_ui::Frame;
@@ -227,7 +227,7 @@ impl GitWorkspace {
 }
 
 impl Workbench {
-    pub(super) fn git_review_quote(&self) -> Result<ReviewQuote> {
+    pub(super) fn git_selected_lines(&self) -> Result<SelectedLines> {
         let git = self.git.as_ref().context("No active Git comparison")?;
         let pane = self.active_pane().context("No active Git pane")?;
         let editor = git
@@ -266,9 +266,9 @@ impl Workbench {
                     .unwrap_or(&target.path)
                     .into();
                 let source = if side == DiffSide::Staged || head.is_some() {
-                    ReviewSource::Head { path }
+                    SourceRevision::Head { path }
                 } else {
-                    ReviewSource::Index {
+                    SourceRevision::Index {
                         path,
                         representation: IndexRepresentation::Worktree,
                     }
@@ -278,16 +278,16 @@ impl Workbench {
             SectionSource::Current => {
                 let path = target.path.clone().into();
                 let source = match side {
-                    DiffSide::Staged => ReviewSource::Index {
+                    DiffSide::Staged => SourceRevision::Index {
                         path,
                         representation: IndexRepresentation::Blob,
                     },
-                    DiffSide::Unstaged => ReviewSource::Document { path },
+                    DiffSide::Unstaged => SourceRevision::Document { path },
                 };
                 (editor.pane.view_id, source)
             }
         };
-        text.review_quote(view, source, range)
+        text.selected_lines(view, source, range)
     }
 
     pub(super) fn git_patch_covers_file(&self, action: &CommandAction) -> Option<bool> {

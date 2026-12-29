@@ -1362,7 +1362,7 @@ fn jumping_forward_waits_for_the_requested_commit_and_restores_the_old_file_sele
         code: "old_tail\nold_end\n".into(),
     };
     assert_eq!(
-        terminal.workbench.review_quote(&terminal.state).unwrap(),
+        terminal.workbench.selected_lines(&terminal.state).unwrap(),
         quote
     );
     let (buffer, view) = terminal.workbench.pages.preview_text().unwrap();
@@ -1403,7 +1403,7 @@ fn jumping_forward_waits_for_the_requested_commit_and_restores_the_old_file_sele
     assert_eq!(buffer.text(), "old_name\nold_tail\nold_end");
     assert_eq!(buffer.view(view).cursor(), (1, 3));
     assert_eq!(
-        terminal.workbench.review_quote(&terminal.state).unwrap(),
+        terminal.workbench.selected_lines(&terminal.state).unwrap(),
         quote
     );
     terminal.key("C-o");
