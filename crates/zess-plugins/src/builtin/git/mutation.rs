@@ -392,15 +392,19 @@ impl DiscardConfirmation {
     fn new(operation_id: Option<String>, epoch: u64, request: FileMutationRequest) -> Self {
         let mut tracked = Vec::new();
         let mut untracked = Vec::new();
+        let mut actions = Vec::new();
         for entry in &request.entries {
             let path = format!("{:?}", entry.path);
-            if entry.status == WorktreeEntryStatus::Untracked {
+            if let Some(source) = FileMutation::Discard.affected_original_path(entry) {
+                actions.push(format!(
+                    "Restore {source:?} from the index and permanently delete the untracked file {path}"
+                ));
+            } else if entry.status == WorktreeEntryStatus::Untracked {
                 untracked.push(path);
             } else {
                 tracked.push(path);
             }
         }
-        let mut actions = Vec::new();
         if !tracked.is_empty() {
             actions.push(format!(
                 "Discard file changes (restore from index): {}",

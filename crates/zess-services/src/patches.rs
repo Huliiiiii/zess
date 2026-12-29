@@ -139,7 +139,10 @@ impl crate::NativeServices {
                         .strip_prefix(&workspace.root)?
                         .to_str()
                         .context("Git comparison path is not UTF-8")?;
-                    let affected = [zess_platform::slash_separated_path(relative)];
+                    let mut affected = vec![zess_platform::slash_separated_path(relative)];
+                    if let Some(original) = index.rename_from() {
+                        affected.push(original.to_owned());
+                    }
                     workspace.write_git_with_status(
                         &execution,
                         Some(&affected),

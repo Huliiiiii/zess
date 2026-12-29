@@ -30,7 +30,7 @@ pub(crate) enum QueryKey {
     WorkspaceSearch,
     GitStatus,
     GitDecorations,
-    GitIndexDocument(PathBuf),
+    GitIndexDocument(DiffTarget),
     GitStagedDocument(zess_git::DiffTarget),
     GitLog,
     GitCommitFiles {
@@ -101,7 +101,7 @@ impl QueryKey {
                 commit: commit.clone(),
                 path: Some(path.clone()),
             }),
-            QueryRequest::IndexDocument { path } => Ok(Self::GitIndexDocument(path.clone())),
+            QueryRequest::IndexDocument { target } => Ok(Self::GitIndexDocument(target.clone())),
             QueryRequest::StagedDocument { target } => Ok(Self::GitStagedDocument(target.clone())),
             QueryRequest::CommitDiff {
                 commit,
@@ -789,14 +789,7 @@ impl<'a> Plan<'a> {
                             plan.exact_and_tree(&original)?;
                         }
                     }
-                    QueryKey::GitIndexDocument(path) => {
-                        anyhow::ensure!(
-                            path.starts_with(&workspace.root),
-                            "document is outside the Git workspace"
-                        );
-                        plan.watch_comparison_file(path, repository.unwrap_or(&workspace.root))?;
-                    }
-                    QueryKey::GitStagedDocument(target) => {
+                    QueryKey::GitIndexDocument(target) | QueryKey::GitStagedDocument(target) => {
                         plan.watch_comparison_file(
                             &workspace.path(&target.path)?,
                             repository.unwrap_or(&workspace.root),

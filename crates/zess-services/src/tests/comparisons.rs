@@ -164,7 +164,12 @@ fn index_text_is_shared_only_while_subscribers_are_reading() {
     git(&fixture.0, &["add", "note.txt"]);
     let mut services = fixture.services_without_watch_events();
     let probe = ReadProbe::install(&mut services, 0);
-    let request = QueryRequest::IndexDocument { path: path.clone() };
+    let request = QueryRequest::IndexDocument {
+        target: zess_git::DiffTarget {
+            path: "note.txt".into(),
+            original_path: None,
+        },
+    };
     let index_text = |services: &mut NativeServices, task: &mut QueryTask| {
         let QueryResult::IndexDocument(IndexDocument::Present(ComparisonContent::Text(snapshot))) =
             ready_query(services, task)

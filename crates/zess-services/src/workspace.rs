@@ -297,9 +297,21 @@ impl Workspace {
             QueryRequest::ReadComparisonFile { path } => Ok(QueryResult::ComparisonFile(
                 self.read_comparison_file(path, cancellation)?,
             )),
-            QueryRequest::IndexDocument { path } => Ok(QueryResult::IndexDocument(
-                self.read_index_document(path, cancellation)?,
-            )),
+            QueryRequest::IndexDocument { target } => {
+                let path = self.path(&target.path)?;
+                let document = if let Some(original) = &target.original_path
+                    && self.is_index_document(&path)?
+                {
+                    IndexDocument::Present(self.repository()?.renamed_index_snapshot(
+                        &path,
+                        original,
+                        cancellation,
+                    )?)
+                } else {
+                    self.read_index_document(&path, cancellation)?
+                };
+                Ok(QueryResult::IndexDocument(document))
+            }
             QueryRequest::StagedDocument { target } => Ok(QueryResult::StagedDocument(
                 self.repository()?.staged_diff(target, cancellation)?,
             )),

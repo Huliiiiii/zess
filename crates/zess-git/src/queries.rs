@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use zess_platform::FileSystem;
 
 use crate::ignore::IgnoreFiles;
-use crate::{Blob, BlobRead, Execution, LineStats, WorktreeDirectories};
+use crate::{Blob, BlobRead, Execution, GitWorktreeSnapshot, LineStats, WorktreeDirectories};
 
 pub struct RepositoryLocation {
     pub worktree: PathBuf,
@@ -22,9 +22,22 @@ pub trait GitQueries: Send + Sync {
     fn ignore_files(&self, _directory: &Path) -> IgnoreFiles {
         IgnoreFiles::default()
     }
-    fn worktree_counts(
+    fn worktree_renames(
         &self,
         root: &Path,
+        candidates: &[&str],
+        execution: &dyn Execution,
+    ) -> Result<Vec<(String, String)>>;
+    fn worktree_rename_patch(
+        &self,
+        root: &Path,
+        original: &str,
+        path: &str,
+        execution: &dyn Execution,
+    ) -> Result<String>;
+    fn worktree_counts(
+        &self,
+        snapshot: &GitWorktreeSnapshot,
         execution: &dyn Execution,
     ) -> Result<HashMap<String, Option<LineStats>>>;
     fn commit_counts(
@@ -190,12 +203,31 @@ impl GitQueries for NativeGitQueries {
         crate::ignore::ignore_files(directory, self.file_system.as_ref())
     }
 
-    fn worktree_counts(
+    fn worktree_renames(
         &self,
         root: &Path,
+        candidates: &[&str],
+        execution: &dyn Execution,
+    ) -> Result<Vec<(String, String)>> {
+        self.git_worktree_renames(root, candidates, execution)
+    }
+
+    fn worktree_rename_patch(
+        &self,
+        root: &Path,
+        original: &str,
+        path: &str,
+        execution: &dyn Execution,
+    ) -> Result<String> {
+        self.git_worktree_rename_patch(root, original, path, execution)
+    }
+
+    fn worktree_counts(
+        &self,
+        snapshot: &GitWorktreeSnapshot,
         execution: &dyn Execution,
     ) -> Result<HashMap<String, Option<LineStats>>> {
-        self.git_worktree_counts(root, execution)
+        self.git_worktree_counts(snapshot, execution)
     }
 
     fn commit_counts(

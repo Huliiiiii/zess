@@ -13,9 +13,28 @@ impl GitQueries for Queries {
         Ok(None)
     }
 
-    fn worktree_counts(
+    fn worktree_renames(
         &self,
         _: &Path,
+        _: &[&str],
+        _: &dyn Execution,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
+    fn worktree_rename_patch(
+        &self,
+        _: &Path,
+        _: &str,
+        _: &str,
+        _: &dyn Execution,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("no rename patch query in this scenario")
+    }
+
+    fn worktree_counts(
+        &self,
+        _: &zess_git::GitWorktreeSnapshot,
         _: &dyn Execution,
     ) -> anyhow::Result<HashMap<String, Option<LineStats>>> {
         Ok(HashMap::from([(

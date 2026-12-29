@@ -164,8 +164,16 @@ impl Repository {
         else {
             return Ok(ComparisonContent::Binary);
         };
-        let patch = if target.original_path.is_none() {
-            let raw = self.diff(&target.path, None, Some(DiffSide::Staged), execution)?;
+        let raw = self.diff(
+            &target.path,
+            target.original_path.as_deref(),
+            Some(DiffSide::Staged),
+            execution,
+        )?;
+        let mut header = raw.lines().take_while(|line| !line.starts_with("@@ "));
+        let patch = if target.original_path.is_none()
+            || header.any(|line| line.starts_with("rename from "))
+        {
             let objects = raw.lines().find_map(|line| {
                 let line = line.strip_prefix("index ")?;
                 let ids = line.split_whitespace().next()?;

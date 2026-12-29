@@ -285,10 +285,14 @@ impl<'a> RawPatch<'a> {
         let mut result = String::new();
         for file in self.selected_files(rows) {
             let [old, new] = file.path_headers()?;
+            let renamed = file
+                .header
+                .iter()
+                .any(|line| line.starts_with("rename from "));
             let creates_index_file = matches!(
                 (file.change, side),
                 (FileChange::Added, DiffSide::Unstaged) | (FileChange::Deleted, DiffSide::Staged)
-            );
+            ) || (renamed && !reverse);
             if creates_index_file
                 || (file.change != FileChange::Modified
                     && file.changes().all(|line| selected(line.row)))
@@ -301,7 +305,9 @@ impl<'a> RawPatch<'a> {
                 // when every content change is selected. Creation/deletion
                 // metadata is only needed when the index file itself changes.
                 result.push_str("--- ");
-                if old == "/dev/null\n" {
+                // The Index already contains the destination of a staged
+                // rename. Reverse only the selected content at that path.
+                if old == "/dev/null\n" || renamed {
                     write_opposite_path(&mut result, new, 'a')?;
                 } else {
                     result.push_str(old);

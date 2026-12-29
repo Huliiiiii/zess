@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     path::{Component, Path, PathBuf},
     process::Output,
@@ -1082,7 +1082,7 @@ impl Repository {
         );
         let counts = self
             .queries
-            .worktree_counts(&self.root, cancellation)
+            .worktree_counts(&snapshot, cancellation)
             .context("count changed lines in working tree");
         cancellation.check()?;
         snapshot.line_counts = GitLineCountPhase::Complete;
@@ -1253,7 +1253,70 @@ impl Repository {
             });
         }
 
+        if matches!(untracked, UntrackedFiles::All) {
+            self.pair_worktree_renames(&mut entries, cancellation)?;
+        }
         Ok((entries, skipped))
+    }
+
+    fn pair_worktree_renames(
+        &self,
+        entries: &mut Vec<GitEntry>,
+        cancellation: &impl Execution,
+    ) -> Result<()> {
+        // GitEntry has one source path. Only collapse pairs with no independent
+        // staged change at either end, so selecting a side stays unambiguous.
+        let mut deleted = HashSet::new();
+        let mut untracked = HashSet::new();
+        for entry in &*entries {
+            match entry.status {
+                WorktreeEntryStatus::Tracked {
+                    index: TrackedChange::Unmodified,
+                    worktree: TrackedChange::Deleted,
+                } => {
+                    deleted.insert(entry.path.as_str());
+                }
+                WorktreeEntryStatus::Untracked => {
+                    untracked.insert(entry.path.as_str());
+                }
+                _ => {}
+            }
+        }
+        // A staged deletion and a recreated untracked file can share a path.
+        for entry in &*entries {
+            if entry.has_changes(DiffSide::Staged) {
+                untracked.remove(entry.path.as_str());
+            }
+        }
+        if deleted.is_empty() || untracked.is_empty() {
+            return Ok(());
+        }
+        let candidates = deleted
+            .iter()
+            .chain(&untracked)
+            .copied()
+            .collect::<Vec<_>>();
+        let pairs = self
+            .queries
+            .worktree_renames(&self.root, &candidates, cancellation)?;
+        let mut sources = HashMap::new();
+        for (old, new) in pairs {
+            if deleted.contains(old.as_str()) && untracked.contains(new.as_str()) {
+                sources.insert(new, old);
+            }
+        }
+        let removed = sources.values().collect::<HashSet<_>>();
+        entries.retain(|entry| !removed.contains(&entry.path));
+        for entry in entries {
+            if let Some(original) = sources.remove(&entry.path) {
+                entry.original_path = Some(original);
+                entry.status = WorktreeEntryStatus::Tracked {
+                    index: TrackedChange::Unmodified,
+                    worktree: TrackedChange::Renamed,
+                };
+            }
+        }
+        Ok(())
     }
 
     pub fn diff(
@@ -1293,7 +1356,11 @@ impl Repository {
             "--ignore-submodules=all",
             "--relative",
             "--no-color",
-            "--no-renames",
+            if side != Some(DiffSide::Unstaged) && original.is_some() {
+                "--find-renames"
+            } else {
+                "--no-renames"
+            },
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--unified=3",
@@ -1318,6 +1385,14 @@ impl Repository {
             && committed.stdout.is_empty()
             && side != Some(DiffSide::Staged)
         {
+            if let Some(original) = original {
+                return self.queries.worktree_rename_patch(
+                    &self.root,
+                    original,
+                    relative,
+                    cancellation,
+                );
+            }
             return self.untracked_diff(relative, cancellation);
         }
 

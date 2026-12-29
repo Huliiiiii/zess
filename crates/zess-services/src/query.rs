@@ -59,7 +59,7 @@ pub enum QueryRequest {
         path: String,
     },
     IndexDocument {
-        path: std::path::PathBuf,
+        target: DiffTarget,
     },
     StagedDocument {
         target: DiffTarget,

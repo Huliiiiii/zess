@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
-use zess_git::{DiffSide, DiffTarget, IndexSnapshot, StagedLines};
+use zess_git::{DiffSide, IndexSnapshot, StagedLines};
 use zess_protocol::resource::{GitComparison, GitComparisonOutcome};
 
 use super::*;
@@ -84,13 +84,8 @@ impl Gutter {
     }
 
     fn read(&mut self, file: File) {
-        self.pages.open_git_comparison(
-            DiffSide::Unstaged,
-            DiffTarget {
-                path: file.path.clone(),
-                original_path: None,
-            },
-        );
+        let target = self.pages.git_worktree_target(&file.path);
+        self.pages.open_git_comparison(DiffSide::Unstaged, target);
         self.reading = Some(Reading {
             file,
             revision: self.revision,

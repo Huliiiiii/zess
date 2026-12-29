@@ -611,6 +611,22 @@ impl Pages {
         ))
     }
 
+    pub(crate) fn git_worktree_target(&self, path: &str) -> zess_git::DiffTarget {
+        let worktree = self.transport.git_worktree.borrow();
+        let original_path = worktree.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.path == path && entry.has_changes(DiffSide::Unstaged))?
+                .original_path
+                .clone()
+        });
+        zess_git::DiffTarget {
+            path: path.into(),
+            original_path,
+        }
+    }
+
     pub(crate) fn git_sidebar_selection_has_changes(&self, side: DiffSide) -> bool {
         let Some(page) = self.stack.last() else {
             return false;

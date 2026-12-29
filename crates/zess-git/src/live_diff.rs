@@ -42,10 +42,18 @@ impl std::error::Error for UnsupportedIndexEntry {}
 pub struct IndexIdentity {
     index: PathBuf,
     path: String,
+    /// Workspace-relative source of an unstaged move. The entry then belongs to
+    /// this source and the destination must be absent from the Index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rename_from: Option<String>,
     entry: Option<IndexEntry>,
 }
 
 impl IndexIdentity {
+    pub fn rename_from(&self) -> Option<&str> {
+        self.rename_from.as_deref()
+    }
+
     pub fn blob_oid(&self) -> Option<&str> {
         self.entry.as_ref().map(|entry| entry.oid.as_str())
     }
@@ -301,8 +309,13 @@ impl Repository {
         );
         let root = self.file_system.canonicalize(&root)?;
         let index = self.index_path(execution)?;
+        let path = Self::index_relative_path(&root, document)?;
+        Ok((root, index, path))
+    }
+
+    fn index_relative_path(root: &Path, document: &Path) -> Result<String> {
         let path = document
-            .strip_prefix(&root)
+            .strip_prefix(root)
             .context("document is outside the Git worktree")?;
         ensure!(
             path.components()
@@ -314,7 +327,7 @@ impl Repository {
             .to_str()
             .context("Git document path is not UTF-8")?
             .replace(std::path::MAIN_SEPARATOR, "/");
-        Ok((root, index, path))
+        Ok(path)
     }
 
     fn index_path(&self, execution: &impl Execution) -> Result<PathBuf> {
@@ -513,6 +526,9 @@ impl Repository {
         let Some(head) = self.head_oid(execution)? else {
             return Ok(BlobRead::Missing);
         };
+        if let Some(original) = index.rename_from() {
+            return self.blob(&head, original, execution);
+        }
         let source = self.queries.blob(root, &head, &index.path, execution)?;
         if !matches!(source, BlobRead::Missing) || index.entry.is_none() {
             return Ok(source);
@@ -626,7 +642,15 @@ impl Repository {
         let document = self.file_system.canonicalize(document)?;
         let (root, index, path) = self.index_location(&document, execution)?;
         let entry = self.read_index_entry(&root, &index, &path, execution)?;
-        Ok((root, IndexIdentity { index, path, entry }))
+        Ok((
+            root,
+            IndexIdentity {
+                index,
+                path,
+                rename_from: None,
+                entry,
+            },
+        ))
     }
 
     pub fn index_text(
@@ -644,6 +668,28 @@ impl Repository {
         execution: &impl Execution,
     ) -> Result<ComparisonContent<IndexSnapshot>> {
         let (root, index) = self.document_index(document, execution)?;
+        self.snapshot_of_index_entry(root, index, execution)
+    }
+
+    pub fn renamed_index_snapshot(
+        &self,
+        document: &Path,
+        original: &str,
+        execution: &impl Execution,
+    ) -> Result<ComparisonContent<IndexSnapshot>> {
+        let (root, mut index) = self.document_index(document, execution)?;
+        // After staging the move, the Index already has the destination.
+        // Further worktree edits then compare against that new entry.
+        if index.entry.is_none() {
+            let source = self.path(original)?;
+            self.ensure_worktree_file_deleted(&source)?;
+            let path = Self::index_relative_path(&root, &source)?;
+            let entry = self
+                .read_index_entry(&root, &index.index, &path, execution)?
+                .context("Git rename source is no longer in the Index")?;
+            index.entry = Some(entry);
+            index.rename_from = Some(original.to_owned());
+        }
         self.snapshot_of_index_entry(root, index, execution)
     }
 
@@ -674,6 +720,7 @@ impl Repository {
             IndexIdentity {
                 index,
                 path,
+                rename_from: None,
                 entry: Some(entry),
             },
             execution,
@@ -687,7 +734,9 @@ impl Repository {
         document: &Path,
         execution: &impl Execution,
     ) -> Result<String> {
-        if let Some(entry) = &index.entry {
+        if index.rename_from.is_none()
+            && let Some(entry) = &index.entry
+        {
             return Ok(entry.mode.clone());
         }
         ensure!(
@@ -804,13 +853,30 @@ impl Repository {
         entry: Option<&IndexEntry>,
         execution: &impl Execution,
     ) -> Result<()> {
-        let deleted = entry.is_none().then(|| root.join(&expected.path));
+        let deleted = match expected.rename_from() {
+            Some(source) => Some(self.path(source)?),
+            None => entry.is_none().then(|| root.join(&expected.path)),
+        };
         self.edit_index(&expected.index, deleted.as_slice(), |index| {
             let current = self.read_index_entry(root, index, &expected.path, execution)?;
-            ensure!(
-                current == expected.entry,
-                "Git index changed; refresh the comparison and select again"
-            );
+            if let (Some(source), Some(_)) = (&deleted, expected.rename_from()) {
+                ensure!(
+                    current.is_none() && entry.is_some(),
+                    "Git rename destination changed; refresh the comparison and select again"
+                );
+                let old = Self::index_relative_path(root, source)?;
+                let baseline = self.read_index_entry(root, index, &old, execution)?;
+                ensure!(
+                    baseline.is_some() && baseline == expected.entry,
+                    "Git rename source changed; refresh the comparison and select again"
+                );
+                self.update_stage_zero(root, index, &old, None, execution)?;
+            } else {
+                ensure!(
+                    current == expected.entry,
+                    "Git index changed; refresh the comparison and select again"
+                );
+            }
             self.update_stage_zero(root, index, &expected.path, entry, execution)
         })
     }
@@ -830,11 +896,28 @@ impl Repository {
             index == expected.index && path == expected.path,
             "Git comparison belongs to a different document"
         );
-        let current = self.read_index_entry(&root, &index, &path, execution)?;
-        ensure!(
-            current == expected.entry,
-            "Git index changed; refresh the comparison and select again"
-        );
+        if let Some(original) = expected.rename_from() {
+            let relative = canonical
+                .strip_prefix(&self.root)?
+                .to_str()
+                .context("Git path is not UTF-8")?;
+            let destination = zess_platform::slash_separated_path(relative);
+            let (entries, _) = self.worktree_changes(SubmoduleStatus::IgnoreAll, execution)?;
+            ensure!(
+                entries.iter().any(|entry| {
+                    entry.path == destination
+                        && entry.original_path.as_deref() == Some(original)
+                        && entry.status.is_rename(crate::DiffSide::Unstaged)
+                }),
+                "Git rename changed; refresh the comparison and select again"
+            );
+        } else {
+            let current = self.read_index_entry(&root, &index, &path, execution)?;
+            ensure!(
+                current == expected.entry,
+                "Git index changed; refresh the comparison and select again"
+            );
+        }
 
         let ComparisonContent::Text(original) =
             self.filtered_index_text(&root, &expected, execution)?
@@ -885,6 +968,7 @@ impl Repository {
         let index = IndexIdentity {
             index: expected.index.clone(),
             path: expected.path.clone(),
+            rename_from: None,
             entry: Some(entry.clone()),
         };
         let ComparisonContent::Text(text) = self.filtered_index_text(&root, &index, execution)?

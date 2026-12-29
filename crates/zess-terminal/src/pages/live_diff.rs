@@ -1113,9 +1113,11 @@ impl Editor {
         source: Source,
         baseline: &str,
     ) -> Self {
-        let path = match source {
-            Source::Worktree(_) | Source::WorktreeDeletion(_) => &target.path,
-            Source::Staged { .. } => target.original_path.as_ref().unwrap_or(&target.path),
+        let path = match &source {
+            Source::Worktree(index) | Source::WorktreeDeletion(index) => {
+                index.rename_from().unwrap_or(&target.path)
+            }
+            Source::Staged { .. } => target.original_path.as_deref().unwrap_or(&target.path),
         };
         let mut index = TextBuffer::new_remote_preview(baseline, Path::new(path));
         index.set_readonly(true);

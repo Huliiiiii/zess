@@ -119,7 +119,9 @@ impl Session {
         let task = self
             .services
             .borrow_mut()
-            .start_query(QueryRequest::IndexDocument { path: path.clone() })?;
+            .start_query(QueryRequest::IndexDocument {
+                target: target.clone(),
+            })?;
         Ok(PendingSource {
             task,
             generation,
@@ -422,6 +424,7 @@ impl Session {
     fn worktree_source_outcome(
         &mut self,
         path: &Path,
+        target: &DiffTarget,
         read: WorktreeRead,
         result: Result<QueryResult>,
     ) -> Result<WorktreeSourceOutcome> {
@@ -483,7 +486,7 @@ impl Session {
                     QueryResult::ComparisonFile(ComparisonFile::Missing) => {
                         let task = self.services.borrow_mut().start_query(
                             QueryRequest::IndexDocument {
-                                path: path.to_owned(),
+                                target: target.clone(),
                             },
                         )?;
                         Ok(WorktreeSourceOutcome::Reading {
@@ -561,7 +564,7 @@ impl Session {
                     target,
                     request,
                     read,
-                } => match self.worktree_source_outcome(&path, read, result) {
+                } => match self.worktree_source_outcome(&path, &target, read, result) {
                     Ok(WorktreeSourceOutcome::Reading { task, read }) => {
                         self.client_state
                             .resources
