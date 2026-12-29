@@ -1,13 +1,17 @@
 use super::*;
 
 #[test]
-fn ctrl_aliases_can_be_rebound_or_removed_individually() {
+fn key_alternatives_can_be_rebound_or_removed_individually() {
     let mut keymap = Keymap::default();
     for (key, command) in [("p", "path"), ("s", "symbol"), ("n", "name")] {
         keymap.map_sequence(
             "global",
             "normal",
-            KeySequence::with_ctrl_alias("C-y", key).unwrap(),
+            KeySequence::from_choices(&[
+                vec!["C-y".into()],
+                vec![key.into(), format!("C-{key}"), key.to_uppercase()],
+            ])
+            .unwrap(),
             Some(command.into()),
             None,
         );
@@ -29,6 +33,7 @@ fn ctrl_aliases_can_be_rebound_or_removed_individually() {
     let scopes = &["global", "text"];
     for (key, command) in [
         ("C-p", "path"),
+        ("P", "path"),
         ("C-s", "save"),
         ("s", "symbol"),
         ("n", "name"),
@@ -44,12 +49,10 @@ fn ctrl_aliases_can_be_rebound_or_removed_individually() {
             KeyResolution::Unbound
         ));
     }
+    let scope_ids = scopes.map(|scope| keymap.identities().intern_scope(scope));
     assert_eq!(
         keymap
-            .which_key_bindings(
-                &scopes.map(|scope| keymap.identities().intern_scope(scope)),
-                ModeId::NORMAL
-            )
+            .which_key_bindings(&scope_ids, ModeId::NORMAL, &["C-y".into()], &scope_ids)
             .iter()
             .map(|binding| (binding.keys[1].as_str(), binding.command))
             .collect::<Vec<_>>(),
@@ -59,6 +62,65 @@ fn ctrl_aliases_can_be_rebound_or_removed_individually() {
             ("f", "file"),
             ("n", "name"),
             ("s", "symbol")
+        ]
+    );
+    let candidates =
+        keymap.which_key_bindings(&scope_ids[..1], ModeId::NORMAL, &["C-y".into()], &scope_ids);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|binding| binding.keys[1].as_str())
+            .collect::<Vec<_>>(),
+        ["C-p", "f", "n", "s"]
+    );
+}
+
+#[test]
+fn expanding_choices_checks_the_total_number_of_combinations() {
+    let choices = vec![vec!["a".into(), "b".into()]; 9];
+    assert!(KeySequence::from_choices(&choices).is_err());
+}
+
+#[test]
+fn protocol_37_catalogs_preserve_both_chords_across_client_versions() {
+    let old = serde_json::json!({
+        "scopes": {},
+        "mappings": [{
+            "scope": "global", "mode": "normal", "command": "focus-left",
+            "keys": ["C-w", "h"], "ctrl_alias": ["C-w", "C-h"]
+        }]
+    });
+    let definition: KeymapDefinition = serde_json::from_value(old).unwrap();
+    let keymap = Keymap::from_definition(&definition, IdentityRegistry::default());
+    assert_eq!(
+        keymap
+            .effective_bindings(&["global"], "normal")
+            .iter()
+            .map(|binding| binding.keys.join(" "))
+            .collect::<Vec<_>>(),
+        ["C-w C-h", "C-w h"]
+    );
+
+    #[derive(Deserialize)]
+    struct LegacyCatalog {
+        mappings: Vec<LegacyMapping>,
+    }
+    #[derive(Deserialize)]
+    struct LegacyMapping {
+        keys: Vec<String>,
+        command: String,
+    }
+    let output = serde_json::to_value(keymap.definition()).unwrap();
+    let legacy: LegacyCatalog = serde_json::from_value(output).unwrap();
+    assert_eq!(
+        legacy
+            .mappings
+            .iter()
+            .map(|mapping| (mapping.keys.join(" "), mapping.command.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("C-w h".into(), "focus-left"),
+            ("C-w C-h".into(), "focus-left")
         ]
     );
 }

@@ -395,7 +395,11 @@ fn review_snapshot(revision: u64) -> ServerMessage {
     registry.bind_sequence(
         "review",
         "normal",
-        zess_plugin::KeySequence::with_ctrl_alias("C-w", "z").unwrap(),
+        zess_plugin::KeySequence::from_choices(&[
+            vec!["C-w".into()],
+            vec!["z".into(), "C-z".into()],
+        ])
+        .unwrap(),
         "review.defer",
     );
     registry.register_action(

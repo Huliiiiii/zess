@@ -32,19 +32,20 @@ pub(super) fn register(registry: &mut dyn PluginRegistrar, kind: &str) {
     for mode in ["normal", "select"] {
         registry.binding(kind, mode, &["\""], "data.select-register");
     }
-    for (event, description, key) in [
-        ("yank-path", "Yank relative paths", "p"),
-        ("yank-absolute-path", "Yank absolute paths", "a"),
-        ("yank-name", "Yank file names", "n"),
-        ("yank-content", "Yank file contents", "f"),
-        ("yank-diff", "Yank file diffs", "d"),
+    for (event, description, key, alias) in [
+        ("yank-path", "Yank relative paths", "p", "C-p"),
+        ("yank-absolute-path", "Yank absolute paths", "a", "C-a"),
+        ("yank-name", "Yank file names", "n", "C-n"),
+        ("yank-content", "Yank file contents", "f", "C-f"),
+        ("yank-diff", "Yank file diffs", "d", "C-d"),
     ] {
         let command = super::browser::register_buffer_command(registry, kind, event, description);
+        let sequence =
+            KeySequence::from_choices(&[vec!["C-y".into()], vec![key.into(), alias.into()]])
+                .expect("file action keys and aliases are distinct non-empty tokens");
         for mode in ["normal", "select"] {
             registry.binding(kind, mode, &["y", key], &command);
-            let sequence = KeySequence::with_ctrl_alias("C-y", key)
-                .expect("file actions use lowercase letters after C-y");
-            registry.bind_sequence(kind, mode, sequence, &command);
+            registry.bind_sequence(kind, mode, sequence.clone(), &command);
         }
     }
 }

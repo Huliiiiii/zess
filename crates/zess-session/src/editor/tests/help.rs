@@ -133,7 +133,7 @@ fn file_yank_bindings_are_exported_in_both_modes() {
         for prefix in ["y", "C-y"] {
             let entries = zess_plugin::command_menu::binding_entries(
                 &catalog.commands,
-                keymap.which_key_bindings(context.scopes, mode),
+                keymap.which_key_bindings(context.scopes, mode, &[prefix.into()], context.scopes),
                 context,
                 &[prefix.into()],
             );
@@ -859,7 +859,7 @@ configure
   keys files normal
     "r" #f
     "b" "files.rename"
-    ,(with-ctrl-alias "C-y" "n") #f
+    ("C-y" ("n" "C-n")) #f
 "#,
     )
     .unwrap();

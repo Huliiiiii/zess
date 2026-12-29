@@ -1,9 +1,6 @@
 require "zess/status"
 
-provide configure options with-ctrl-alias
-
-define : with-ctrl-alias prefix key
-  %with-ctrl-alias prefix key
+provide configure options
 
 define : option-fields entries
   let loop

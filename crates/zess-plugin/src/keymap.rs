@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
 
@@ -65,24 +65,54 @@ impl KeyState {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct KeySequence {
     keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ctrl_alias: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    alternatives: Vec<Vec<String>>,
     hide_in_which_key: bool,
 }
 
 impl KeySequence {
-    pub fn with_ctrl_alias(prefix: &str, key: &str) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            !prefix.is_empty() && key.parse::<char>().is_ok_and(|ch| ch.is_ascii_lowercase()),
-            "with-ctrl-alias requires a prefix and a lowercase letter"
-        );
+    /// The first token at each position defines the preferred sequence.
+    /// A declaration may register up to 256 distinct sequences.
+    pub fn from_choices(positions: &[Vec<String>]) -> anyhow::Result<Self> {
+        const MAX_SEQUENCES: usize = 256;
+
+        anyhow::ensure!(!positions.is_empty(), "a key sequence must not be empty");
+        let mut count = 1;
+        for choices in positions {
+            anyhow::ensure!(
+                !choices.is_empty() && !choices.iter().any(String::is_empty),
+                "each position requires at least one non-empty key"
+            );
+            anyhow::ensure!(
+                choices.len() <= MAX_SEQUENCES / count,
+                "a binding can expand to at most {MAX_SEQUENCES} key sequences"
+            );
+            anyhow::ensure!(
+                choices.len() == 1
+                    || choices.iter().collect::<BTreeSet<_>>().len() == choices.len(),
+                "a key cannot appear twice at the same position"
+            );
+            count *= choices.len();
+        }
+
+        // Vary the last position fastest so each prefix starts with its preferred suffix.
+        let keys = positions.iter().map(|choices| choices[0].clone()).collect();
+        let alternatives = (1..count)
+            .map(|mut index| {
+                let mut keys = Vec::with_capacity(positions.len());
+                for choices in positions.iter().rev() {
+                    keys.push(choices[index % choices.len()].clone());
+                    index /= choices.len();
+                }
+                keys.reverse();
+                keys
+            })
+            .collect();
         Ok(Self {
-            keys: vec![prefix.into(), key.into()],
-            ctrl_alias: Some(vec![prefix.into(), format!("C-{key}")]),
+            keys,
+            alternatives,
             hide_in_which_key: false,
         })
     }
@@ -98,29 +128,40 @@ impl From<Vec<String>> for KeySequence {
     fn from(keys: Vec<String>) -> Self {
         Self {
             keys,
-            ctrl_alias: None,
+            alternatives: Vec::new(),
             hide_in_which_key: false,
         }
     }
 }
 
-struct KeyMapping {
-    scope: KeyScopeId,
-    mode: ModeId,
-    sequence: KeySequence,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Binding {
+    keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alias_of: Option<BindingId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hide_in_which_key: bool,
     command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     argument: Option<String>,
 }
 
+struct KeyMapping {
+    scope: KeyScopeId,
+    mode: ModeId,
+    binding: Binding,
+}
+
 impl KeyMapping {
-    fn binding<'a>(&'a self, keys: &'a [String]) -> ResolvedBinding<'a> {
+    fn resolve(&self) -> ResolvedBinding<'_> {
         ResolvedBinding {
-            keys,
+            keys: &self.binding.keys,
             command: self
+                .binding
                 .command
                 .as_deref()
-                .expect("compiled bindings should have a command"),
-            argument: self.argument.as_deref(),
+                .expect("compiled bindings must have a command"),
+            argument: self.binding.argument.as_deref(),
             scope: self.scope,
         }
     }
@@ -131,16 +172,41 @@ struct NamedMapping {
     scope: String,
     mode: String,
     #[serde(flatten)]
-    sequence: KeySequence,
-    command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    argument: Option<String>,
+    binding: Binding,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct KeymapDefinition {
     scopes: BTreeMap<String, String>,
+    #[serde(deserialize_with = "deserialize_mappings")]
     mappings: Vec<NamedMapping>,
+}
+
+fn deserialize_mappings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<NamedMapping>, D::Error> {
+    // Early protocol 37 catalogs embedded the second sequence in its primary.
+    #[derive(Deserialize)]
+    struct WireMapping {
+        #[serde(flatten)]
+        mapping: NamedMapping,
+        #[serde(default, rename = "ctrl_alias")]
+        legacy_alias: Option<Vec<String>>,
+    }
+
+    let incoming = Vec::<WireMapping>::deserialize(deserializer)?;
+    let mut mappings = Vec::with_capacity(incoming.len());
+    for wire in incoming {
+        let primary = BindingId(mappings.len());
+        mappings.push(wire.mapping);
+        if let Some(keys) = wire.legacy_alias {
+            let mut alias = mappings[primary.0].clone();
+            alias.binding.keys = keys;
+            alias.binding.alias_of = Some(primary);
+            mappings.push(alias);
+        }
+    }
+    Ok(mappings)
 }
 
 pub struct Keymap {
@@ -191,9 +257,7 @@ impl Keymap {
                 .map(|mapping| NamedMapping {
                     scope: self.identities.scope_name(mapping.scope).to_string(),
                     mode: self.identities.mode_name(mapping.mode).to_string(),
-                    sequence: mapping.sequence.clone(),
-                    command: mapping.command.clone(),
-                    argument: mapping.argument.clone(),
+                    binding: mapping.binding.clone(),
                 })
                 .collect(),
         }
@@ -241,13 +305,34 @@ impl Keymap {
     ) {
         self.compiled.get_mut().clear();
         self.revision.set(self.revision.get() + 1);
+        let scope = self.identities.intern_scope(scope);
+        let mode = self.identities.intern_mode(mode);
+        let primary = BindingId(self.bindings.len());
         self.bindings.push(KeyMapping {
-            scope: self.identities.intern_scope(scope),
-            mode: self.identities.intern_mode(mode),
-            sequence,
-            command,
-            argument,
+            scope,
+            mode,
+            binding: Binding {
+                keys: sequence.keys,
+                alias_of: None,
+                hide_in_which_key: sequence.hide_in_which_key,
+                command,
+                argument,
+            },
         });
+        for keys in sequence.alternatives {
+            let binding = &self.bindings[primary.0].binding;
+            self.bindings.push(KeyMapping {
+                scope,
+                mode,
+                binding: Binding {
+                    keys,
+                    alias_of: Some(primary),
+                    hide_in_which_key: sequence.hide_in_which_key,
+                    command: binding.command.clone(),
+                    argument: binding.argument.clone(),
+                },
+            });
+        }
     }
 
     pub(crate) fn from_definition(
@@ -258,15 +343,15 @@ impl Keymap {
         for (scope, label) in &definition.scopes {
             keymap.register_scope(scope, label);
         }
-        for mapping in &definition.mappings {
-            keymap.map_sequence(
-                &mapping.scope,
-                &mapping.mode,
-                mapping.sequence.clone(),
-                mapping.command.clone(),
-                mapping.argument.clone(),
-            );
-        }
+        keymap.bindings = definition
+            .mappings
+            .iter()
+            .map(|mapping| KeyMapping {
+                scope: keymap.identities.intern_scope(&mapping.scope),
+                mode: keymap.identities.intern_mode(&mapping.mode),
+                binding: mapping.binding.clone(),
+            })
+            .collect();
         keymap
     }
 
@@ -285,64 +370,57 @@ impl Keymap {
         self.effective_bindings_ids(&scopes, mode)
     }
 
-    fn binding(&self, id: BindingId) -> ResolvedBinding<'_> {
-        match id {
-            BindingId::Primary(index) => {
-                let mapping = &self.bindings[index];
-                mapping.binding(&mapping.sequence.keys)
-            }
-            BindingId::CtrlAlias(index) => {
-                let mapping = &self.bindings[index];
-                let keys = mapping
-                    .sequence
-                    .ctrl_alias
-                    .as_deref()
-                    .expect("a compiled Ctrl alias must have a declared sequence");
-                mapping.binding(keys)
-            }
-        }
-    }
-
     pub fn effective_bindings_ids(
         &self,
         scopes: &[KeyScopeId],
         mode: ModeId,
     ) -> Vec<ResolvedBinding<'_>> {
-        self.collect_bindings(scopes, mode, |_, _| true)
+        let compiled = self.compiled_context(scopes, mode);
+        let mut bindings = Vec::new();
+        compiled.for_each_binding(&compiled.nodes[0], &mut |id| {
+            bindings.push(self.bindings[id.0].resolve());
+        });
+        bindings
     }
 
     pub fn which_key_bindings(
         &self,
         scopes: &[KeyScopeId],
         mode: ModeId,
-    ) -> Vec<ResolvedBinding<'_>> {
-        self.collect_bindings(scopes, mode, |compiled, id| match id {
-            BindingId::Primary(index) => !self.bindings[index].sequence.hide_in_which_key,
-            BindingId::CtrlAlias(index) => {
-                let sequence = &self.bindings[index].sequence;
-                // Offer the alias when its primary was replaced or unbound.
-                !sequence.hide_in_which_key
-                    && compiled
-                        .lookup(&sequence.keys)
-                        .and_then(|node| node.binding)
-                        != Some(BindingId::Primary(index))
-            }
-        })
-    }
-
-    fn collect_bindings(
-        &self,
-        scopes: &[KeyScopeId],
-        mode: ModeId,
-        include: impl Fn(&CompiledContext, BindingId) -> bool,
+        prefix: &[String],
+        original_scopes: &[KeyScopeId],
     ) -> Vec<ResolvedBinding<'_>> {
         let compiled = self.compiled_context(scopes, mode);
-        let mut bindings = Vec::new();
-        compiled.for_each_binding(NodeId(0), &mut |id| {
-            if include(&compiled, id) {
-                bindings.push(self.binding(id));
+        let Some(node) = compiled.lookup(prefix) else {
+            return Vec::new();
+        };
+        let previous =
+            (original_scopes != scopes).then(|| self.compiled_context(original_scopes, mode));
+        // Trie order is lexical. The registration order picks the first surviving
+        // sequence of each declaration under the prefix the user actually typed.
+        let mut preferred = BTreeMap::new();
+        compiled.for_each_binding(node, &mut |id| {
+            let mapping = &self.bindings[id.0];
+            if mapping.binding.hide_in_which_key {
+                return;
             }
+            if let Some(previous) = &previous {
+                let original = previous
+                    .lookup(&mapping.binding.keys)
+                    .and_then(|node| node.binding);
+                if original.is_none_or(|old| self.bindings[old.0].resolve() != mapping.resolve()) {
+                    return;
+                }
+            }
+            let group = mapping.binding.alias_of.unwrap_or(id);
+            let first = preferred.entry(group).or_insert(id);
+            *first = (*first).min(id);
         });
+        let mut bindings = preferred
+            .into_values()
+            .map(|id| self.bindings[id.0].resolve())
+            .collect::<Vec<_>>();
+        bindings.sort_unstable_by_key(|binding| binding.keys);
         bindings
     }
 
@@ -383,7 +461,7 @@ impl Keymap {
             return KeyResolution::Unbound;
         };
         match node.binding {
-            Some(binding) => KeyResolution::Command(self.binding(binding)),
+            Some(binding) => KeyResolution::Command(self.bindings[binding.0].resolve()),
             None if !node.children.is_empty() => KeyResolution::Prefix,
             None => KeyResolution::Unbound,
         }
@@ -468,7 +546,7 @@ impl Keymap {
         let node = &context.nodes[next.0];
         if let Some(binding) = node.binding {
             state.reset();
-            KeyResolution::Command(self.binding(binding))
+            KeyResolution::Command(self.bindings[binding.0].resolve())
         } else {
             state.node = next;
             KeyResolution::Prefix
@@ -491,18 +569,10 @@ impl Keymap {
                 if mapping.scope != *scope || mapping.mode != mode {
                     continue;
                 }
-                let primary = (&mapping.sequence.keys, BindingId::Primary(index));
-                let alias = mapping
-                    .sequence
-                    .ctrl_alias
-                    .as_ref()
-                    .map(|keys| (keys, BindingId::CtrlAlias(index)));
-                for (keys, binding) in std::iter::once(primary).chain(alias) {
-                    if mapping.command.is_some() {
-                        root.insert(keys, binding);
-                    } else {
-                        root.remove(keys);
-                    }
+                if mapping.binding.command.is_some() {
+                    root.insert(&mapping.binding.keys, BindingId(index));
+                } else {
+                    root.remove(&mapping.binding.keys);
                 }
             }
         }
@@ -550,22 +620,18 @@ impl CompiledContext {
         Some(node)
     }
 
-    fn for_each_binding(&self, node: NodeId, visit: &mut impl FnMut(BindingId)) {
-        let node = &self.nodes[node.0];
+    fn for_each_binding(&self, node: &KeyNode, visit: &mut impl FnMut(BindingId)) {
         if let Some(binding) = node.binding {
             visit(binding);
         }
         for child in node.children.values() {
-            self.for_each_binding(*child, visit);
+            self.for_each_binding(&self.nodes[child.0], visit);
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BindingId {
-    Primary(usize),
-    CtrlAlias(usize),
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct BindingId(usize);
 
 struct KeyNode {
     binding: Option<BindingId>,

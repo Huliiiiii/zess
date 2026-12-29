@@ -1229,20 +1229,13 @@ impl ClientEditor {
             if keymap.synchronize_ids(&mut self.matching.clone(), original, mode) {
                 return;
             }
-            let mut effective = keymap.which_key_bindings(&scopes, mode);
-            if original != scopes.as_ref() {
-                let previous = keymap.effective_bindings_ids(original, mode);
-                effective.retain(|binding| {
-                    binding.keys.starts_with(&self.prefix.keys) && previous.contains(binding)
-                });
-            }
+            let effective = keymap.which_key_bindings(&scopes, mode, &self.prefix.keys, original);
             let title = context
                 .hint_group
                 .filter(|(_, group)| {
                     self.prefix.contextual()
                         && effective
                             .iter()
-                            .filter(|binding| binding.keys.starts_with(&self.prefix.keys))
                             .all(|binding| group.contains(&binding.scope))
                 })
                 .map_or_else(|| self.prefix.keys.join(" "), |(title, _)| title.to_owned());

@@ -164,12 +164,15 @@ fn invalid_updates_leave_mode_labels_and_status_formats_unchanged() {
 }
 
 #[test]
-fn selectors_without_settings_are_rejected() {
+fn invalid_configuration_sections_are_rejected() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     for section in [
         "keys global\n    \"x\" \"help\"",
         "keys (global text)",
+        "keys global normal\n    (\"x\" ()) \"help\"",
+        "keys global normal\n    (\"x\" (\"h\" \"h\")) \"help\"",
+        "keys global normal\n    (\"x\" ((\"a\" \"b\") \"c\")) \"help\"",
         "keys global normal\n    \"x\" \"help\" (hide-in-which-key 1)",
         "keys global normal\n    \"x\" \"help\" (hide-in-help #t)",
         "which-key\n    enabled \"off\"",

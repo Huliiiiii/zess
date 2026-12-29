@@ -514,11 +514,6 @@ fn register_commands(engine: &mut Engine, id: usize) {
     );
 }
 
-#[derive(Clone)]
-struct ScriptKeySequence(KeySequence);
-
-impl steel::rvals::Custom for ScriptKeySequence {}
-
 type BindingDeclaration = ((SteelVal, SteelVal), Vec<(String, bool)>);
 
 fn register_keymap(engine: &mut Engine, id: usize) {
@@ -543,15 +538,6 @@ fn register_keymap(engine: &mut Engine, id: usize) {
             registry.plugins.which_key = options;
             registry.status_revision += 1;
             Ok(())
-        },
-    );
-
-    engine.register_fn(
-        "%with-ctrl-alias",
-        |prefix: SteelVal, key: SteelVal| -> steel::rvals::Result<ScriptKeySequence> {
-            KeySequence::with_ctrl_alias(&name_string(prefix)?, &name_string(key)?)
-                .map(ScriptKeySequence)
-                .map_err(|error| SteelErr::new(ErrorKind::TypeMismatch, error.to_string()))
         },
     );
 
@@ -722,31 +708,26 @@ fn status_element(value: SteelVal) -> steel::rvals::Result<zess_plugin::StatusEl
 }
 
 fn key_sequence(value: SteelVal) -> steel::rvals::Result<KeySequence> {
-    let keys = match value {
-        SteelVal::Custom(_) => return Ok(ScriptKeySequence::from_steelval(&value)?.0),
-        SteelVal::StringV(key) | SteelVal::SymbolV(key) => vec![key.to_string()],
+    let positions = match value {
         value @ (SteelVal::ListV(_) | SteelVal::VectorV(_)) => {
             Vec::<SteelVal>::from_steelval(&value)?
-                .into_iter()
-                .map(name_string)
-                .collect::<steel::rvals::Result<Vec<_>>>()?
         }
-        _ => {
-            return Err(SteelErr::new(
-                ErrorKind::TypeMismatch,
-                "keys must be a name, list, or vector of key tokens".into(),
-            ));
-        }
+        key => vec![key],
     };
-
-    if keys.is_empty() || keys.iter().any(String::is_empty) {
-        return Err(SteelErr::new(
-            ErrorKind::Generic,
-            "key sequences and their tokens must not be empty".into(),
-        ));
-    }
-
-    Ok(keys.into())
+    let choices = positions
+        .into_iter()
+        .map(|position| match position {
+            value @ (SteelVal::ListV(_) | SteelVal::VectorV(_)) => {
+                Vec::<SteelVal>::from_steelval(&value)?
+                    .into_iter()
+                    .map(name_string)
+                    .collect()
+            }
+            key => Ok(vec![name_string(key)?]),
+        })
+        .collect::<steel::rvals::Result<Vec<_>>>()?;
+    KeySequence::from_choices(&choices)
+        .map_err(|error| SteelErr::new(ErrorKind::Generic, error.to_string()))
 }
 
 fn unsigned_integer(value: &SteelVal) -> Option<u64> {
