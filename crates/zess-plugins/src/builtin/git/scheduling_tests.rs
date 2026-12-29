@@ -60,7 +60,7 @@ pub(super) fn worktree_snapshot(entries: Vec<GitEntry>) -> Arc<GitWorktreeSnapsh
 }
 
 #[test]
-fn publishing_git_line_counts_updates_sidebar_totals_under_the_same_selection_revision() {
+fn publishing_git_line_counts_updates_files_and_totals_under_the_same_selection_revision() {
     let services = services();
     let mut git = Git::new(services.clone(), Page::Sidebar);
     let mut input = input();
@@ -69,7 +69,7 @@ fn publishing_git_line_counts_updates_sidebar_totals_under_the_same_selection_re
         path: "src/file.rs".into(),
         original_path: None,
         status: Tracked {
-            index: Unmodified,
+            index: Modified,
             worktree: Modified,
         },
         line_stats: None,
@@ -77,7 +77,9 @@ fn publishing_git_line_counts_updates_sidebar_totals_under_the_same_selection_re
     snapshot.line_counts = GitLineCountPhase::Pending;
     services.borrow_mut().observe_git_worktree(&snapshot);
     let pending = git.update(&input).unwrap();
-    assert!(pending.display.unwrap().loading);
+    let display = pending.display.unwrap();
+    assert!(display.loading);
+    assert!(display.rows[1].cells.is_empty());
 
     snapshot.line_counts = GitLineCountPhase::Complete;
     snapshot.entries[0].line_stats = Some(LineStats {
@@ -91,6 +93,20 @@ fn publishing_git_line_counts_updates_sidebar_totals_under_the_same_selection_re
     assert!(!counted_display.loading);
     assert_eq!(counted_display.status["git"]["additions"], 7);
     assert_eq!(counted_display.status["git"]["deletions"], 3);
+    let [directory, file] = counted_display.rows.as_slice() else {
+        panic!("expected the src directory and its file");
+    };
+    assert!(directory.cells.is_empty());
+    assert_eq!(
+        file.cells
+            .iter()
+            .map(|cell| {
+                let span = &cell.spans[0];
+                (span.text.as_str(), span.style.as_str())
+            })
+            .collect::<Vec<_>>(),
+        [("+7", "git.added"), ("-3", "git.deleted")]
+    );
 }
 
 #[test]

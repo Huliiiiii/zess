@@ -139,7 +139,7 @@ pub(super) fn file_row(file: &TreeFile<'_>, matches: &FileMatches, kind: TreeKin
         start = end;
     }
     let cells = match kind {
-        TreeKind::Sidebar => Vec::new(),
+        TreeKind::Sidebar => file.line_stats().map_or_default(line_stats_cells),
         TreeKind::Commit(counts) => line_count_cells(file, counts),
     };
     let basename_start = path.len() - name.len();

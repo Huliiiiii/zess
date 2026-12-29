@@ -195,8 +195,8 @@ impl GitWorktree {
         self.settle_stages(snapshot.scan);
         if items_changed {
             self.file_badges = FileBadges::from_worktree(&snapshot.entries);
-            self.items_revision += 1;
         }
+        self.items_revision += 1;
         self.status = match snapshot.line_counts {
             GitLineCountPhase::Pending => json!({"state": "loading"}),
             GitLineCountPhase::Complete => {

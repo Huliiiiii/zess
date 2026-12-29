@@ -274,7 +274,6 @@ struct Model {
     path_warning: Option<String>,
     result: LoadResult,
     revision: u64,
-    worktree_items_revision: u64,
     load_generation: LoadGeneration,
     published_generation: LoadGeneration,
     totals: ChangeTotals,
@@ -319,13 +318,6 @@ impl Model {
             ),
             GitLineCountPhase::Pending | GitLineCountPhase::Failed => ChangeTotals::Unavailable,
         };
-        if self
-            .worktree
-            .as_ref()
-            .is_none_or(|current| !current.same_ordered_items(snapshot))
-        {
-            self.worktree_items_revision += 1;
-        }
         self.worktree = Some(snapshot.clone());
         self.revision += 1;
         true
@@ -533,11 +525,8 @@ impl GitView {
                 })
                 .collect()
         } else {
-            let (files, items_revision) = match page {
-                Page::Sidebar => (
-                    TreeFiles::Sidebar(model.entries()),
-                    model.worktree_items_revision,
-                ),
+            let files = match page {
+                Page::Sidebar => TreeFiles::Sidebar(model.entries()),
                 Page::CommitFiles => {
                     let counts = if matches!(model.totals, ChangeTotals::Failed(_))
                         || matches!(model.result, LoadResult::Failed(_))
@@ -546,11 +535,11 @@ impl GitView {
                     } else {
                         LineCountState::Ready
                     };
-                    (TreeFiles::Commit(&model.files, counts), model.revision)
+                    TreeFiles::Commit(&model.files, counts)
                 }
                 Page::History => unreachable!(),
             };
-            self.tree.update(files, items_revision, &self.filter);
+            self.tree.update(files, model.revision, &self.filter);
             let primary = input.view_selection().primary.as_deref();
             if page == Page::Sidebar
                 && let Some(primary) = primary
