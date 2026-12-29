@@ -592,17 +592,26 @@ impl RemoteOptions {
         factory
     }
 
-    fn request_on(
+    fn open_operation(
         &self,
-        mut connection: zess_ipc::Stream,
+        mut connection: Stream,
         operation: ProxyOperation,
-    ) -> Result<ProxyResponse, ConnectionError> {
+    ) -> Result<Stream, ConnectionError> {
         handshake_proxy(
             &mut connection,
             &self.target,
             &ProxyRequest::new(operation),
             |_| Ok(false),
         )?;
+        Ok(connection)
+    }
+
+    fn request_on(
+        &self,
+        connection: Stream,
+        operation: ProxyOperation,
+    ) -> Result<ProxyResponse, ConnectionError> {
+        let mut connection = self.open_operation(connection, operation)?;
         let response = transport::read_response(&mut connection, &self.target)?;
         match response {
             ProxyResponse::Failed { error } => Err(ConnectionError::retryable(error)),
@@ -671,11 +680,10 @@ impl RemoteOptions {
         }
     }
 
-    pub(crate) fn call_plugin(&self, call: zess_protocol::PluginCall) -> Result<serde_json::Value> {
-        match self.request(ProxyOperation::PluginCall { call })? {
-            ProxyResponse::PluginResult { value } => Ok(value),
-            _ => bail!("unexpected remote response to plugin call"),
-        }
+    pub(crate) fn open_plugin(&self, session_id: SessionId) -> Result<Stream> {
+        let program = std::env::current_exe()?;
+        let stream = transport::open(self, Arc::new(NativeLocalIpc), &program)?.stream;
+        Ok(self.open_operation(stream, ProxyOperation::PluginCall { session_id })?)
     }
 
     pub fn sessions(&self) -> Result<Vec<SessionInfo>> {
@@ -739,9 +747,6 @@ impl RemoteOptions {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ProxyResponse {
-    PluginResult {
-        value: serde_json::Value,
-    },
     Sessions {
         sessions: Vec<SessionInfo>,
     },
@@ -874,32 +879,25 @@ fn serve_proxy_stream(
             );
         }
     };
-    match output {
+    let ready = match &output {
         ProxyOutput::Stream {
-            stream,
             session_id,
-            peer,
             replaced_protocol,
-        } => {
-            zess_remote::write_request(
-                &mut writer,
-                &ProxyHandshake::Ready {
-                    session_id: Some(session_id),
-                    replaced_protocol,
-                },
-            )?;
-            bridge(input, writer, stream, peer.as_ref())
-        }
-        ProxyOutput::Response(response) => {
-            zess_remote::write_request(
-                &mut writer,
-                &ProxyHandshake::Ready {
-                    session_id: None,
-                    replaced_protocol: None,
-                },
-            )?;
-            zess_remote::write_request(&mut writer, &response)
-        }
+            ..
+        } => ProxyHandshake::Ready {
+            session_id: Some(session_id.clone()),
+            replaced_protocol: *replaced_protocol,
+        },
+        ProxyOutput::Plugin(_) | ProxyOutput::Response(_) => ProxyHandshake::Ready {
+            session_id: None,
+            replaced_protocol: None,
+        },
+    };
+    zess_remote::write_request(&mut writer, &ready)?;
+    match output {
+        ProxyOutput::Stream { stream, peer, .. } => bridge(input, writer, stream, peer.as_ref()),
+        ProxyOutput::Plugin(session) => zess_protocol::plugin::relay(input, writer, session),
+        ProxyOutput::Response(response) => zess_remote::write_request(&mut writer, &response),
     }
 }
 
@@ -936,6 +934,7 @@ pub fn serve_mux(
 }
 
 enum ProxyOutput {
+    Plugin(Stream),
     Stream {
         stream: Stream,
         session_id: String,
@@ -1038,11 +1037,11 @@ fn prepare_proxy(
     confirm: impl FnOnce(&SessionInfo) -> Result<bool, ConnectionError>,
 ) -> Result<ProxyOutput, ConnectionError> {
     let result = match request.operation {
-        ProxyOperation::PluginCall { call } => {
-            let value = manager
-                .call_plugin(call)
-                .map_err(ConnectionError::non_retryable)?;
-            Ok(ProxyResponse::PluginResult { value })
+        ProxyOperation::PluginCall { session_id } => {
+            return manager
+                .open_plugin(session_id)
+                .map(ProxyOutput::Plugin)
+                .map_err(ConnectionError::non_retryable);
         }
         ProxyOperation::AttachSession {
             session_id,

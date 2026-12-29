@@ -19,6 +19,7 @@ use crate::Session;
 
 mod documents;
 mod operations;
+mod plugin;
 mod terminals;
 #[cfg(all(test, unix))]
 mod tests;
@@ -33,6 +34,7 @@ enum ConnectionRole {
     Unidentified {
         accepted: Instant,
     },
+    Plugin(plugin::Call),
     Attached {
         client: String,
     },
@@ -63,7 +65,7 @@ impl ConnectionRole {
             | Self::ConfirmingAttach { client }
             | Self::RestartingClient { client, .. } => Some(client),
             Self::Closing { client, .. } => client.as_ref(),
-            Self::Unidentified { .. } | Self::AwaitHello { .. } => None,
+            Self::Unidentified { .. } | Self::AwaitHello { .. } | Self::Plugin(_) => None,
         }
     }
 
@@ -199,22 +201,6 @@ impl Connection {
         self.send(&ServerMessage::Rejected {
             reason: reason.into(),
         })?;
-        self.close_after_flush();
-        Ok(())
-    }
-
-    fn finish_plugin_call(&mut self, result: Result<serde_json::Value>) -> Result<()> {
-        let message = match result {
-            Ok(value) => ServerMessage::PluginResult { value },
-            Err(error) => ServerMessage::Rejected {
-                reason: format!("{error:#}"),
-            },
-        };
-        let bytes = framing::encode(&message)?;
-        if bytes.len() > MAX_INPUT_BYTES {
-            return self.reject("plugin result exceeds the management message limit (1 MiB)");
-        }
-        self.output.push_back(bytes);
         self.close_after_flush();
         Ok(())
     }
@@ -661,6 +647,9 @@ impl SessionServer {
         later: &mut [Connection],
         refresh_documents: &mut bool,
     ) -> Result<bool> {
+        if let ConnectionRole::Plugin(call) = &connection.role {
+            return Ok(call.poll(&mut self.session));
+        }
         let messages = if connection.role.receives_messages() {
             connection.receive()
         } else {
@@ -750,7 +739,9 @@ impl SessionServer {
                 | ConnectionRole::RestartingClient { deadline, .. } => {
                     connection.output.is_empty() || Instant::now() >= deadline
                 }
-                ConnectionRole::Attached { .. } | ConnectionRole::ConfirmingAttach { .. } => false,
+                ConnectionRole::Attached { .. }
+                | ConnectionRole::ConfirmingAttach { .. }
+                | ConnectionRole::Plugin(_) => false,
             })
     }
 
@@ -845,7 +836,8 @@ impl SessionServer {
                     ),
                 }
             }
-            ConnectionRole::ConfirmingAttach { .. }
+            ConnectionRole::Plugin(_)
+            | ConnectionRole::ConfirmingAttach { .. }
             | ConnectionRole::RestartingClient { .. }
             | ConnectionRole::Closing { .. } => Ok(MessageOutcome::Disconnect),
         }
@@ -1040,17 +1032,17 @@ impl SessionServer {
             }
             ClientMessage::PluginCall {
                 expected_instance,
-                call,
+                session_id,
             } => {
                 if expected_instance != &self.published.server_instance
-                    || call.session_id != self.published.session_id
+                    || session_id != &self.published.session_id
                 {
                     connection.reject("session identity changed before the plugin call")?;
                 } else {
-                    let result =
-                        self.session
-                            .call_cli(&call.namespace, &call.args, call.stdin.as_deref());
-                    connection.finish_plugin_call(result)?;
+                    let Ok(call) = plugin::Call::start(connection) else {
+                        return Ok(MessageOutcome::Disconnect);
+                    };
+                    connection.role = ConnectionRole::Plugin(call);
                 }
                 return Ok(MessageOutcome::EndBatch);
             }

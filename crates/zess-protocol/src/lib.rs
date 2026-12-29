@@ -8,6 +8,7 @@ pub mod bindings;
 pub mod chunks;
 pub mod document;
 pub mod editor_events;
+pub mod plugin;
 pub mod workspace_view;
 
 pub mod resource;
@@ -21,7 +22,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 37;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -962,20 +963,12 @@ impl CommandOutcome {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PluginCall {
-    pub session_id: SessionId,
-    pub namespace: String,
-    pub args: Vec<String>,
-    pub stdin: Option<String>,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     PluginCall {
         expected_instance: ServerInstanceId,
-        call: PluginCall,
+        session_id: SessionId,
     },
     Document(document::DocumentRequest),
     CodeActions {
@@ -1090,9 +1083,7 @@ pub enum RestartPlan {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
-    PluginResult {
-        value: serde_json::Value,
-    },
+    PluginReady,
     Bindings(bindings::BindingCatalog),
     Document(document::DocumentEvent),
     CodeActions {

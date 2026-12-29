@@ -16,8 +16,8 @@ use zess_ipc::platform::{
 use zess_ipc::{LocalIpc, NativeLocalIpc, ServerId, SocketPath, Stream, framing};
 use zess_platform::{CancellationToken, FileSystem, NativeFileSystem, NativePlatform, Platform};
 use zess_protocol::{
-    ClientMessage, ConnectionError, MAX_INPUT_BYTES, PluginCall, ServerInstanceId, ServerMessage,
-    SessionId, VersionInfo,
+    ClientMessage, ConnectionError, MAX_INPUT_BYTES, ServerInstanceId, ServerMessage, SessionId,
+    VersionInfo,
 };
 use zess_session::SessionLifetime;
 
@@ -361,26 +361,32 @@ impl SessionManager {
         Ok(info)
     }
 
-    pub(crate) fn call_plugin(&self, call: PluginCall) -> Result<serde_json::Value> {
+    pub(crate) fn open_plugin(&self, session_id: SessionId) -> Result<Stream> {
         self.check_cancellation()?;
         for endpoint in self.ipc.discover()? {
             let Some(info) = self.inspect_existing(&endpoint)? else {
                 continue;
             };
-            if info.session_id != call.session_id || info.management.pending {
+            if info.session_id != session_id || info.management.pending {
                 continue;
             }
+            let mut stream = self.connect(&endpoint)?;
+            self.handshake(&mut stream)?;
             let request = ClientMessage::PluginCall {
                 expected_instance: info.server_instance,
-                call,
+                session_id,
             };
-            return match self.request(&endpoint, &request)? {
-                ServerMessage::PluginResult { value } => Ok(value),
+            return match self.request_on(&mut stream, &request)? {
+                ServerMessage::PluginReady => {
+                    stream.set_read_timeout(None)?;
+                    stream.set_write_timeout(None)?;
+                    Ok(stream)
+                }
                 ServerMessage::Rejected { reason } => bail!("{reason}"),
                 _ => bail!("unexpected response to plugin call"),
             };
         }
-        bail!("unknown session ID: {}", call.session_id.0)
+        bail!("unknown session ID: {}", session_id.0)
     }
 
     pub fn entries(&self) -> Result<Vec<SessionInfo>> {

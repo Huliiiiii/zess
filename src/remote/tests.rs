@@ -112,7 +112,7 @@ fn reply_with_remote_session(listener: &Listener) -> Result<()> {
 }
 
 #[test]
-fn proxy_forwards_plugin_calls_and_does_not_retry_rejections() -> Result<()> {
+fn proxy_streams_plugin_calls_and_propagates_rejections() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let physical = SocketPath::private(fixture.path().join("session.sock"));
     let logical = physical.clone();
@@ -141,14 +141,12 @@ fn proxy_forwards_plugin_calls_and_does_not_retry_rejections() -> Result<()> {
         Ok(())
     });
 
+    let input = format!("{}界\n", "x".repeat(1024 * 1024 + 32767));
+    let expected = input.clone();
     let worker = std::thread::spawn(move || -> Result<()> {
         for response in [
-            ServerMessage::Rejected {
-                reason: "invalid input".into(),
-            },
-            ServerMessage::PluginResult {
-                value: serde_json::json!({"accepted": true}),
-            },
+            Err(anyhow!("invalid input")),
+            Ok(serde_json::Value::String(expected.clone())),
         ] {
             reply_with_remote_session(&session)?;
             let mut peer = session.accept_timeout(timeout)?;
@@ -160,17 +158,23 @@ fn proxy_forwards_plugin_calls_and_does_not_retry_rejections() -> Result<()> {
             zess_remote::write_request(&mut peer, &ServerMessage::Hello { version })?;
             let ClientMessage::PluginCall {
                 expected_instance,
-                call,
+                session_id,
             } = zess_remote::read_request(&mut reader)?
             else {
                 panic!("expected a plugin call without a terminal attachment");
             };
             assert_eq!(expected_instance.0, "instance");
-            assert_eq!(call.session_id.0, "actual-session");
-            assert_eq!(call.namespace, "example");
-            assert_eq!(call.args, ["write", "--flag"]);
-            assert_eq!(call.stdin.as_deref(), Some("  {}\n"));
-            zess_remote::write_request(&mut peer, &response)?;
+            assert_eq!(session_id.0, "actual-session");
+            zess_remote::write_request(&mut peer, &ServerMessage::PluginReady)?;
+            let mut request = Vec::new();
+            zess_protocol::plugin::receive(&mut reader, &mut request)?;
+            let mut stdin = request.as_slice();
+            let command = zess_protocol::plugin::read_command(&mut stdin)?;
+            assert_eq!(command.namespace, "example");
+            assert_eq!(command.args, ["write", "--flag"]);
+            assert!(command.stdin);
+            assert_eq!(stdin, expected.as_bytes());
+            zess_protocol::plugin::reply(&mut peer, response, command.json)?;
         }
         Ok(())
     });
@@ -181,26 +185,38 @@ fn proxy_forwards_plugin_calls_and_does_not_retry_rejections() -> Result<()> {
         target,
         bootstrap: Arc::new(zess_remote::InstalledSshBootstrap),
     };
-    let request = || {
+    let request = |json, output: &mut Vec<u8>, errors: &mut Vec<u8>| {
+        let stream = NativeLocalIpc.connect(&endpoint)?;
+        stream.set_read_timeout(Some(timeout))?;
         let operation = ProxyOperation::PluginCall {
-            call: zess_protocol::PluginCall {
-                session_id: SessionId("actual-session".into()),
-                namespace: "example".into(),
-                args: vec!["write".into(), "--flag".into()],
-                stdin: Some("  {}\n".into()),
-            },
+            session_id: SessionId("actual-session".into()),
         };
-        remote.request_on(NativeLocalIpc.connect(&endpoint).unwrap(), operation)
+        let stream = remote.open_operation(stream, operation)?;
+        let command = zess_protocol::plugin::Command {
+            namespace: "example".into(),
+            args: vec!["write".into(), "--flag".into()],
+            stdin: true,
+            json,
+        };
+        zess_protocol::plugin::call(stream, &command, input.as_bytes(), output, errors)
     };
-    let rejection = request();
-    let accepted = request();
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    assert_eq!(
+        request(true, &mut output, &mut errors)?,
+        zess_protocol::plugin::Outcome::Rejected
+    );
+    assert!(output.is_empty());
+    assert!(!errors.is_empty());
+    errors.clear();
+    assert_eq!(
+        request(false, &mut output, &mut errors)?,
+        zess_protocol::plugin::Outcome::Completed
+    );
+    assert!(errors.is_empty());
+    assert_eq!(output, input.as_bytes());
     worker.join().unwrap()?;
     server.join().unwrap()?;
-    assert!(matches!(rejection, Err(error) if !error.is_retriable()));
-    let ProxyResponse::PluginResult { value } = accepted? else {
-        panic!("expected the plugin's structured result");
-    };
-    assert_eq!(value, serde_json::json!({"accepted": true}));
     Ok(())
 }
 

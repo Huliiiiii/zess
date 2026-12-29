@@ -120,7 +120,7 @@ pub enum SessionOpening {
 #[serde(tag = "operation", rename_all = "kebab-case")]
 pub enum ProxyOperation {
     PluginCall {
-        call: zess_protocol::PluginCall,
+        session_id: zess_protocol::SessionId,
     },
     AttachSession {
         session_id: String,

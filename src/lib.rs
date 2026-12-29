@@ -801,19 +801,6 @@ fn print_sessions(sessions: &[server::SessionInfo]) {
     }
 }
 
-fn read_plugin_input(input: impl Read) -> Result<String> {
-    let mut text = String::new();
-    input
-        .take(zess_protocol::MAX_INPUT_BYTES as u64 + 1)
-        .read_to_string(&mut text)
-        .context("read UTF-8 plugin input")?;
-    anyhow::ensure!(
-        text.len() <= zess_protocol::MAX_INPUT_BYTES,
-        "plugin input exceeds the 1 MiB limit"
-    );
-    Ok(text)
-}
-
 fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
     match cli::parse(initial)? {
         Command::Clipboard(operation) => zess_terminal::run_clipboard_helper(&operation),
@@ -843,28 +830,30 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
             namespace,
             args,
         } => {
-            let call = zess_protocol::PluginCall {
-                session_id,
+            let stream = match target {
+                Some(target) => remote_options(target)?.open_plugin(session_id)?,
+                None => server::SessionManager::native().open_plugin(session_id)?,
+            };
+            let command = zess_protocol::plugin::Command {
                 namespace,
                 args,
-                stdin: stdin
-                    .then(|| read_plugin_input(std::io::stdin().lock()))
-                    .transpose()?,
+                stdin,
+                json,
             };
-            let result = match target {
-                Some(target) => remote_options(target)?.call_plugin(call)?,
-                None => server::SessionManager::native().call_plugin(call)?,
-            };
-            if json {
-                println!("{result}");
-            } else {
-                println!("{result:#}");
+            match zess_protocol::plugin::call(
+                stream,
+                &command,
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+                std::io::stderr().lock(),
+            )? {
+                zess_protocol::plugin::Outcome::Completed => Ok(()),
+                zess_protocol::plugin::Outcome::Rejected => std::process::exit(1),
             }
-            Ok(())
         }
         Command::Help => {
             println!(
-                "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       {SSH_USAGE}\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session manager [--workspace DIR] [--config FILE]\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session call --session ID [--ssh HOST] [--json] [--stdin] NAMESPACE [ARGS...]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nSession calls require session_id from session list --json. --stdin forwards UTF-8 input. Each encoded request and result must fit in 1 MiB.\nSee zess ssh --help for SSH connection options.\nCtrl-z detaches. :q exits from the last editor pane if all buffers are saved.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
+                "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       {SSH_USAGE}\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session manager [--workspace DIR] [--config FILE]\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session call --session ID [--ssh HOST] [--json] [--stdin] NAMESPACE [ARGS...]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nSession calls require session_id from session list --json. --stdin forwards UTF-8 input. Input and output stream in 32 KiB chunks.\nSee zess ssh --help for SSH connection options.\nCtrl-z detaches. :q exits from the last editor pane if all buffers are saved.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
             );
             Ok(())
         }

@@ -28,6 +28,7 @@ pub struct ReadEvents {
     stream: Stream,
     received: Option<Receiver<io::Result<Vec<u8>>>>,
     pending: Cursor<Vec<u8>>,
+    blocking: bool,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -73,8 +74,16 @@ impl ReadEvents {
             stream,
             received: Some(received),
             pending: Cursor::default(),
+            blocking: false,
             worker: Some(worker),
         })
+    }
+
+    /// Transfer the existing reader, including queued bytes, to a worker
+    /// that can wait for input instead of polling the readiness signal.
+    pub fn into_blocking(mut self) -> Self {
+        self.blocking = true;
+        self
     }
 }
 
@@ -84,11 +93,20 @@ impl Read for ReadEvents {
             return Ok(0);
         }
         if self.pending.position() == self.pending.get_ref().len() as u64 {
-            match self.received.as_ref().unwrap().try_recv() {
-                Ok(result) => self.pending = Cursor::new(result?),
-                Err(TryRecvError::Empty) => return Err(io::ErrorKind::WouldBlock.into()),
-                Err(TryRecvError::Disconnected) => return Ok(0),
-            }
+            let received = self.received.as_ref().unwrap();
+            let chunk = if self.blocking {
+                let Ok(chunk) = received.recv() else {
+                    return Ok(0);
+                };
+                chunk
+            } else {
+                match received.try_recv() {
+                    Ok(chunk) => chunk,
+                    Err(TryRecvError::Empty) => return Err(io::ErrorKind::WouldBlock.into()),
+                    Err(TryRecvError::Disconnected) => return Ok(0),
+                }
+            };
+            self.pending = Cursor::new(chunk?);
         }
         self.pending.read(buffer)
     }
