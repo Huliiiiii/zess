@@ -53,8 +53,13 @@ pub mod git_tree;
 
 pub mod review;
 
+mod results;
+pub use results::{PositionEncoding, ReferenceLocation, ResultCursor, ResultLocations};
 mod workspace_search;
-pub use workspace_search::{SearchCursor, SearchMatch, SearchPage, SearchPageUpdate};
+pub use workspace_search::{
+    RESULT_PAGE_BYTES, RESULT_PAGE_FILES, RESULT_PAGE_RANGES, SearchCursor, SearchMatch,
+    SearchPage, SearchPageUpdate,
+};
 
 mod host;
 pub use host::{

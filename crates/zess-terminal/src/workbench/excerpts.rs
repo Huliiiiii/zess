@@ -6,22 +6,35 @@ mod tests;
 use std::{collections::BTreeSet, ops::Range, time::Instant};
 
 use anyhow::{Result, ensure};
+use zess_plugin::MultiBuffer;
 use zess_protocol::{
-    ProjectDocumentEdit, ProjectTransaction, ProjectTransactionId,
-    workspace_view::{DocumentPane, LayerContent, ProjectDocumentPosition, ProjectEditsPosition},
+    DocumentRanges, ProjectTransaction, ProjectTransactionId,
+    workspace_view::{
+        DocumentPane, ExcerptPosition, LayerContent, ProjectDocumentPosition, ProjectEditsPosition,
+        ResultSource, SearchPosition,
+    },
 };
 use zess_text::{Selection, TextBuffer, TrackedSelection};
 
 use crate::{documents::Documents, multi_buffer::SectionPosition, statusline::LOADING_DELAY};
 
-pub(super) use navigation::ProjectEditsJump;
+pub(super) use navigation::ExcerptJump;
 use projection::Viewport;
 
-pub(super) struct ProjectEdits {
-    id: ProjectTransactionId,
-    inline_edits: BTreeSet<ProjectTransactionId>,
+#[derive(Clone)]
+enum Origin {
+    Edits {
+        id: ProjectTransactionId,
+        inline_edits: BTreeSet<ProjectTransactionId>,
+    },
+    Results(ResultSource),
+}
+
+pub(super) struct ExcerptView {
+    pub(super) view_id: u64,
+    origin: Origin,
     title: String,
-    files: Vec<File>,
+    buffer: MultiBuffer<File>,
     active: usize,
     top: SectionPosition,
     viewport_size: Option<(usize, usize)>,
@@ -29,30 +42,57 @@ pub(super) struct ProjectEdits {
     viewport: Viewport,
 }
 
-impl ProjectEdits {
+impl ExcerptView {
     pub(super) fn new(
         view_id: u64,
         transaction: ProjectTransaction,
         position: ProjectEditsPosition,
     ) -> Result<Self> {
-        let count = transaction.documents.len();
-        ensure!(count > 0, "the transaction did not edit any documents");
-        ensure!(
-            position.active_file < count && position.top_file < count,
-            "invalid project edits position"
-        );
+        Self::from_files(
+            view_id,
+            Origin::Edits {
+                id: transaction.id,
+                inline_edits: position.inline_edits,
+            },
+            transaction.title,
+            transaction.documents,
+            position.excerpts,
+        )
+    }
+
+    pub(super) fn results(
+        view_id: u64,
+        source: ResultSource,
+        documents: Vec<DocumentRanges>,
+        position: ExcerptPosition,
+    ) -> Result<Self> {
+        let title = source.title();
+        Self::from_files(view_id, Origin::Results(source), title, documents, position)
+    }
+
+    fn from_files(
+        view_id: u64,
+        origin: Origin,
+        title: String,
+        documents: Vec<DocumentRanges>,
+        position: ExcerptPosition,
+    ) -> Result<Self> {
         let reveal_cursor = position.documents.is_empty();
         let mut positions = position.documents.into_iter();
-        let files = transaction
-            .documents
+        let files = documents
             .into_iter()
-            .map(|edit| File::new(view_id, edit, positions.next().flatten()))
-            .collect::<Result<_>>()?;
+            .map(|doc| File::new(view_id, doc, positions.next().flatten()))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            (position.active_file < files.len() && position.top_file < files.len())
+                || (files.is_empty() && matches!(origin, Origin::Results(_))),
+            "invalid excerpt position"
+        );
         Ok(Self {
-            id: transaction.id,
-            inline_edits: position.inline_edits,
-            title: transaction.title,
-            files,
+            view_id,
+            origin,
+            title,
+            buffer: MultiBuffer::new(files),
             active: position.active_file,
             top: SectionPosition {
                 file: position.top_file,
@@ -64,32 +104,79 @@ impl ProjectEdits {
         })
     }
 
-    pub(super) const fn id(&self) -> ProjectTransactionId {
-        self.id
+    pub(super) const fn scope(&self) -> &'static str {
+        match self.origin {
+            Origin::Edits { .. } => "project-edits",
+            Origin::Results(_) => "project-results",
+        }
+    }
+
+    pub(super) fn key_scopes(&self) -> impl Iterator<Item = &'static str> {
+        let search = self.search_position().is_some();
+        std::iter::once("multi-buffer")
+            .chain(search.then_some("workspace-search"))
+            .chain(std::iter::once(self.scope()))
+            .chain(search.then_some(zess_protocol::FILTER_LIST_KEY_SCOPE))
+    }
+
+    pub(super) const fn search_position(&self) -> Option<&SearchPosition> {
+        match &self.origin {
+            Origin::Results(ResultSource::Search(search)) => Some(search),
+            _ => None,
+        }
+    }
+
+    pub(super) const fn reference_pages(
+        &self,
+    ) -> Option<&zess_protocol::workspace_view::ReferencePages> {
+        match &self.origin {
+            Origin::Results(ResultSource::References(pages)) => Some(pages),
+            _ => None,
+        }
+    }
+
+    const fn is_results(&self) -> bool {
+        matches!(self.origin, Origin::Results(_))
+    }
+
+    pub(super) const fn transaction_id(&self) -> Option<ProjectTransactionId> {
+        match self.origin {
+            Origin::Edits { id, .. } => Some(id),
+            Origin::Results(_) => None,
+        }
     }
 
     pub(super) fn accept_inline_edit(&mut self, id: ProjectTransactionId) {
-        self.inline_edits.insert(id);
+        if let Origin::Edits { inline_edits, .. } = &mut self.origin {
+            inline_edits.insert(id);
+        }
     }
 
-    pub(super) fn owns_transaction(&self, id: ProjectTransactionId) -> bool {
-        self.id == id || self.inline_edits.contains(&id)
+    pub(super) fn owns_transaction(&self, transaction: ProjectTransactionId) -> bool {
+        matches!(&self.origin, Origin::Edits { id, inline_edits } if *id == transaction || inline_edits.contains(&transaction))
     }
 
     pub(super) fn title(&self) -> &str {
         &self.title
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.buffer.documents().is_empty()
+    }
+
     pub(super) fn active_document(&self) -> DocumentPane {
-        self.files[self.active].pane
+        self.buffer.documents()[self.active].pane
     }
 
     pub(super) fn ready(&self) -> bool {
-        matches!(self.files[self.active].source, Source::Loaded(_))
+        self.buffer
+            .documents()
+            .get(self.active)
+            .is_some_and(|file| matches!(file.source, Source::Loaded(_)))
     }
 
     pub(super) fn sync(&mut self, documents: &mut Documents) -> Result<()> {
-        for file in &mut self.files {
+        for file in self.buffer.documents_mut() {
             file.sync(documents)?;
             if !matches!(file.source, Source::Loaded(_))
                 && let Some(text) = documents.text_for_view(file.pane)
@@ -100,32 +187,53 @@ impl ProjectEdits {
         Ok(())
     }
 
+    pub(super) fn position(&self, documents: &Documents) -> ExcerptPosition {
+        ExcerptPosition {
+            active_file: self.active,
+            top_file: self.top.file,
+            top_row: self.top.row,
+            viewport_size: self.viewport_size,
+            documents: self
+                .buffer
+                .documents()
+                .iter()
+                .map(|file| file.position(documents))
+                .collect(),
+        }
+    }
+
     pub(super) fn content(&self, documents: &Documents) -> LayerContent {
-        let (edits, positions) = self
-            .files
+        let position = self.position(documents);
+        let documents = self
+            .buffer
+            .documents()
             .iter()
             .map(|file| file.snapshot(documents))
-            .unzip();
-        LayerContent::ProjectEdits {
-            transaction: ProjectTransaction {
-                id: self.id,
-                title: self.title.clone(),
-                documents: edits,
+            .collect();
+        match &self.origin {
+            Origin::Edits { id, inline_edits } => LayerContent::ProjectEdits {
+                transaction: ProjectTransaction {
+                    id: *id,
+                    title: self.title.clone(),
+                    documents,
+                },
+                position: ProjectEditsPosition {
+                    inline_edits: inline_edits.clone(),
+                    excerpts: position,
+                },
             },
-            position: ProjectEditsPosition {
-                active_file: self.active,
-                inline_edits: self.inline_edits.clone(),
-                top_file: self.top.file,
-                top_row: self.top.row,
-                viewport_size: self.viewport_size,
-                documents: positions,
+            Origin::Results(source) => LayerContent::Results {
+                source: source.clone(),
+                documents,
+                position,
             },
         }
     }
 
     pub(super) fn duplicate(&self, view_id: u64, documents: &mut Documents) -> Self {
         let files = self
-            .files
+            .buffer
+            .documents()
             .iter()
             .map(|file| {
                 let pane = DocumentPane {
@@ -148,10 +256,10 @@ impl ProjectEdits {
             })
             .collect();
         Self {
-            id: self.id,
-            inline_edits: self.inline_edits.clone(),
+            view_id,
+            origin: self.origin.clone(),
             title: self.title.clone(),
-            files,
+            buffer: MultiBuffer::new(files),
             active: self.active,
             top: self.top,
             viewport_size: self.viewport_size,
@@ -161,10 +269,14 @@ impl ProjectEdits {
     }
 
     pub(super) fn update(&mut self, transaction: ProjectTransaction) -> Result<()> {
+        let Origin::Edits { id, inline_edits } = &self.origin else {
+            anyhow::bail!("a search result cannot own a project edit");
+        };
         ensure!(
-            self.id == transaction.id
+            *id == transaction.id
                 && self
-                    .files
+                    .buffer
+                    .documents()
                     .iter()
                     .map(|file| file.pane.buffer_id)
                     .eq(transaction.documents.iter().map(|edit| edit.buffer_id)),
@@ -174,11 +286,13 @@ impl ProjectEdits {
             self.active_document().view_id,
             transaction,
             ProjectEditsPosition {
-                active_file: self.active,
-                inline_edits: self.inline_edits.clone(),
-                top_file: self.top.file,
-                top_row: self.top.row,
-                ..Default::default()
+                inline_edits: inline_edits.clone(),
+                excerpts: ExcerptPosition {
+                    active_file: self.active,
+                    top_file: self.top.file,
+                    top_row: self.top.row,
+                    ..Default::default()
+                },
             },
         )?;
         Ok(())
@@ -189,7 +303,7 @@ impl ProjectEdits {
     }
 
     fn edit_range(&self, documents: &Documents) -> Option<Range<usize>> {
-        let file = &self.files[self.active];
+        let file = &self.buffer.documents()[self.active];
         let text = documents.text(file.pane.buffer_id)?;
         let line = documents
             .position(file.pane.buffer_id, file.pane.view_id)?
@@ -232,24 +346,22 @@ struct File {
 impl File {
     fn new(
         view_id: u64,
-        mut edit: ProjectDocumentEdit,
+        DocumentRanges {
+            buffer_id,
+            version,
+            mut ranges,
+            modified_before_edit,
+        }: DocumentRanges,
         position: Option<ProjectDocumentPosition>,
     ) -> Result<Self> {
-        ensure!(
-            !edit.ranges.is_empty(),
-            "no edit ranges for document {}",
-            edit.buffer_id
-        );
-        edit.ranges.sort_by_key(|range| (range.start, range.end));
+        ensure!(!ranges.is_empty(), "no ranges for document {buffer_id}");
+        ranges.sort_by_key(|range| (range.start, range.end));
         Ok(Self {
-            pane: DocumentPane {
-                view_id,
-                buffer_id: edit.buffer_id,
-            },
-            version: edit.version,
-            modified_before_edit: edit.modified_before_edit,
+            pane: DocumentPane { view_id, buffer_id },
+            version,
+            modified_before_edit,
             source: Source::Waiting {
-                ranges: edit.ranges,
+                ranges,
                 position,
                 deadline: Instant::now() + LOADING_DELAY,
             },
@@ -285,7 +397,7 @@ impl File {
             ranges
                 .iter()
                 .all(|range| range.start <= range.end && range.end <= text.rope().len_chars()),
-            "invalid edit range for document {buffer_id}"
+            "invalid excerpt range for document {buffer_id}"
         );
         if let Some(position) = position {
             ensure!(
@@ -307,7 +419,7 @@ impl File {
             text.set_editable_excerpts(view_id, &excerpts);
             text.select_at(view_id, ranges[0].start, false);
         }
-        // One selection per edit keeps adjacent and overlapping jumps independent.
+        // One selection per range keeps adjacent and overlapping jumps independent.
         let anchors = ranges
             .iter()
             .map(|range| text.track_selection(Selection::single(range.start, range.end)))
@@ -316,38 +428,39 @@ impl File {
         Ok(())
     }
 
-    fn snapshot(
-        &self,
-        documents: &Documents,
-    ) -> (ProjectDocumentEdit, Option<ProjectDocumentPosition>) {
-        let DocumentPane { buffer_id, view_id } = self.pane;
-        let (version, ranges, position) = match &self.source {
-            Source::Waiting {
-                ranges, position, ..
-            } => (self.version, ranges.clone(), position.clone()),
-            Source::Outdated(ranges) => (self.version, ranges.clone(), None),
+    fn snapshot(&self, documents: &Documents) -> DocumentRanges {
+        let buffer_id = self.pane.buffer_id;
+        let (version, ranges) = match &self.source {
+            Source::Waiting { ranges, .. } | Source::Outdated(ranges) => {
+                (self.version, ranges.clone())
+            }
             Source::Loaded(_) => (
                 documents
                     .synchronized_version(buffer_id)
                     .unwrap_or(self.version),
                 self.ranges().collect(),
-                documents
-                    .text(buffer_id)
-                    .map(|text| ProjectDocumentPosition {
-                        view: text.view(view_id).workspace_state(),
-                        excerpts: self.excerpts(text),
-                    }),
             ),
         };
-        (
-            ProjectDocumentEdit {
-                buffer_id,
-                version,
-                modified_before_edit: self.modified_before_edit,
-                ranges,
-            },
-            position,
-        )
+        DocumentRanges {
+            buffer_id,
+            version,
+            modified_before_edit: self.modified_before_edit,
+            ranges,
+        }
+    }
+
+    fn position(&self, documents: &Documents) -> Option<ProjectDocumentPosition> {
+        let DocumentPane { buffer_id, view_id } = self.pane;
+        match &self.source {
+            Source::Waiting { position, .. } => position.clone(),
+            Source::Outdated(_) => None,
+            Source::Loaded(_) => documents
+                .text(buffer_id)
+                .map(|text| ProjectDocumentPosition {
+                    view: text.view(view_id).workspace_state(),
+                    excerpts: self.excerpts(text),
+                }),
+        }
     }
 
     fn ranges(&self) -> impl DoubleEndedIterator<Item = Range<usize>> {
@@ -372,7 +485,7 @@ fn initial_excerpts(text: &TextBuffer, ranges: &[Range<usize>]) -> Vec<Range<usi
     const CONTEXT: usize = 2;
     let mut excerpts: Vec<Range<usize>> = Vec::new();
     for range in ranges {
-        let lines = changed_lines(text, range);
+        let lines = excerpt_lines(text, range);
         let first = lines.start.saturating_sub(CONTEXT);
         let end = (lines.end + CONTEXT).min(text.line_count());
         if let Some(previous) = excerpts.last_mut()
@@ -397,7 +510,7 @@ enum Source {
     Outdated(Vec<Range<usize>>),
 }
 
-fn changed_lines(text: &TextBuffer, range: &Range<usize>) -> Range<usize> {
+fn excerpt_lines(text: &TextBuffer, range: &Range<usize>) -> Range<usize> {
     let last = range.end.saturating_sub(1).max(range.start);
     text.rope().char_to_line(range.start)..text.rope().char_to_line(last) + 1
 }

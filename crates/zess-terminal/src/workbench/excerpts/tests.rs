@@ -2,12 +2,22 @@ use super::*;
 use crate::statusline::Statuslines;
 use zess_plugin::PreviewArea;
 use zess_protocol::{
-    BufferKind, BufferSummary, LanguageServerCapabilities, SessionSnapshot,
+    BufferKind, BufferSummary, LanguageServerCapabilities, ProjectDocumentEdit, SessionSnapshot,
     document::{DocumentEvent, DocumentHistory, DocumentSnapshot},
 };
 use zess_ui::{Frame, FrameRow, MouseEvent, MouseKind};
 
 const VIEW: u64 = 42;
+
+fn navigate(
+    page: &mut ExcerptView,
+    docs: &mut Documents,
+    command: zess_text::TextCommand,
+    count: Option<usize>,
+) {
+    let motion = zess_text::ExcerptMotion::new(command, count, 0).unwrap();
+    page.navigate(docs, motion, command.starts_jump()).unwrap();
+}
 
 fn load(documents: &mut Documents, buffer_id: u64, version: u64, value: &str) {
     documents.open(buffer_id);
@@ -34,23 +44,23 @@ fn edit(buffer_id: u64, ranges: Vec<Range<usize>>) -> ProjectDocumentEdit {
     }
 }
 
-fn page(documents: &mut Documents, edits: Vec<ProjectDocumentEdit>) -> ProjectEdits {
+fn page(documents: &mut Documents, edits: Vec<ProjectDocumentEdit>) -> ExcerptView {
     let transaction = ProjectTransaction {
         id: ProjectTransactionId(1),
         title: "Rename".into(),
         documents: edits,
     };
-    let mut page = ProjectEdits::new(VIEW, transaction, ProjectEditsPosition::default()).unwrap();
+    let mut page = ExcerptView::new(VIEW, transaction, ProjectEditsPosition::default()).unwrap();
     page.sync(documents).unwrap();
     page
 }
 
-fn draw(page: &mut ProjectEdits, documents: &mut Documents, width: usize, wrap: bool) -> Frame {
+fn draw(page: &mut ExcerptView, documents: &mut Documents, width: usize, wrap: bool) -> Frame {
     draw_with_indicator(page, documents, width, wrap.then_some(""))
 }
 
 fn draw_with_indicator(
-    page: &mut ProjectEdits,
+    page: &mut ExcerptView,
     documents: &mut Documents,
     width: usize,
     indicator: Option<&str>,
@@ -93,7 +103,7 @@ fn draw_with_indicator(
     frame
 }
 
-fn pointer(page: &mut ProjectEdits, docs: &mut Documents, kind: MouseKind, column: u16, row: u16) {
+fn pointer(page: &mut ExcerptView, docs: &mut Documents, kind: MouseKind, column: u16, row: u16) {
     assert!(
         page.mouse(&MouseEvent { kind, column, row }, 1, docs)
             .unwrap()
@@ -153,14 +163,29 @@ fn changes_keep_their_own_jump_targets_and_splits_keep_independent_selections() 
     let split = page.duplicate(43, &mut docs);
     page.move_change(&mut docs, true, 1).unwrap();
     assert_eq!(docs.position(1, VIEW), Some((10, 0)));
-    page.move_vertical(&mut docs, true, 1).unwrap();
+    navigate(
+        &mut page,
+        &mut docs,
+        zess_text::TextCommand::MoveDown,
+        Some(1),
+    );
     assert_eq!(page.active_document().buffer_id, 2);
     assert_eq!(docs.position(2, VIEW), Some((0, 0)));
     assert_eq!(split.active_document().buffer_id, 1);
     assert_eq!(docs.position(1, 43), Some((1, 0)));
-    page.move_vertical(&mut docs, false, 1).unwrap();
+    navigate(
+        &mut page,
+        &mut docs,
+        zess_text::TextCommand::MoveUp,
+        Some(1),
+    );
     assert_eq!(docs.position(1, VIEW), Some((10, 0)));
-    page.move_vertical(&mut docs, false, 3).unwrap();
+    navigate(
+        &mut page,
+        &mut docs,
+        zess_text::TextCommand::MoveUp,
+        Some(3),
+    );
     assert_eq!(docs.position(1, VIEW), Some((3, 0)));
     assert_eq!(page.edit_range(&docs), Some(0..7));
 }
@@ -212,11 +237,11 @@ fn restoring_a_page_uses_mapped_characters_and_preserves_a_zero_width_deletion()
         position,
     } = serde_json::from_slice(&bytes).unwrap()
     else {
-        panic!("workspace state should retain the project edits layer");
+        panic!("workspace state should retain the excerpt layer");
     };
     assert_eq!(transaction.documents[0].version, 2);
     assert_eq!(transaction.documents[0].ranges, [2..3, 4..4]);
-    let mut restored = ProjectEdits::new(43, transaction, position).unwrap();
+    let mut restored = ExcerptView::new(43, transaction, position).unwrap();
     restored.sync(&mut docs).unwrap();
     assert_eq!(docs.position(1, 43), Some((2, 0)));
     let frame = draw(&mut restored, &mut docs, 20, false);
@@ -251,7 +276,12 @@ fn opening_a_line_at_an_excerpt_edge_keeps_it_editable_across_splits_and_restore
     let source = "a\nb\nc\nhidden";
     load(&mut docs, 1, 1, source);
     let mut page = page(&mut docs, vec![edit(1, vec![0..1, 1..2])]);
-    page.move_boundary(&mut docs, true, None).unwrap();
+    navigate(
+        &mut page,
+        &mut docs,
+        zess_text::TextCommand::GotoFileEnd,
+        None,
+    );
     assert_eq!(docs.position(1, VIEW), Some((2, 0)));
     docs.execute(1, VIEW, TextCommand::OpenBelow).unwrap();
     page.sync(&mut docs).unwrap();
@@ -294,7 +324,7 @@ fn opening_a_line_at_an_excerpt_edge_keeps_it_editable_across_splits_and_restore
     };
     let mut attached = Documents::default();
     load(&mut attached, 1, version, "a\nb\nc\nx\nhidden");
-    let mut restored = ProjectEdits::new(44, transaction, position).unwrap();
+    let mut restored = ExcerptView::new(44, transaction, position).unwrap();
     restored.sync(&mut attached).unwrap();
     let frame = draw(&mut restored, &mut attached, 20, false);
     assert_eq!(frame.cursor, Some((1, 4)));
@@ -329,6 +359,35 @@ fn splits_and_jumps_reveal_the_cursor_after_rewrapping_but_keep_manual_scroll_at
 }
 
 #[test]
+fn change_and_boundary_jumps_center_visible_and_offscreen_rows_across_wrapped_files() {
+    let mut docs = Documents::default();
+    load(&mut docs, 1, 1, &"x".repeat(79));
+    load(&mut docs, 2, 1, &"y".repeat(79));
+    let mut page = page(
+        &mut docs,
+        vec![edit(1, vec![0..1, 78..79]), edit(2, vec![0..1, 78..79])],
+    );
+    draw(&mut page, &mut docs, 6, true);
+    navigate(
+        &mut page,
+        &mut docs,
+        zess_text::TextCommand::GotoFileEnd,
+        None,
+    );
+    assert_eq!(draw(&mut page, &mut docs, 6, true).cursor, Some((1, 6)));
+    // The previous edit is already visible, two rows above across the file header.
+    page.move_change(&mut docs, false, 1).unwrap();
+    assert_eq!(draw(&mut page, &mut docs, 6, true).cursor, Some((4, 6)));
+    page.move_change(&mut docs, true, 2).unwrap();
+    assert_eq!(page.active_document().buffer_id, 2);
+    assert_eq!(draw(&mut page, &mut docs, 6, true).cursor, Some((4, 6)));
+    pointer(&mut page, &mut docs, MouseKind::ScrollDown, 4, 6);
+    assert_eq!(draw(&mut page, &mut docs, 6, true).cursor, Some((4, 6)));
+    pointer(&mut page, &mut docs, MouseKind::ScrollUp, 4, 6);
+    assert_eq!(draw(&mut page, &mut docs, 6, true).cursor, Some((4, 7)));
+}
+
+#[test]
 fn counted_boundary_motion_skips_headers_separators_and_hidden_lines() {
     let mut docs = Documents::default();
     load(&mut docs, 1, 1, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
@@ -337,13 +396,28 @@ fn counted_boundary_motion_skips_headers_separators_and_hidden_lines() {
         &mut docs,
         vec![edit(1, vec![0..1, 20..20]), edit(2, vec![0..1, 1..2])],
     );
-    page.move_boundary(&mut docs, true, None).unwrap();
+    navigate(
+        &mut page,
+        &mut docs,
+        zess_text::TextCommand::GotoFileEnd,
+        None,
+    );
     assert_eq!(page.active_document().buffer_id, 2);
     assert_eq!(docs.position(2, VIEW), Some((1, 0)));
-    page.move_boundary(&mut docs, false, Some(4)).unwrap();
+    navigate(
+        &mut page,
+        &mut docs,
+        zess_text::TextCommand::GotoFileStart,
+        Some(4),
+    );
     assert_eq!(page.active_document().buffer_id, 1);
     assert_eq!(docs.position(1, VIEW), Some((8, 0)));
-    page.move_boundary(&mut docs, false, None).unwrap();
+    navigate(
+        &mut page,
+        &mut docs,
+        zess_text::TextCommand::GotoFileStart,
+        None,
+    );
     assert_eq!(docs.position(1, VIEW), Some((0, 0)));
 }
 
@@ -363,13 +437,13 @@ fn a_pending_top_file_keeps_its_saved_row_until_its_real_height_is_known() {
         mut position,
     } = page.content(&docs)
     else {
-        panic!("a project edits layer should keep its position");
+        panic!("an excerpt layer should keep its position");
     };
-    position.top_file = 0;
-    position.top_row = 4;
+    position.excerpts.top_file = 0;
+    position.excerpts.top_row = 4;
     let mut attached = Documents::default();
     load(&mut attached, 2, 1, "second");
-    let mut restored = ProjectEdits::new(43, transaction, position).unwrap();
+    let mut restored = ExcerptView::new(43, transaction, position).unwrap();
     restored.sync(&mut attached).unwrap();
     let waiting = draw(&mut restored, &mut attached, 20, false);
     assert_eq!(waiting.cursor, Some((1, 2)));
@@ -422,9 +496,9 @@ fn split_and_restored_results_keep_inline_history_and_the_original_unsaved_marke
         position,
     } = serde_json::from_slice(&json).unwrap()
     else {
-        panic!("a split should retain its project edits layer");
+        panic!("a split should retain its excerpt layer");
     };
-    let mut restored = ProjectEdits::new(44, transaction.clone(), position).unwrap();
+    let mut restored = ExcerptView::new(44, transaction.clone(), position).unwrap();
     restored.update(transaction).unwrap();
     restored.sync(&mut docs).unwrap();
     assert!(restored.owns_transaction(ProjectTransactionId(1)));

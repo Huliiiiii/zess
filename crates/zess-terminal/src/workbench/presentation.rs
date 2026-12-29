@@ -162,7 +162,7 @@ impl Workbench {
         StatusContent::text(position, selection_count, deleted)
     }
 
-    fn render_project_edits(
+    fn render_excerpts(
         &mut self,
         state: &SessionSnapshot,
         frame: &mut Frame,
@@ -175,9 +175,19 @@ impl Workbench {
         }
         let edits = self
             .stack
-            .edits
+            .excerpts
             .get_mut(&id)
-            .expect("the visible project edits layer has a view");
+            .expect("the visible excerpt layer has a view");
+        if edits.is_empty() {
+            add_rows(
+                frame,
+                area,
+                vec![FrameRow {
+                    spans: vec![span(fit(edits.title(), area.width), "comment")],
+                }],
+            );
+            return;
+        }
         let pane = edits.active_document();
         let DocumentPane { view_id, buffer_id } = pane;
         let config = self.editor.catalog().map(|catalog| &catalog.status);
@@ -591,6 +601,7 @@ impl Workbench {
             || self.git_sidebar_focused()
             || rectangles.len() > 1
             || self.active_manager().is_some()
+            || matches!(self.active_surface(), PaneSurface::Excerpts(_))
             || self.active_document(state).is_some()
             || self.active_git_comparison()
             || self.pages.scope().is_some()
@@ -645,8 +656,8 @@ impl Workbench {
                     PaneSurface::Manager(_) => {
                         self.render_stack_manager(state, &mut frame, area, pane, focused);
                     }
-                    PaneSurface::ProjectEdits(id) => {
-                        self.render_project_edits(state, &mut frame, area, id, focused);
+                    PaneSurface::Excerpts(id) => {
+                        self.render_excerpts(state, &mut frame, area, id, focused);
                     }
                     PaneSurface::ProjectDiff => {
                         self.render_git_project(pane.view_id, &mut frame, area, caret, state);

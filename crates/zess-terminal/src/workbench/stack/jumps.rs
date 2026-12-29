@@ -13,7 +13,7 @@ enum Position {
     Document { buffer: u64, jump: TrackedJump },
     Item(crate::pages::ItemJumpOrigin),
     Git(Box<git::GitJump>),
-    Edits(Option<Box<project_edits::ProjectEditsJump>>),
+    Excerpts(Option<Box<crate::workbench::excerpts::ExcerptJump>>),
 }
 
 pub(in crate::workbench) enum JumpRestore {
@@ -93,9 +93,9 @@ impl Workbench {
         let view = pane.view_id;
         let layer = self.stack_top(view)?;
         let position = match self.pane_surface(view) {
-            PaneSurface::ProjectEdits(id) => Position::Edits(
+            PaneSurface::Excerpts(id) => Position::Excerpts(
                 self.stack
-                    .edits
+                    .excerpts
                     .get(&id)?
                     .jump(&mut self.documents)
                     .map(Box::new),
@@ -208,8 +208,8 @@ impl Workbench {
                 Position::Git(location) => {
                     self.restore_git_jump(origin.layer, location, state)?;
                 }
-                Position::Edits(Some(location)) => {
-                    if let Some(edits) = self.stack.edits.get_mut(&origin.layer) {
+                Position::Excerpts(Some(location)) => {
+                    if let Some(edits) = self.stack.excerpts.get_mut(&origin.layer) {
                         edits.restore_jump(location, &mut self.documents);
                     }
                 }
@@ -278,13 +278,13 @@ impl Workbench {
                 }
                 self.reveal_stack_layer(layer)?;
             }
-            Position::Edits(None) => {
+            Position::Excerpts(None) => {
                 self.reveal_stack_layer(layer)?;
             }
-            Position::Edits(Some(location)) => {
+            Position::Excerpts(Some(location)) => {
                 if !self
                     .stack
-                    .edits
+                    .excerpts
                     .get_mut(&layer)
                     .is_some_and(|edits| edits.restore_jump(location, &mut self.documents))
                 {

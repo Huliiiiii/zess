@@ -16,7 +16,7 @@ impl Workbench {
             }
             PaneSurface::Fullscreen(_)
             | PaneSurface::Document { .. }
-            | PaneSurface::ProjectEdits(_) => {}
+            | PaneSurface::Excerpts(_) => {}
             PaneSurface::Hidden | PaneSurface::Manager(_) | PaneSurface::GitSidebar => {
                 anyhow::bail!("Focus a source file or diff to comment")
             }

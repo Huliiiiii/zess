@@ -686,6 +686,7 @@ pub struct Session {
     language_servers: lsp::LanguageServers,
     project_history: project_history::ProjectHistory,
     file_watches: BTreeMap<BufferId, files::FileWatch>,
+    result_documents: HashMap<BufferId, u64>,
     workspace: PathBuf,
     name: Option<String>,
     config: Option<PathBuf>,
@@ -784,6 +785,7 @@ impl Session {
             language_servers: lsp::LanguageServers::default(),
             project_history: project_history::ProjectHistory::default(),
             file_watches: BTreeMap::new(),
+            result_documents: HashMap::new(),
             workspace,
             name: None,
             config,
@@ -893,7 +895,9 @@ impl Session {
                 .iter()
                 .filter_map(|(&id, buffer)| match buffer {
                     Buffer::Text(text)
-                        if (text.path().is_some() || restore_buffer == Some(id))
+                        if (restore_buffer == Some(id)
+                            || (text.path().is_some()
+                                && !self.result_documents.contains_key(&id)))
                             && self.is_switchable_buffer(id) =>
                     {
                         Some(id)
@@ -924,6 +928,7 @@ impl Session {
         self.parked_clients.values().any(|client| {
             client.views.references_buffer(buffer)
                 || client.stack_documents.contains(&buffer)
+                || client.resources.holds_result_document(buffer)
                 || client.client_workspace.buffers.contains(&buffer)
                 || client.client_actions.iter().any(|action| {
                     matches!(
@@ -2864,7 +2869,7 @@ impl Session {
         if prompt.text.is_empty() {
             return Ok(());
         }
-        if let Err(error) = zess_filter::Filter::compile_smart_regex(&prompt.text) {
+        if let Err(error) = zess_filter::compile_smart_regex(&prompt.text) {
             prompt.error = Some(error.to_string());
             self.client_state.prompt = Some(prompt);
             return Err(error.into());

@@ -14,6 +14,7 @@ use super::*;
 
 mod code_actions;
 mod inlay_hints;
+mod references;
 
 struct DefinitionServer {
     script: PathBuf,
@@ -143,6 +144,17 @@ fn wait_for_server(
         }
         ready(session)
     });
+}
+
+fn wait_for_completion(fixture: &Fixture, session: &mut Session, id: &str) -> CommandOutcome {
+    wait_for_server(fixture, session, |session| {
+        !session.client_state.operation_completions.is_empty()
+    });
+    let mut results = session.take_operation_completions();
+    assert_eq!(results.len(), 1);
+    let (operation, outcome) = results.pop().unwrap();
+    assert_eq!(operation, id);
+    outcome
 }
 
 const DEFINITION_SERVER: &str = r#"

@@ -9,12 +9,24 @@ use helix_lsp_types::{Position, Url};
 use zess_platform::{FileSystem, ProcessRunner};
 use zess_protocol::{
     CodeActionMenuId, CommandOutcome, DocumentDiagnostics, InlayHintRequest, ServerMessage,
+    resource::ReferenceLocation,
 };
 use zess_text::DiagnosticDirection;
 
 use super::*;
 pub(super) use actions::ClientRequests;
 use server::{Encoding, Server};
+
+pub(super) fn reference_range(
+    rope: &helix_core::Rope,
+    location: &ReferenceLocation,
+) -> Option<std::ops::Range<usize>> {
+    let encoding = Encoding(location.encoding);
+    let offset = |(line, column)| encoding.strict_offset(rope, Position::new(line, column));
+    let start = offset(location.start)?;
+    let end = offset(location.end)?;
+    (start <= end).then_some(start..end)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ServerInstance(u64);
@@ -25,7 +37,7 @@ struct ServerKey {
     root: PathBuf,
 }
 
-type Features = SmallVec<[Feature; 4]>;
+type Features = SmallVec<[Feature; 5]>;
 
 struct DocumentServer {
     key: ServerKey,
@@ -130,6 +142,7 @@ impl Document {
         for features in &config.language_servers {
             let enabled: Features = [
                 Feature::GotoDefinition,
+                Feature::GotoReference,
                 Feature::Diagnostics,
                 Feature::CodeAction,
                 Feature::InlayHints,
@@ -189,8 +202,17 @@ impl Document {
     }
 }
 
-enum DefinitionTarget {
-    Client(String),
+#[derive(Clone, Copy)]
+pub(super) enum NavigationQuery {
+    Definition,
+    References,
+}
+
+enum NavigationTarget {
+    Client {
+        operation: String,
+        query: NavigationQuery,
+    },
     View {
         view: ViewId,
         cursor: (usize, usize),
@@ -238,7 +260,7 @@ struct PendingRequest {
 }
 
 enum Request {
-    Definition(Source, DefinitionTarget),
+    Navigation(Source, NavigationTarget),
     Actions(CodeActionMenuId, usize),
     Resolve {
         operation: String,
@@ -251,14 +273,6 @@ enum Request {
         request: InlayHintRequest,
     },
 }
-
-struct Definition {
-    path: PathBuf,
-    position: Position,
-    encoding: Encoding,
-}
-
-type DefinitionResult = Option<Definition>;
 
 struct Response {
     pending: PendingRequest,
@@ -454,6 +468,10 @@ impl LanguageServers {
         self.supports(buffer, Feature::GotoDefinition)
     }
 
+    pub(super) fn supports_references(&self, buffer: BufferId) -> bool {
+        self.supports(buffer, Feature::GotoReference)
+    }
+
     pub(super) fn supports_code_action(&self, buffer: BufferId) -> bool {
         self.supports(buffer, Feature::CodeAction)
     }
@@ -466,6 +484,8 @@ impl LanguageServers {
         [
             self.supports_definition(buffer)
                 .then_some(zess_protocol::DEFINITION_KEY_SCOPE),
+            self.supports_references(buffer)
+                .then_some(zess_protocol::REFERENCES_KEY_SCOPE),
             self.supports_code_action(buffer)
                 .then_some(zess_protocol::CODE_ACTION_KEY_SCOPE),
             self.supports_inlay_hints(buffer)
@@ -540,22 +560,38 @@ impl LanguageServers {
         buffer: BufferId,
         text: &TextBuffer,
         cursor: (usize, usize),
-        target: DefinitionTarget,
+        target: NavigationTarget,
     ) -> Result<()> {
+        let query = match &target {
+            NavigationTarget::Client { query, .. } => *query,
+            NavigationTarget::View { .. } => NavigationQuery::Definition,
+        };
+        let feature = match query {
+            NavigationQuery::Definition => Feature::GotoDefinition,
+            NavigationQuery::References => Feature::GotoReference,
+        };
         let (document, server) = self
-            .first_provider(buffer, Feature::GotoDefinition)
-            .context("no language server supports definitions for this document")?;
+            .first_provider(buffer, feature)
+            .context("no language server supports this navigation request")?;
         let source = Source::capture(buffer, text, document)?;
         server.sync(&document.uri, &document.language_id, text)?;
         let position = server
             .encoding()
             .position(text.rope(), cursor.0, cursor.1)?;
+        let mut params = json!({"textDocument":{"uri":document.uri}, "position":position});
+        let method = match query {
+            NavigationQuery::Definition => "textDocument/definition",
+            NavigationQuery::References => {
+                params["context"] = json!({"includeDeclaration": true});
+                "textDocument/references"
+            }
+        };
         server.request(
-            "textDocument/definition",
-            json!({"textDocument":{"uri":document.uri}, "position":position}),
+            method,
+            params,
             PendingRequest {
                 owner,
-                target: Request::Definition(source, target),
+                target: Request::Navigation(source, target),
             },
         )
     }
@@ -632,25 +668,26 @@ impl Session {
         }
     }
 
-    fn request_definition(
+    fn request_navigation(
         &mut self,
         buffer: BufferId,
         cursor: (usize, usize),
-        target: DefinitionTarget,
+        target: NavigationTarget,
     ) -> Result<()> {
         anyhow::ensure!(
             self.document_visible_to_client(buffer),
             "document is unavailable"
         );
         let Some(Buffer::Text(text)) = self.buffers.get(&buffer) else {
-            bail!("definitions require an editable file buffer");
+            bail!("language server navigation requires an editable file buffer");
         };
         self.language_servers
             .request(self.active_client.clone(), buffer, text, cursor, target)
     }
 
-    pub(super) fn request_client_definition(
+    pub(super) fn request_client_navigation(
         &mut self,
+        query: NavigationQuery,
         buffer: BufferId,
         cursor: (usize, usize),
     ) -> Result<CommandOutcome> {
@@ -658,8 +695,15 @@ impl Session {
             .client_state
             .current_operation
             .clone()
-            .context("definition request needs an operation ID")?;
-        self.request_definition(buffer, cursor, DefinitionTarget::Client(operation.clone()))?;
+            .context("navigation request needs an operation ID")?;
+        self.request_navigation(
+            buffer,
+            cursor,
+            NavigationTarget::Client {
+                operation: operation.clone(),
+                query,
+            },
+        )?;
         self.client_state.pending_operations.insert(operation);
         Ok(CommandOutcome::Applied)
     }
@@ -682,22 +726,63 @@ impl Session {
             .document(buffer)
             .context("definition requires a text buffer")?;
         let cursor = text.view(view).cursor();
-        self.request_definition(buffer, cursor, DefinitionTarget::View { view, cursor })
+        self.request_navigation(buffer, cursor, NavigationTarget::View { view, cursor })
     }
 
-    fn locate_definition(
+    fn references(
         &mut self,
         pending: &Source,
-        result: Result<DefinitionResult>,
+        value: Value,
+        encoding: Encoding,
+    ) -> Result<CommandOutcome> {
+        let locations = Server::references(value, encoding)?;
+        match locations.as_slice() {
+            [] => Ok(CommandOutcome::Message {
+                message: "No references found".into(),
+            }),
+            [location] => self.navigation_outcome(
+                pending,
+                &location.path,
+                Position::new(location.start.0, location.start.1),
+                encoding,
+            ),
+            _ => Ok(CommandOutcome::ReferencesFound {
+                source_buffer_id: pending.buffer,
+                source_version: pending.version,
+                locations,
+            }),
+        }
+    }
+
+    fn navigation_outcome(
+        &mut self,
+        pending: &Source,
+        path: &Path,
+        position: Position,
+        encoding: Encoding,
+    ) -> Result<CommandOutcome> {
+        let (buffer_id, position, version) =
+            self.open_navigation_location(path, position, encoding)?;
+        Ok(CommandOutcome::DefinitionFound {
+            source_buffer_id: pending.buffer,
+            source_version: pending.version,
+            buffer_id,
+            position,
+            version,
+        })
+    }
+
+    fn open_navigation_location(
+        &mut self,
+        path: &Path,
+        position: Position,
+        encoding: Encoding,
     ) -> Result<(BufferId, usize, u64)> {
-        pending.current(self)?;
-        let definition = result?.context("No definition found")?;
-        let buffer = self.open_workspace_document(Some(&definition.path))?;
+        let buffer = self.open_workspace_document(Some(path))?;
         let text = self.document(buffer).unwrap();
-        let position = definition
-            .encoding
-            .offset(text.rope(), definition.position)
-            .context("definition location is no longer available")?;
+        let position = encoding
+            .offset(text.rope(), position)
+            .context("navigation target is no longer available")?;
         Ok((buffer, position, text.document_version()))
     }
 
@@ -715,9 +800,8 @@ impl Session {
                 encoding,
             } = response;
             match pending.target {
-                Request::Definition(source, target) => {
-                    let result = result.and_then(|value| Server::definition(value, encoding));
-                    changed |= self.complete_definition(&source, &target, result);
+                Request::Navigation(source, target) => {
+                    changed |= self.complete_navigation(&source, target, result, encoding);
                 }
                 Request::Hints {
                     view_id,
@@ -735,51 +819,57 @@ impl Session {
         changed | self.poll_code_action_edit()
     }
 
-    fn complete_definition(
+    fn complete_navigation(
         &mut self,
         pending: &Source,
-        target: &DefinitionTarget,
-        result: Result<DefinitionResult>,
+        target: NavigationTarget,
+        result: Result<Value>,
+        encoding: Encoding,
     ) -> bool {
         match target {
-            DefinitionTarget::Client(operation) => {
-                let outcome = match self.locate_definition(pending, result) {
-                    Ok((buffer_id, position, version)) => CommandOutcome::DefinitionFound {
-                        source_buffer_id: pending.buffer,
-                        source_version: pending.version,
-                        buffer_id,
-                        position,
-                        version,
-                    },
-                    Err(error) => CommandOutcome::Failed {
+            NavigationTarget::Client { operation, query } => {
+                let outcome = result
+                    .and_then(|value| {
+                        pending.current(self)?;
+                        match query {
+                            NavigationQuery::Definition => {
+                                let (path, position) = Server::definition(value)?;
+                                self.navigation_outcome(pending, &path, position, encoding)
+                            }
+                            NavigationQuery::References => {
+                                self.references(pending, value, encoding)
+                            }
+                        }
+                    })
+                    .unwrap_or_else(|error| CommandOutcome::Failed {
                         error: zess_error::ErrorReport::capture(&error),
-                    },
-                };
-                self.finish_operation(operation.clone(), outcome);
+                    });
+                self.finish_operation(operation, outcome);
             }
-            DefinitionTarget::View { view, cursor } => {
-                let view = *view;
+            NavigationTarget::View { view, cursor } => {
                 let current = self.client_state.focus == view
                     && self.client_state.views[&view].location.buffer == pending.buffer
                     && self
                         .document(pending.buffer)
-                        .is_some_and(|text| text.view(view).cursor() == *cursor);
+                        .is_some_and(|text| text.view(view).cursor() == cursor);
                 if !current {
                     return false;
                 }
-                let result =
-                    self.locate_definition(pending, result)
-                        .and_then(|(buffer, position, _)| {
-                            if buffer != pending.buffer {
-                                self.switch_buffer(buffer)?;
-                            }
-                            self.buffers
-                                .get_mut(&buffer)
-                                .and_then(Buffer::text)
-                                .unwrap()
-                                .select_at(view, position, false);
-                            Ok(())
-                        });
+                let result = result.and_then(|value| {
+                    pending.current(self)?;
+                    let (path, position) = Server::definition(value)?;
+                    let (buffer, position, _) =
+                        self.open_navigation_location(&path, position, encoding)?;
+                    if buffer != pending.buffer {
+                        self.switch_buffer(buffer)?;
+                    }
+                    self.buffers
+                        .get_mut(&buffer)
+                        .and_then(Buffer::text)
+                        .unwrap()
+                        .jump_to_position(view, position);
+                    Ok(())
+                });
                 if let Err(error) = result {
                     self.client_state.status = zess_protocol::SessionStatus::from_error(&error);
                 }

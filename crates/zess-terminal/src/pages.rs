@@ -30,7 +30,7 @@ use crate::{documents::Documents, statusline::Statuslines};
 
 mod cache;
 mod files;
-mod filter;
+pub(crate) mod filter;
 mod git;
 pub(crate) mod live_diff;
 mod multi_buffer;
@@ -39,6 +39,7 @@ mod presentation;
 mod project_symbols;
 mod publication;
 mod render_cache;
+mod result_request;
 mod subscription;
 #[cfg(test)]
 mod tests;
@@ -54,6 +55,7 @@ pub(crate) use presentation::item_rows;
 use presentation::{PreviewSource, Previews};
 use project_symbols::ProjectDocuments;
 use render_cache::RenderCache;
+pub(crate) use result_request::ResultRequest;
 use subscription::PageSubscription;
 use workspace_search::WorkspaceSearch;
 

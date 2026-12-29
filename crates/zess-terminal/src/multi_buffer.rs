@@ -1,3 +1,5 @@
+pub(crate) mod navigation;
+
 use std::ops::Range;
 
 use unicode_width::UnicodeWidthStr;

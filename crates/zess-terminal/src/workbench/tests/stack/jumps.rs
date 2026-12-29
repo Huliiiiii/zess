@@ -253,6 +253,435 @@ fn jumps_map_reversed_ranges_and_primary_through_edits_in_another_pane() {
     );
 }
 
+fn search_request(terminal: &mut Terminal, expected: Option<&SearchCursor>) -> u64 {
+    use zess_protocol::{
+        ClientMessage,
+        resource::{ResourceRequest, ResultLocations},
+    };
+    let mut requests = terminal
+        .workbench
+        .pages
+        .take_requests()
+        .into_iter()
+        .filter_map(|message| {
+            if let ClientMessage::Resource {
+                request:
+                    ResourceRequest::ResolveResults {
+                        request_id,
+                        locations: ResultLocations::Search { pattern, start },
+                    },
+            } = message
+            {
+                assert_eq!(pattern, "abc");
+                assert_eq!(start.as_ref(), expected);
+                Some(request_id)
+            } else {
+                None
+            }
+        });
+    let id = requests.next().unwrap();
+    assert!(requests.next().is_none());
+    id
+}
+
+fn resolve_search_page(
+    terminal: &mut Terminal,
+    request_id: u64,
+    files: &[u64],
+    next: Option<SearchCursor>,
+) {
+    let documents = files
+        .iter()
+        .map(|&buffer_id| zess_protocol::DocumentRanges {
+            buffer_id,
+            modified_before_edit: terminal
+                .workbench
+                .documents
+                .modified(buffer_id)
+                .unwrap_or(false),
+            version: terminal
+                .workbench
+                .documents
+                .synchronized_version(buffer_id)
+                .unwrap_or(1),
+            ranges: std::iter::once(0..3).collect(),
+        })
+        .collect();
+    let matches = files
+        .iter()
+        .map(|id| SearchMatch {
+            path: format!("{id}.rs"),
+            line: 0,
+            ranges: std::iter::once(0..3).collect(),
+            text: "abcdefghi".into(),
+        })
+        .collect();
+    terminal
+        .workbench
+        .apply_resource(
+            ResourceUpdate {
+                subscription_id: request_id,
+                generation: 0,
+                cache: Default::default(),
+                kind: ResourceUpdateKind::ResultDocuments {
+                    request_id,
+                    outcome: Ok(documents),
+                    next: Some(zess_protocol::resource::ResultCursor::Search { next, matches }),
+                },
+                document: None,
+                document_scoped: false,
+                metadata: None,
+                output: PluginOutput::default(),
+            },
+            &terminal.state,
+        )
+        .unwrap();
+}
+
+#[test]
+fn write_quit_waits_for_the_edited_document_hidden_by_a_search_filter() {
+    use zess_protocol::document::DocumentRequest;
+
+    let mut terminal = Terminal::document("source");
+    let (_, state) = workspace();
+    terminal.state = state;
+    terminal.bindings(&[
+        ("filter-list", "normal", &["/"], "data.filter"),
+        ("global", "prompt", &["Enter"], "prompt.submit"),
+        ("text", "normal", &["g", "l"], "goto-line-end"),
+        ("text", "normal", &["d"], "delete"),
+    ]);
+    terminal
+        .workbench
+        .start_workspace_search("abc".into())
+        .unwrap();
+    let request = search_request(&mut terminal, None);
+    resolve_search_page(&mut terminal, request, &[8, 9], None);
+    let layer = terminal.workbench.active_search_layer().unwrap();
+    terminal.workbench.documents.requests();
+    for id in [8, 9] {
+        terminal
+            .workbench
+            .apply_document(snapshot(id), &terminal.state)
+            .unwrap();
+    }
+    for key in ["g", "l", "d"] {
+        terminal.key(key);
+    }
+    let w = &mut terminal.workbench;
+    assert_eq!(w.documents.text(8).unwrap().text(), "abcdefgh");
+    loop {
+        let requests = w.documents.requests();
+        let (sequence, version) = match requests.as_slice() {
+            [] => break,
+            [
+                DocumentRequest::Edit {
+                    buffer_id: 8,
+                    sequence,
+                    base_version,
+                    ..
+                },
+            ]
+            | [
+                DocumentRequest::History {
+                    buffer_id: 8,
+                    sequence,
+                    base_version,
+                    ..
+                },
+            ] => (*sequence, *base_version + 1),
+            _ => panic!("only the first search document was edited"),
+        };
+        w.apply_document(
+            DocumentEvent::Applied {
+                buffer_id: 8,
+                sequence,
+                version,
+                modified: true,
+            },
+            &terminal.state,
+        )
+        .unwrap();
+    }
+
+    terminal.key("/");
+    let request = search_request(&mut terminal, None);
+    resolve_search_page(&mut terminal, request, &[8, 9], None);
+    cell(&terminal.render(), "[unsaved before edit]");
+    terminal.key("9");
+    terminal.key("Enter");
+    let w = &mut terminal.workbench;
+    assert_eq!(w.excerpt_document(layer).unwrap().buffer_id, 9);
+    assert!(
+        w.native("quit", Value::Null, &terminal.state, &mut Vec::new())
+            .is_err()
+    );
+    native(w, &terminal.state, "write-quit");
+    let requests = w.documents.requests();
+    let [
+        DocumentRequest::Save {
+            buffer_id: 8,
+            sequence,
+            version,
+            path: None,
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("the hidden edit requires a save before the results layer can close");
+    };
+    assert_eq!(w.active_search_layer(), Some(layer));
+    w.apply_document(
+        DocumentEvent::Saved {
+            buffer_id: 8,
+            sequence: *sequence,
+            version: *version + 1,
+        },
+        &terminal.state,
+    )
+    .unwrap();
+    assert!(matches!(
+        w.active_surface(),
+        PaneSurface::Document { buffer_id: 7 }
+    ));
+}
+
+#[test]
+fn workspace_search_filters_and_pages_in_place_then_jumps_back_to_the_origin() {
+    let mut terminal = Terminal::document("source");
+    let (_, state) = workspace();
+    terminal.state = state;
+    terminal.bindings(&[
+        ("global", "normal", &["space", "/"], "workspace.search.open"),
+        ("filter-list", "normal", &["/"], "data.filter"),
+        ("global", "prompt", &["Enter"], "prompt.submit"),
+        ("global", "prompt", &["Esc"], "prompt.cancel"),
+        (
+            "project-results",
+            "normal",
+            &["]", "s"],
+            "project-results.next-page",
+        ),
+        (
+            "project-results",
+            "normal",
+            &["[", "s"],
+            "project-results.previous-page",
+        ),
+        ("global", "normal", &["C-o"], "jump-backward"),
+    ]);
+    for key in ["space", "/", "a", "b", "c", "Enter"] {
+        terminal.key(key);
+    }
+    let request = search_request(&mut terminal, None);
+    let cursor = SearchCursor {
+        path: "9.rs".into(),
+        line: 0,
+        column: None,
+    };
+    resolve_search_page(&mut terminal, request, &[8], Some(cursor.clone()));
+    terminal
+        .workbench
+        .apply_document(snapshot(8), &terminal.state)
+        .unwrap();
+    let layer = terminal.workbench.active_search_layer().unwrap();
+    let active_result = |terminal: &Terminal| {
+        assert_eq!(terminal.workbench.active_search_layer(), Some(layer));
+        terminal
+            .workbench
+            .excerpt_document(layer)
+            .unwrap()
+            .buffer_id
+    };
+    assert_eq!(active_result(&terminal), 8);
+    for key in ["]", "s"] {
+        terminal.key(key);
+    }
+    let request = search_request(&mut terminal, Some(&cursor));
+    resolve_search_page(&mut terminal, request, &[9], None);
+    terminal
+        .workbench
+        .apply_document(snapshot(9), &terminal.state)
+        .unwrap();
+    assert_eq!(active_result(&terminal), 9);
+    terminal.key("/");
+    terminal.key("8");
+    cell(&terminal.render(), "No matches");
+    assert_eq!(terminal.workbench.stack_documents(), BTreeSet::from([7, 9]));
+    terminal.key("Esc");
+    assert_eq!(active_result(&terminal), 9);
+    for key in ["[", "s"] {
+        terminal.key(key);
+    }
+    assert_eq!(active_result(&terminal), 8);
+    for key in ["]", "s"] {
+        terminal.key(key);
+    }
+    assert_eq!(active_result(&terminal), 9);
+    assert!(
+        !terminal
+            .workbench
+            .pages
+            .take_requests()
+            .iter()
+            .any(|message| matches!(
+                message,
+                zess_protocol::ClientMessage::Resource {
+                    request: zess_protocol::resource::ResourceRequest::ResolveResults { .. }
+                }
+            ))
+    );
+    terminal.key("C-o");
+    assert!(matches!(
+        terminal.workbench.active_surface(),
+        PaneSurface::Document { buffer_id: 7 }
+    ));
+}
+
+#[test]
+fn cancelling_workspace_search_filter_keeps_the_previous_match_in_jump_history() {
+    for input in [&[][..], &["8", "."][..]] {
+        let mut terminal = Terminal::document("source");
+        let (_, state) = workspace();
+        terminal.state = state;
+        terminal.height = 5;
+        terminal.bindings(&[
+            ("global", "normal", &["space", "/"], "workspace.search.open"),
+            ("project-results", "normal", &["}"], "project-results.next"),
+            ("filter-list", "normal", &["/"], "data.filter"),
+            ("global", "prompt", &["Enter"], "prompt.submit"),
+            ("global", "prompt", &["Esc"], "prompt.cancel"),
+            ("global", "normal", &["C-o"], "jump-backward"),
+        ]);
+        for key in ["space", "/", "a", "b", "c", "Enter"] {
+            terminal.key(key);
+        }
+        let request = search_request(&mut terminal, None);
+        resolve_search_page(&mut terminal, request, &[8, 9], None);
+        for id in [8, 9] {
+            terminal
+                .workbench
+                .apply_document(snapshot(id), &terminal.state)
+                .unwrap();
+        }
+        let layer = terminal.workbench.active_search_layer().unwrap();
+        terminal.render();
+        terminal.key("}");
+        let before = terminal.render();
+        assert_eq!(
+            terminal
+                .workbench
+                .excerpt_document(layer)
+                .unwrap()
+                .buffer_id,
+            9
+        );
+        terminal.key("/");
+        for key in input {
+            terminal.key(key);
+            assert_eq!(
+                terminal
+                    .workbench
+                    .excerpt_document(layer)
+                    .unwrap()
+                    .buffer_id,
+                8
+            );
+        }
+        terminal.key("Esc");
+        let after = terminal.render();
+        assert_eq!(
+            after.rows.iter().map(row_text).collect::<Vec<_>>(),
+            before.rows.iter().map(row_text).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            terminal
+                .workbench
+                .excerpt_document(layer)
+                .unwrap()
+                .buffer_id,
+            9
+        );
+        terminal.key("C-o");
+        assert_eq!(terminal.workbench.active_search_layer(), Some(layer));
+        assert_eq!(
+            terminal
+                .workbench
+                .excerpt_document(layer)
+                .unwrap()
+                .buffer_id,
+            8
+        );
+    }
+}
+
+#[test]
+fn workspace_search_reloads_a_temporary_document_after_leaving_its_page() {
+    let mut terminal = Terminal::document("source");
+    terminal
+        .workbench
+        .start_workspace_search("abc".into())
+        .unwrap();
+    let request = search_request(&mut terminal, None);
+    let cursor = SearchCursor {
+        path: "9.rs".into(),
+        line: 0,
+        column: None,
+    };
+    resolve_search_page(&mut terminal, request, &[8], Some(cursor.clone()));
+    terminal
+        .workbench
+        .apply_document(snapshot(8), &terminal.state)
+        .unwrap();
+    terminal.native("project-results.next-page");
+    let next = search_request(&mut terminal, Some(&cursor));
+    resolve_search_page(&mut terminal, next, &[9], None);
+    assert_eq!(terminal.workbench.stack_documents(), BTreeSet::from([7, 9]));
+
+    // The server can release buffer 8 before the client receives its removal.
+    terminal.native("project-results.previous-page");
+    let previous = search_request(&mut terminal, None);
+    resolve_search_page(&mut terminal, previous, &[10], Some(cursor));
+    assert_eq!(
+        terminal.workbench.stack_documents(),
+        BTreeSet::from([7, 10])
+    );
+}
+
+#[test]
+fn a_late_page_cannot_replace_a_refreshed_workspace_search() {
+    let mut terminal = Terminal::document("source");
+    let (_, state) = workspace();
+    terminal.state = state;
+    terminal
+        .workbench
+        .start_workspace_search("abc".into())
+        .unwrap();
+    let request = search_request(&mut terminal, None);
+    let cursor = SearchCursor {
+        path: "9.rs".into(),
+        line: 0,
+        column: None,
+    };
+    resolve_search_page(&mut terminal, request, &[8], Some(cursor.clone()));
+    let layer = terminal.workbench.active_search_layer().unwrap();
+
+    terminal.native("project-results.next-page");
+    let stale = search_request(&mut terminal, Some(&cursor));
+    terminal.native("data.refresh");
+    let refresh = search_request(&mut terminal, None);
+    resolve_search_page(&mut terminal, refresh, &[], None);
+    resolve_search_page(&mut terminal, stale, &[9], None);
+
+    terminal.width = 20;
+    assert_eq!(terminal.workbench.active_search_layer(), Some(layer));
+    cell(&terminal.render(), "No matches");
+    terminal.native("workspace.search.close");
+    assert!(matches!(
+        terminal.workbench.active_surface(),
+        PaneSurface::Document { buffer_id: 7 }
+    ));
+}
+
 const FIRST_PAGE: [&str; 5] = ["alpha", "beta", "charlie", "delta", "echo"];
 
 fn search_results(
@@ -268,6 +697,7 @@ fn search_results(
             .map(|&path| SearchMatch {
                 path: path.into(),
                 line: 0,
+                ranges: std::iter::once(0..6).collect(),
                 text: "needle".into(),
             })
             .collect(),
@@ -305,6 +735,7 @@ fn open_search_pages(terminal: &mut Terminal) -> u64 {
         .open("workspace-search", json!({"pattern":"needle"}));
     let subscription = terminal.workbench.pages.subscription().unwrap();
     let second = SearchCursor {
+        column: None,
         path: "gamma".into(),
         line: 0,
     };

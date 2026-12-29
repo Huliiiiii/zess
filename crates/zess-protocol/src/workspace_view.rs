@@ -6,10 +6,14 @@ use zess_plugin::{
     review::{ReviewDraft, ReviewDraftTarget},
 };
 
-use crate::{ProjectTransaction, ProjectTransactionId, TextRange, resource::PageId};
+use crate::{
+    DocumentRanges, ProjectTransaction, ProjectTransactionId, TextRange, resource::PageId,
+};
 
 pub mod layout;
 pub mod pages;
+mod references;
+pub use references::ReferencePages;
 
 pub use layout::{Axis, Direction, DocumentPane, DocumentPanes, PanePosition};
 pub use pages::PagePosition;
@@ -129,12 +133,18 @@ pub struct ProjectPosition {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProjectEditsPosition {
-    /// File indices follow the transaction's document order. Row zero is the header.
+    pub inline_edits: BTreeSet<ProjectTransactionId>,
+    #[serde(flatten)]
+    pub excerpts: ExcerptPosition,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExcerptPosition {
+    /// File indices follow the projected document order. Row zero is the header.
     pub active_file: usize,
     pub top_file: usize,
     pub top_row: usize,
     pub viewport_size: Option<(usize, usize)>,
-    pub inline_edits: BTreeSet<ProjectTransactionId>,
     pub documents: Vec<Option<ProjectDocumentPosition>>,
 }
 
@@ -143,6 +153,61 @@ pub struct ProjectDocumentPosition {
     pub view: DocumentViewState,
     /// Visible source lines in the matching document version.
     pub excerpts: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SearchPosition {
+    pub pattern: String,
+    /// Starts of pages after the first, through the current page.
+    pub starts: Vec<zess_plugin::SearchCursor>,
+    pub next: Option<zess_plugin::SearchCursor>,
+    pub filter: Option<crate::resource::PageFilter>,
+    pub visible_matches: usize,
+    /// Filtering hides excerpts without releasing their documents from the layer.
+    pub hidden_buffers: Vec<u64>,
+}
+
+impl SearchPosition {
+    pub fn title(&self) -> String {
+        use std::fmt::Write;
+        let mut title = match self.visible_matches {
+            0 => "No matches".to_owned(),
+            1 => "1 match".to_owned(),
+            count => format!("{count} matches"),
+        };
+        write!(title, " · Workspace search: {}", self.pattern)
+            .expect("a String accepts formatted text");
+        if let Some(filter) = &self.filter {
+            write!(title, " · Filter: {}", filter.text).expect("a String accepts formatted text");
+        }
+        if !self.starts.is_empty() || self.next.is_some() {
+            write!(title, " · Page {}", self.starts.len() + 1)
+                .expect("a String accepts formatted text");
+            if !self.starts.is_empty() {
+                title.push_str(" · Previous page");
+            }
+            if self.next.is_some() {
+                title.push_str(" · Next page");
+            }
+        }
+        title
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultSource {
+    Search(SearchPosition),
+    References(ReferencePages),
+}
+
+impl ResultSource {
+    pub fn title(&self) -> String {
+        match self {
+            Self::Search(search) => search.title(),
+            Self::References(pages) => pages.title(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -170,6 +235,11 @@ pub enum LayerContent {
         transaction: ProjectTransaction,
         position: ProjectEditsPosition,
     },
+    Results {
+        source: ResultSource,
+        documents: Vec<DocumentRanges>,
+        position: ExcerptPosition,
+    },
     GitSidebar {
         target: Option<u64>,
         position: SidebarPosition,
@@ -178,13 +248,22 @@ pub enum LayerContent {
 
 impl LayerContent {
     pub fn document_ids(&self) -> impl Iterator<Item = &u64> {
-        let (ids, edits): (&[u64], &[crate::ProjectDocumentEdit]) = match self {
+        let (ids, ranges): (&[u64], &[DocumentRanges]) = match self {
             Self::Document { buffer_id, .. } => (std::slice::from_ref(buffer_id), &[]),
             Self::ProjectDiff { buffer_ids, .. } => (buffer_ids, &[]),
             Self::ProjectEdits { transaction, .. } => (&[], &transaction.documents),
+            Self::Results {
+                source, documents, ..
+            } => {
+                let hidden = match source {
+                    ResultSource::Search(search) => search.hidden_buffers.as_slice(),
+                    ResultSource::References(_) => &[],
+                };
+                (hidden, documents)
+            }
             Self::Page(_) | Self::Manager(_) | Self::GitSidebar { .. } => (&[], &[]),
         };
-        ids.iter().chain(edits.iter().map(|edit| &edit.buffer_id))
+        ids.iter().chain(ranges.iter().map(|doc| &doc.buffer_id))
     }
 }
 

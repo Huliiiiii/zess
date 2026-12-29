@@ -3,7 +3,10 @@ use zess_plugin::{
     CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion, PaneCommand,
     ProjectEditsCommand, RestartTarget, StackCommand,
 };
-use zess_protocol::{CODE_ACTION_COMMAND, GOTO_DEFINITION_COMMAND, TOGGLE_INLAY_HINTS_COMMAND};
+use zess_protocol::{
+    CODE_ACTION_COMMAND, GOTO_DEFINITION_COMMAND, GOTO_REFERENCES_COMMAND,
+    TOGGLE_INLAY_HINTS_COMMAND,
+};
 use zess_text::{DiagnosticDirection, SourceCopyCommand};
 
 macro_rules! native_commands {
@@ -50,6 +53,7 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     Git => ("git", "Run a Git subcommand"),
     GotoFile => ("goto-file", "Open files referenced by the selection or cursor"),
     GotoDefinition => (GOTO_DEFINITION_COMMAND, "Go to definition"),
+    GotoReferences => (GOTO_REFERENCES_COMMAND, "Find references including the declaration"),
     CodeAction => (CODE_ACTION_COMMAND, "Show code actions for the selection"),
     ToggleInlayHints => (TOGGLE_INLAY_HINTS_COMMAND, "Toggle inlay hints"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
@@ -217,7 +221,7 @@ pub(super) enum NativeAction {
     Text(TextCommand),
     Stack,
     Pane,
-    ProjectEdits,
+    Excerpts(&'static str),
     Restart,
     Prompt(PromptCommand),
     Data(DataCommand),
@@ -242,8 +246,8 @@ impl NativeAction {
         if let Some(command) = PromptCommand::parse(name) {
             return Ok(Self::Prompt(command));
         }
-        if ProjectEditsCommand::parse(name).is_some() {
-            return Ok(Self::ProjectEdits);
+        if let Some((_, scope)) = ProjectEditsCommand::parse(name) {
+            return Ok(Self::Excerpts(scope));
         }
         if RestartTarget::parse(name).is_some() {
             return Ok(Self::Restart);
@@ -314,7 +318,7 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             &["stack-manager"]
         }
         NativeAction::Text(command) if stack_edit_command(command) => &["text", "stack-manager"],
-        NativeAction::ProjectEdits => &["project-edits"],
+        NativeAction::Excerpts(scope) => return CommandScope::focused(&[scope]),
         NativeAction::Editor(EditorCommand::CloseWorkspaceSearch) => &["workspace-search"],
         NativeAction::Editor(
             EditorCommand::SetLanguage
@@ -328,6 +332,9 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
         | NativeAction::Diagnostic(_) => &["text"],
         NativeAction::Editor(EditorCommand::GotoDefinition) => {
             &[zess_protocol::DEFINITION_KEY_SCOPE]
+        }
+        NativeAction::Editor(EditorCommand::GotoReferences) => {
+            &[zess_protocol::REFERENCES_KEY_SCOPE]
         }
         NativeAction::Editor(EditorCommand::CodeAction) => &[zess_protocol::CODE_ACTION_KEY_SCOPE],
         NativeAction::Editor(EditorCommand::ToggleInlayHints) => {
@@ -356,6 +363,7 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             return CommandScope::Workspace;
         }
         NativeAction::Help(_) => &["help"],
+        NativeAction::Data(DataCommand::Refresh) => &["data", "workspace-search"],
         NativeAction::Data(DataCommand::Filter) => &[zess_protocol::FILTER_LIST_KEY_SCOPE],
         NativeAction::Data(DataCommand::MoveDown | DataCommand::MoveUp) => &["data", "files.find"],
         NativeAction::Data(_) | NativeAction::Count(_) => &["data"],
@@ -421,8 +429,8 @@ impl Session {
         argument: &Value,
     ) -> Result<()> {
         match action {
-            NativeAction::ProjectEdits => {
-                bail!("project edit navigation requires a terminal client")
+            NativeAction::Excerpts(_) => {
+                bail!("excerpt navigation requires a terminal client")
             }
             NativeAction::Restart => bail!("restart commands require a terminal client"),
             NativeAction::Pane => bail!("pane commands require a terminal client"),
@@ -688,7 +696,9 @@ impl Session {
             }
             EditorCommand::GotoFile => self.goto_file(origin)?,
             EditorCommand::GotoDefinition => self.goto_definition(origin)?,
-            EditorCommand::CodeAction | EditorCommand::ToggleInlayHints => {
+            EditorCommand::GotoReferences
+            | EditorCommand::CodeAction
+            | EditorCommand::ToggleInlayHints => {
                 bail!("this language server command requires a terminal client")
             }
             EditorCommand::Reload => {

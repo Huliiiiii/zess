@@ -21,7 +21,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 35;
+pub const PROTOCOL_VERSION: u32 = 36;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -280,6 +280,12 @@ pub struct LanguageServerCapabilities {
     )]
     pub definition: bool,
     #[serde(
+        rename = "references_supported",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub references: bool,
+    #[serde(
         rename = "code_action_supported",
         default,
         skip_serializing_if = "std::ops::Not::not"
@@ -307,10 +313,12 @@ pub struct BufferSummary {
 }
 
 pub const DEFINITION_KEY_SCOPE: &str = "lsp-definition";
+pub const REFERENCES_KEY_SCOPE: &str = "lsp-references";
 pub const CODE_ACTION_KEY_SCOPE: &str = "lsp-code-action";
 pub const INLAY_HINTS_KEY_SCOPE: &str = "lsp-inlay-hints";
 pub use zess_plugin::FILTER_LIST_KEY_SCOPE;
 pub const GOTO_DEFINITION_COMMAND: &str = "goto-definition";
+pub const GOTO_REFERENCES_COMMAND: &str = "goto-references";
 pub const CODE_ACTION_COMMAND: &str = "code-action";
 pub const TOGGLE_INLAY_HINTS_COMMAND: &str = "toggle-inlay-hints";
 
@@ -346,21 +354,23 @@ pub struct CodeActionItem {
 pub struct ProjectTransactionId(pub u64);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentRanges {
+    pub buffer_id: u64,
+    pub version: u64,
+    /// The document already contained unsaved work when the results or edits were produced.
+    pub modified_before_edit: bool,
+    /// Half-open character ranges in this version of the full document.
+    pub ranges: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectTransaction {
     pub id: ProjectTransactionId,
     pub title: String,
     pub documents: Vec<ProjectDocumentEdit>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectDocumentEdit {
-    pub buffer_id: u64,
-    pub version: u64,
-    /// Whether this document had unsaved changes before its first edit in the transaction.
-    pub modified_before_edit: bool,
-    /// Half-open character ranges in this version. Deletions have zero width.
-    pub ranges: Vec<std::ops::Range<usize>>,
-}
+pub use DocumentRanges as ProjectDocumentEdit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -816,6 +826,11 @@ pub enum CommandAction {
         row: usize,
         column: usize,
     },
+    GotoReferences {
+        buffer_id: u64,
+        row: usize,
+        column: usize,
+    },
     ProjectHistory {
         transaction: ProjectTransactionId,
         direction: ProjectHistoryDirection,
@@ -900,6 +915,11 @@ pub enum CommandOutcome {
         buffer_id: u64,
         position: usize,
         version: u64,
+    },
+    ReferencesFound {
+        source_buffer_id: u64,
+        source_version: u64,
+        locations: Vec<resource::ReferenceLocation>,
     },
     ProjectEdited {
         transaction: ProjectTransaction,

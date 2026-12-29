@@ -215,8 +215,10 @@ fn workspace_search_from_git_history_sends_the_submitted_pattern_to_the_server()
 
     assert!(workbench.pages.take_requests().into_iter().any(|message| {
         matches!(message, ClientMessage::Resource {
-            request: ResourceRequest::Subscribe { source, .. },
-        } if source.kind.as_str() == "workspace-search" && source.argument == json!({"pattern":"^x$"}))
+            request: ResourceRequest::ResolveResults {
+                locations: zess_protocol::resource::ResultLocations::Search { pattern, start: None }, ..
+            },
+        } if pattern == "^x$")
     }));
 }
 

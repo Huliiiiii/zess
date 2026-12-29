@@ -21,6 +21,7 @@ mod filesystem;
 mod git_queries;
 mod git_status;
 mod observations;
+mod search;
 
 struct QuietWatch;
 

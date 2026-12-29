@@ -227,10 +227,11 @@ fn applying_a_delta_updates_text_and_selection_together() {
 #[test]
 fn buffer_summary_advertises_only_supported_language_server_capabilities() {
     for (field, expected) in [
-        (None, (false, false, false)),
-        (Some("definition_supported"), (true, false, false)),
-        (Some("code_action_supported"), (false, true, false)),
-        (Some("inlay_hints_supported"), (false, false, true)),
+        (None, (false, false, false, false)),
+        (Some("definition_supported"), (true, false, false, false)),
+        (Some("references_supported"), (false, true, false, false)),
+        (Some("code_action_supported"), (false, false, true, false)),
+        (Some("inlay_hints_supported"), (false, false, false, true)),
     ] {
         let wire = {
             let mut wire = serde_json::json!({
@@ -246,7 +247,15 @@ fn buffer_summary_advertises_only_supported_language_server_capabilities() {
 
         let summary: BufferSummary = serde_json::from_value(wire.clone()).unwrap();
         let lsp = &summary.lsp;
-        assert_eq!((lsp.definition, lsp.code_action, lsp.inlay_hints), expected);
+        assert_eq!(
+            (
+                lsp.definition,
+                lsp.references,
+                lsp.code_action,
+                lsp.inlay_hints
+            ),
+            expected
+        );
         assert_eq!(serde_json::to_value(summary).unwrap(), wire);
     }
 }

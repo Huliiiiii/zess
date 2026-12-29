@@ -405,6 +405,7 @@ impl<C: Clipboard> ClientSession<C> {
                 ui.dirty = true;
             }
 
+            self.workbench.cancel_stale_search_resolution();
             if let Some(message) = self.commands.update_stack_documents(&mut self.workbench) {
                 active.send(&message)?;
             }

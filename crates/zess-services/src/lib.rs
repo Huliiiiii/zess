@@ -22,6 +22,8 @@ pub use project_symbols::{
     ProjectSymbolSource, ProjectSymbolTask, ScannedSymbol, SymbolSourceText, SymbolValidationTask,
 };
 mod query;
+mod results;
+pub use results::{LiveDocument, ResolvedPage, ResultDocumentTask, ResultSource};
 mod review;
 pub use query::{ComparisonFile, FileRead, IndexDocument, QueryPoll, QueryRequest, QueryResult};
 pub use review::{ReviewLocation, ReviewSourceTask};

@@ -1,11 +1,12 @@
 use super::*;
 use crate::workbench::tests::fixtures::{Terminal, cell};
 use zess_protocol::{
-    ProjectDocumentEdit, ProjectHistoryDirection, ProjectTransaction, ProjectTransactionId,
-    TextRange,
+    DocumentRanges, ProjectDocumentEdit, ProjectHistoryDirection, ProjectTransaction,
+    ProjectTransactionId, TextRange,
     document::{
         DocumentChange, DocumentHistory, DocumentRequest, DocumentSelection, HistoryRevision,
     },
+    workspace_view::ReferencePages,
 };
 
 fn transaction(buffers: &[u64]) -> ProjectTransaction {
@@ -38,6 +39,13 @@ fn terminal() -> Terminal {
     state.workspace.buffers.push(8);
     terminal.bindings(&[
         ("global", "normal", &["C-o"], "jump-backward"),
+        ("project-results", "normal", &["}"], "project-results.next"),
+        (
+            "project-results",
+            "normal",
+            &["g", "f"],
+            "project-results.open-source",
+        ),
         ("project-edits", "normal", &["}"], "project-edits.next"),
         ("project-edits", "normal", &["{"], "project-edits.previous"),
         (
@@ -502,4 +510,189 @@ fn deleting_the_newline_before_a_hidden_line_leaves_the_source_intact() {
         terminal.workbench.documents.position(7, start.view_id),
         Some((0, 0))
     );
+}
+
+fn references() -> ReferencePages {
+    ReferencePages {
+        locations: Vec::new(),
+        versions: Default::default(),
+        previous: Vec::new(),
+        start: 0,
+        next: None,
+    }
+}
+
+#[test]
+fn returning_to_a_released_reference_document_accepts_its_new_buffer() {
+    use zess_protocol::{
+        ClientMessage,
+        resource::{PositionEncoding, ReferenceLocation, ResourceRequest},
+    };
+
+    let mut terminal = terminal();
+    terminal.state.buffers[1].modified = false;
+    let pages = ReferencePages {
+        locations: ["other.rs", "source.rs"]
+            .map(|path| ReferenceLocation {
+                path: std::path::Path::new("/project").join(path),
+                start: (0, 2),
+                end: (0, 4),
+                encoding: PositionEncoding::Utf16,
+            })
+            .into(),
+        versions: [(9, 1), (7, 1)].into(),
+        previous: vec![0],
+        start: 1,
+        next: None,
+    };
+    let document = |buffer_id| DocumentRanges {
+        buffer_id,
+        version: 1,
+        modified_before_edit: false,
+        ranges: std::iter::once(2..4).collect(),
+    };
+    let workbench = &mut terminal.workbench;
+    workbench
+        .open_references(None, pages, vec![document(7)])
+        .unwrap();
+    native(workbench, &terminal.state, "project-results.previous-page");
+    let request = workbench
+        .pages
+        .take_requests()
+        .into_iter()
+        .find_map(|message| match message {
+            ClientMessage::Resource {
+                request: ResourceRequest::ResolveResults { request_id, .. },
+            } => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
+    workbench
+        .results_resolved(
+            request,
+            Ok(vec![document(8)]),
+            Some(zess_protocol::resource::ResultCursor::References(1)),
+            &terminal.state,
+        )
+        .unwrap();
+    let DocumentEvent::Snapshot(mut other) = snapshot(8) else {
+        unreachable!()
+    };
+    other.path = Some("/project/other.rs".into());
+    workbench
+        .apply_document(DocumentEvent::Snapshot(other), &terminal.state)
+        .unwrap();
+    assert_eq!(active(&terminal).buffer_id, 8);
+}
+
+#[test]
+fn references_keep_same_line_matches_and_return_from_the_full_source_to_the_second_document() {
+    let mut terminal = terminal();
+    let origin = terminal.workbench.jump_location();
+    terminal
+        .workbench
+        .open_references(
+            origin,
+            references(),
+            vec![
+                DocumentRanges {
+                    modified_before_edit: false,
+                    buffer_id: 7,
+                    version: 1,
+                    ranges: vec![0..2, 3..5],
+                },
+                DocumentRanges {
+                    modified_before_edit: false,
+                    buffer_id: 8,
+                    version: 1,
+                    ranges: vec![2..4, 5..7],
+                },
+            ],
+        )
+        .unwrap();
+    load_other(&mut terminal);
+    let page = active(&terminal).view_id;
+    let frame = terminal.render();
+    let highlighted: String = frame
+        .rows
+        .iter()
+        .flat_map(|row| &row.spans)
+        .filter(|span| {
+            matches!(
+                span.style.as_str(),
+                zess_ui::MATCH_STYLE | zess_ui::SELECTION_MATCH_STYLE
+            )
+        })
+        .map(|span| span.text.as_str())
+        .collect();
+    assert_eq!(highlighted, "sorccdfg");
+
+    terminal.key("}");
+    assert_eq!(terminal.workbench.documents.position(7, page), Some((0, 3)));
+    terminal.key("}");
+    assert_eq!(
+        active(&terminal),
+        DocumentPane {
+            buffer_id: 8,
+            view_id: page
+        }
+    );
+    terminal.key("g");
+    terminal.key("f");
+    assert_eq!(
+        active(&terminal),
+        DocumentPane {
+            buffer_id: 8,
+            view_id: 1
+        }
+    );
+    assert_eq!(terminal.workbench.documents.position(8, 1), Some((0, 2)));
+    terminal.key("C-o");
+    assert_eq!(
+        active(&terminal),
+        DocumentPane {
+            buffer_id: 8,
+            view_id: page
+        }
+    );
+    assert_eq!(terminal.workbench.documents.position(8, page), Some((0, 2)));
+}
+
+#[test]
+fn references_cannot_undo_a_code_action_or_absorb_it_as_an_inline_edit() {
+    let mut terminal = with_history("source", 2, Some(ProjectTransactionId(42)));
+    let origin = terminal.workbench.jump_location();
+    terminal
+        .workbench
+        .open_references(
+            origin,
+            references(),
+            vec![DocumentRanges {
+                modified_before_edit: false,
+                buffer_id: 7,
+                version: 2,
+                ranges: vec![0..2, 2..4],
+            }],
+        )
+        .unwrap();
+    let page = active(&terminal);
+    assert!(
+        terminal
+            .workbench
+            .key("u", &terminal.state, terminal.width)
+            .is_err()
+    );
+    assert_eq!(
+        terminal.workbench.documents.text(7).unwrap().text(),
+        "soUrce"
+    );
+    let mut action = transaction(&[7]);
+    action.id = ProjectTransactionId(43);
+    action.documents[0].version = 2;
+    terminal
+        .workbench
+        .open_project_edits(action, &terminal.state, true);
+    assert_ne!(active(&terminal), page);
+    terminal.key("C-o");
+    assert_eq!(active(&terminal), page);
 }

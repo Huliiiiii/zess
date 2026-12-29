@@ -8,7 +8,9 @@ register-key-scope "global" "Global"
 register-key-scope "text" "Text"
 register-key-scope "multi-buffer" "Multi-buffer"
 register-key-scope "project-edits" "Project edits"
+register-key-scope "project-results" "Search and references"
 register-key-scope "lsp-definition" "Language Server"
+register-key-scope "lsp-references" "References"
 register-key-scope "lsp-code-action" "Code Actions"
 register-key-scope "lsp-code-action-picker" "Code action picker"
 register-key-scope "lsp-inlay-hints" "Inlay Hints"
@@ -170,8 +172,19 @@ configure
     "{" "project-edits.previous"
     "}" "project-edits.next"
     ("g" "f") "project-edits.open-source"
+  keys workspace-search (normal select)
+    "R" "data.refresh"
+  keys project-results (normal select)
+    "{" "project-results.previous"
+    "}" "project-results.next"
+    ("g" "f") "project-results.open-source"
+    "Enter" "project-results.open-source"
+    ("]" "s") "project-results.next-page"
+    ("[" "s") "project-results.previous-page"
   keys lsp-definition (normal select)
     ("g" "d") "goto-definition"
+  keys lsp-references (normal select)
+    ("g" "r") "goto-references"
   keys lsp-code-action (normal select)
     ("space" "a") "code-action"
   keys lsp-code-action-picker prompt

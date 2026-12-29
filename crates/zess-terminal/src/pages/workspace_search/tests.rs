@@ -23,6 +23,7 @@ fn result(
             .map(|&(line, text)| SearchMatch {
                 path: "file.txt".into(),
                 line,
+                ranges: std::iter::once(0..6).collect(),
                 text: text.into(),
             })
             .collect(),
@@ -72,6 +73,7 @@ fn loaded_search_results_filter_and_page_without_requesting_them_again() {
     }] if source.argument == json!({"pattern": "needle"}))
     );
     let second = SearchCursor {
+        column: None,
         path: "file.txt".into(),
         line: 5,
     };
@@ -144,6 +146,7 @@ fn refreshing_search_replaces_visited_pages_with_the_new_first_page() {
     pages.open("workspace-search", json!({"pattern": "needle"}));
     pages.take_requests();
     let second = SearchCursor {
+        column: None,
         path: "file.txt".into(),
         line: 5,
     };
@@ -191,6 +194,7 @@ fn refreshing_search_replaces_visited_pages_with_the_new_first_page() {
     assert_eq!(visible(&pages), ["file.txt:5"]);
 
     let new_cursor = SearchCursor {
+        column: None,
         path: "file.txt".into(),
         line: 20,
     };

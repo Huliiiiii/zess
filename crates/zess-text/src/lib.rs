@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use helix_core::{
-    Assoc, LineEnding, Operation, Range, Rope, RopeSlice, SmallVec, Transaction,
+    Assoc, LineEnding, Operation, Rope, RopeSlice, SmallVec, Transaction,
     chars::char_is_word,
     doc_formatter::{DocumentFormatter, FormattedGrapheme, TextFormat},
     graphemes::{Grapheme, next_grapheme_boundary, prev_grapheme_boundary},
@@ -31,14 +31,16 @@ use zess_ui::{FrameRow, JUMP_LABEL_STYLE, SELECTION_STYLE, ScrollMode, Span};
 mod commands;
 mod diagnostics;
 pub mod diff;
+mod excerpt_motion;
 mod excerpts;
+pub use excerpt_motion::ExcerptMotion;
 mod inlay;
 use inlay::DisplayLayout;
 mod jump;
 mod source;
 mod wrap;
 pub use diagnostics::DiagnosticDirection;
-pub use helix_core::Selection;
+pub use helix_core::{Range, Selection};
 use jump::TextPosition;
 pub use jump::TrackedJump;
 pub use source::{SourceCopyCommand, SourceLine};
@@ -484,6 +486,10 @@ impl TextView {
     pub fn text_mode(&self) -> TextMode {
         self.mode.clone()
     }
+    pub const fn viewport_height(&self) -> usize {
+        self.viewport_height
+    }
+
     pub const fn command_count(&self) -> CommandCount {
         self.count
     }
@@ -1669,11 +1675,28 @@ impl TextBuffer {
 
     /// Continues a vertical motion from another buffer at the requested visual column.
     pub fn goto_vertical_line(&mut self, id: u64, line: usize, column: u32) {
+        let target = self.vertical_target(line, column);
+        let extend = self.view(id).text_mode() == TextMode::Select;
+        self.select_at(id, target.cursor(self.rope.slice(..)), extend);
+        self.views
+            .get_mut(&id)
+            .unwrap()
+            .selection
+            .primary_mut()
+            .old_visual_position = target.old_visual_position;
+    }
+
+    pub fn vertical_offset(&self, line: usize, column: u32) -> usize {
+        self.vertical_target(line, column)
+            .cursor(self.rope.slice(..))
+    }
+
+    fn vertical_target(&self, line: usize, column: u32) -> Range {
         let slice = self.rope.slice(..);
         let mut range = Range::point(slice.line_to_char(line));
         range.old_visual_position = Some((0, column));
         // Let Helix clamp the column at the line ending just as it does for j/k.
-        let target = movement::move_vertically(
+        movement::move_vertically(
             slice,
             range,
             Direction::Forward,
@@ -1681,14 +1704,7 @@ impl TextBuffer {
             Movement::Move,
             &TextFormat::default(),
             &mut TextAnnotations::default(),
-        );
-        self.select_at(id, target.cursor(slice), false);
-        self.views
-            .get_mut(&id)
-            .unwrap()
-            .selection
-            .primary_mut()
-            .old_visual_position = target.old_visual_position;
+        )
     }
 
     pub fn jump_to_line(&mut self, id: u64, line: usize) {
@@ -2184,6 +2200,32 @@ impl TextBuffer {
         })
     }
 
+    fn line_target(&self, command: TextCommand, row: usize) -> usize {
+        let slice = self.rope.slice(..);
+        match command {
+            TextCommand::GotoLineStart => slice.line_to_char(row),
+            TextCommand::GotoFirstNonwhitespace => {
+                let start = slice.line_to_char(row);
+                let offset = slice
+                    .line(row)
+                    .chars()
+                    .take_while(|c| c.is_whitespace() && *c != '\n' && *c != '\r')
+                    .count();
+
+                start + offset
+            }
+            TextCommand::GotoLineEnd => {
+                let end = self.line_end(row);
+                if end > slice.line_to_char(row) {
+                    prev_grapheme_boundary(slice, end)
+                } else {
+                    end
+                }
+            }
+            _ => unreachable!("line targets only apply to line-local commands"),
+        }
+    }
+
     fn line_end(&self, row: usize) -> usize {
         let line = self.rope.line(row);
 
@@ -2504,28 +2546,10 @@ impl TextBuffer {
                 TextCommand::GotoPreviousParagraph => {
                     movement::move_prev_paragraph(slice, range, count, behaviour)
                 }
-                TextCommand::GotoLineStart => {
-                    range.put_cursor(slice, slice.line_to_char(row), extend)
-                }
-                TextCommand::GotoFirstNonwhitespace => {
-                    let start = slice.line_to_char(row);
-                    let offset = slice
-                        .line(row)
-                        .chars()
-                        .take_while(|c| c.is_whitespace() && *c != '\n' && *c != '\r')
-                        .count();
-
-                    range.put_cursor(slice, start + offset, extend)
-                }
-                TextCommand::GotoLineEnd => {
-                    let end = self.line_end(row);
-                    let end = if end > slice.line_to_char(row) {
-                        prev_grapheme_boundary(slice, end)
-                    } else {
-                        end
-                    };
-
-                    range.put_cursor(slice, end, extend)
+                TextCommand::GotoLineStart
+                | TextCommand::GotoFirstNonwhitespace
+                | TextCommand::GotoLineEnd => {
+                    range.put_cursor(slice, self.line_target(command, row), extend)
                 }
                 _ => range,
             };

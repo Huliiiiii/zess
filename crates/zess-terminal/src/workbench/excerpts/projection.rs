@@ -6,10 +6,13 @@ use zess_protocol::SessionSnapshot;
 use zess_text::{TextBuffer, wrap_indicator_width};
 use zess_ui::{Frame, FrameRow, MouseEvent, MouseKind, fit};
 
-use super::{Documents, File, ProjectEdits, Range, SectionPosition, Source};
+use super::{Documents, ExcerptView, File, Range, SectionPosition, Source};
 use crate::{
     multi_buffer::{FileHeader, SectionLayout, VisibleSection, file_header, render_lines},
-    presentation::{ChangedLine, InlineChange, gutter_width, header_style, line_number_text},
+    presentation::{
+        ChangedLine, InlineChange, gutter_width, header_style, line_number_text,
+        paint_source_ranges,
+    },
     statusline::{Statuslines, loading_text},
     workbench::{
         presentation::{add_rows, document_title, span},
@@ -45,6 +48,7 @@ struct Layout<'a> {
     rows: Vec<Row>,
     numbers: usize,
     marker: usize,
+    results: bool,
     width: usize,
     indicator: Option<&'a str>,
 }
@@ -55,41 +59,38 @@ enum Row {
 }
 
 struct Highlights {
-    additions: Vec<Range<usize>>,
-    deletions: BTreeSet<usize>,
+    ranges: Vec<Range<usize>>,
+    points: BTreeSet<usize>,
 }
 
 impl Highlights {
     fn new(file: &File) -> Self {
-        let mut additions = Vec::new();
-        let mut deletions = BTreeSet::new();
+        let mut ranges = Vec::new();
+        let mut points = BTreeSet::new();
         for range in file.ranges() {
             if range.is_empty() {
-                deletions.insert(range.start);
+                points.insert(range.start);
             } else {
-                additions.push(range);
+                ranges.push(range);
             }
         }
-        // Only the painter needs disjoint ranges. Navigation still visits each edit.
-        additions.sort_unstable_by_key(|range| range.start);
-        additions.dedup_by(|next, previous| {
+        // Only the painter needs disjoint ranges. Navigation still visits each location.
+        ranges.sort_unstable_by_key(|range| range.start);
+        ranges.dedup_by(|next, previous| {
             if next.start > previous.end {
                 return false;
             }
             previous.end = previous.end.max(next.end);
             true
         });
-        Self {
-            additions,
-            deletions,
-        }
+        Self { ranges, points }
     }
 
-    fn added_line(&self, text: &TextBuffer, line: usize) -> bool {
+    fn contains_line(&self, text: &TextBuffer, line: usize) -> bool {
         let start = text.line_to_char(line);
         let end = text.line_to_char(line + 1);
-        let index = self.additions.partition_point(|range| range.end <= start);
-        self.additions
+        let index = self.ranges.partition_point(|range| range.end <= start);
+        self.ranges
             .get(index)
             .is_some_and(|range| range.start < end)
     }
@@ -100,11 +101,12 @@ impl<'a> Layout<'a> {
         file: &File,
         documents: &Documents,
         width: usize,
+        results: bool,
         state: &'a SessionSnapshot,
         config: Option<&'a StatusConfig>,
     ) -> Self {
         let (_, kind, options) = text_view_options(state, file.pane, config);
-        let marker = usize::from(width > 1);
+        let marker = usize::from(!results && width > 1);
         let lines = documents.line_count(file.pane.buffer_id).unwrap_or(1);
         let numbers = gutter_width(Some(options), lines.to_string().len(), width - marker);
         let indicator = zess_plugin::text_wrap_indicator(kind, Some(options));
@@ -112,6 +114,7 @@ impl<'a> Layout<'a> {
             rows: Vec::new(),
             numbers,
             marker,
+            results,
             indicator,
             width: width - marker - numbers,
         };
@@ -224,13 +227,34 @@ impl<'a> Layout<'a> {
                     .ok()
                     .zip(u16::try_from(area.y + y).ok());
             }
-            let added = highlights.added_line(text, *line);
-            if added {
+            let matched_line = highlights.contains_line(text, *line);
+            if self.results {
+                paint_source_ranges(
+                    &mut row.spans,
+                    &positions,
+                    &highlights.ranges,
+                    |span, matched| {
+                        if !matched
+                            || matches!(span.style.as_str(), "cursor" | zess_ui::JUMP_LABEL_STYLE)
+                        {
+                            return;
+                        }
+                        if zess_ui::SelectionStyle::parse(&span.style).is_some() {
+                            span.style = zess_ui::SELECTION_MATCH_STYLE.into();
+                        } else {
+                            span.base_style = Some(std::mem::replace(
+                                &mut span.style,
+                                zess_ui::MATCH_STYLE.into(),
+                            ));
+                        }
+                    },
+                );
+            } else if matched_line {
                 ChangedLine::Added.with_marker(None).paint_ranges(
                     &mut row.spans,
                     self.width,
                     &positions,
-                    &InlineChange::Words(&highlights.additions),
+                    &InlineChange::Words(&highlights.ranges),
                 );
             }
             if self.numbers > 0 {
@@ -247,11 +271,11 @@ impl<'a> Layout<'a> {
             if self.marker > 0 {
                 // A full final line can have a separate empty row for its EOF cell.
                 let eof = first + y + 1 == self.rows.len() && chars.end == text.rope().len_chars();
-                let mark = if highlights.deletions.range(chars.clone()).next().is_some()
-                    || (eof && highlights.deletions.contains(&chars.end))
+                let mark = if highlights.points.range(chars.clone()).next().is_some()
+                    || (eof && highlights.points.contains(&chars.end))
                 {
                     span("−", "deleted")
-                } else if added {
+                } else if matched_line {
                     ChangedLine::Added.gutter()
                 } else {
                     span(" ", "linenr")
@@ -274,7 +298,7 @@ impl<'a> Layout<'a> {
     }
 }
 
-impl ProjectEdits {
+impl ExcerptView {
     pub(in crate::workbench) fn render(
         &mut self,
         frame: &mut Frame,
@@ -289,13 +313,23 @@ impl ProjectEdits {
             return;
         }
         let layouts: Vec<_> = self
-            .files
+            .buffer
+            .documents()
             .iter()
-            .map(|file| Layout::new(file, documents, area.width, state, config))
+            .map(|file| {
+                Layout::new(
+                    file,
+                    documents,
+                    area.width,
+                    self.is_results(),
+                    state,
+                    config,
+                )
+            })
             .collect();
         let visible = self.layout(&layouts, area, documents);
         for section in visible {
-            let file = &self.files[section.file];
+            let file = &self.buffer.documents()[section.file];
             let (view, _, options) = text_view_options(state, file.pane, config);
             if let Some(header) = section.header {
                 let buffer = state
@@ -327,7 +361,7 @@ impl ProjectEdits {
                     }
                     (loading_text(config, Some(options)), "comment")
                 }
-                Source::Outdated(_) => ("Edit locations are out of date", "error"),
+                Source::Outdated(_) => ("Locations are out of date", "error"),
                 Source::Loaded(_) => {
                     if let Some(text) = documents.text_mut(file.pane.buffer_id) {
                         layouts[section.file].paint(
@@ -367,7 +401,10 @@ impl ProjectEdits {
         {
             self.reveal();
         }
-        let waiting = matches!(self.files[self.top.file].source, Source::Waiting { .. });
+        let waiting = matches!(
+            self.buffer.documents()[self.top.file].source,
+            Source::Waiting { .. }
+        );
         let mut top = self.top;
         top.row = top.row.min(sections.rows(top.file) - 1);
         let pane = self.active_document();
@@ -381,14 +418,21 @@ impl ProjectEdits {
                 row: row + 1,
             };
             let visible = sections.offset(top, cursor, area.height).is_some();
-            if self.reveal_cursor && !visible {
-                let before = if cursor < top { 0 } else { area.height - 1 };
+            let jump = text.view(pane.view_id).jump_pending();
+            if jump || (self.reveal_cursor && !visible) {
+                let before = if jump {
+                    zess_ui::jump_cursor_offset(area.height, 1, 0)
+                } else if cursor < top {
+                    0
+                } else {
+                    area.height - 1
+                };
                 top = sections.shifted(
                     cursor,
                     -isize::try_from(before).expect("terminal height fits an isize"),
                 );
             }
-            self.viewport.cursor_visible = visible || self.reveal_cursor;
+            self.viewport.cursor_visible = visible || self.reveal_cursor || jump;
             if !waiting {
                 self.reveal_cursor = false;
             }
@@ -433,17 +477,24 @@ impl ProjectEdits {
                     delta
                 };
                 let last = SectionPosition {
-                    file: self.files.len() - 1,
-                    row: viewport.heights[self.files.len() - 1],
+                    file: self.buffer.documents().len() - 1,
+                    row: viewport.heights[self.buffer.documents().len() - 1],
                 };
-                let max = sections.shifted(
+                let last_full_page = sections.shifted(
                     last,
                     -isize::try_from(area.height - 1).expect("terminal height fits an isize"),
                 );
-                self.top = sections.shifted(viewport.top, delta).min(max);
+                let limit = last_full_page.max(viewport.top);
+                self.top = sections.shifted(viewport.top, delta).min(limit);
                 viewport.top = self.top;
                 viewport.cursor_visible = false;
                 self.reveal_cursor = false;
+                let pane = self.active_document();
+                if self.ready()
+                    && let Some(text) = documents.text_for_view(pane)
+                {
+                    text.set_scroll_mode(pane.view_id, zess_ui::ScrollMode::UserControlled);
+                }
             }
             MouseKind::Press | MouseKind::DoubleClick | MouseKind::Drag => {
                 let Some(hit) = &viewport.hits[usize::from(event.row) - area.y] else {
@@ -452,7 +503,7 @@ impl ProjectEdits {
                 if sections.at_screen_row(viewport.top, area, event.row) != Some(hit.row) {
                     return Ok(true);
                 }
-                let pane = self.files[hit.row.file].pane;
+                let pane = self.buffer.documents()[hit.row.file].pane;
                 let Some(&position) = usize::from(event.column)
                     .checked_sub(hit.x)
                     .and_then(|x| hit.positions.get(x))
@@ -482,7 +533,7 @@ impl ProjectEdits {
                         .expect("the displayed source version is current");
                     let from = text.rope().char_to_line(drag.anchor);
                     let to = text.rope().char_to_line(position);
-                    if !self.files[self.active]
+                    if !self.buffer.documents()[self.active]
                         .excerpts(text)
                         .iter()
                         .any(|lines| lines.contains(&from) && lines.contains(&to))

@@ -26,9 +26,12 @@ fn receive_search_page(session: &mut Session, generation: u64) -> SearchPage {
 }
 
 #[test]
-fn search_subscription_publishes_typed_matches_and_reads_the_requested_cursor() {
+fn search_subscription_resumes_at_the_next_character_range_within_a_long_line() {
     let fixture = Fixture::new();
-    fixture.write("query.txt", &"needle\n".repeat(1001));
+    fixture.write(
+        "query.txt",
+        &format!("{}🦀Needle 界needle\r\n\r\n", "针".repeat(999)),
+    );
     let mut session = fixture.session(&[]);
     let mut input = PageInput {
         generation: 0,
@@ -52,16 +55,22 @@ fn search_subscription_publishes_typed_matches_and_reads_the_requested_cursor() 
         clone_from: None,
         source: PageSource {
             kind: "workspace-search".into(),
-            argument: json!({"pattern": "^needle$"}),
+            argument: json!({"pattern": "针|needle|^$"}),
         },
         input: input.clone(),
     });
     let first = receive_search_page(&mut session, input.generation);
     assert!(first.start.is_none());
-    assert_eq!(first.matches.len(), 1000);
+    let [line] = first.matches.as_slice() else {
+        panic!("the first thousand results share one line")
+    };
+    assert_eq!(line.ranges.len(), 1000);
+    assert_eq!(&line.ranges[998..], &[998..999, 1000..1006]);
+    assert_eq!(line.text, format!("{}…", "针".repeat(512)));
     let start = first
         .next
-        .expect("the initial page has more matching lines");
+        .expect("the first line contains more matches than one page can hold");
+    assert_eq!((start.line, start.column), (0, Some(1008)));
 
     input.generation += 1;
     let generation = input.generation;
@@ -74,13 +83,14 @@ fn search_subscription_publishes_typed_matches_and_reads_the_requested_cursor() 
     });
     let last = receive_search_page(&mut session, generation);
     assert_eq!(last.start, Some(start));
-    let [found] = last.matches.as_slice() else {
-        panic!("expected only the final matching line")
+    let [found, blank] = last.matches.as_slice() else {
+        panic!("expected the remaining match and the empty line")
     };
-    assert_eq!(
-        (&*found.path, found.line, &*found.text),
-        ("query.txt", 1000, "needle")
-    );
+    assert_eq!((&*found.path, found.line), ("query.txt", 0));
+    assert_ne!(line.id(), found.id());
+    assert_eq!(found.ranges.as_slice(), std::slice::from_ref(&(1008..1014)));
+    assert_eq!((blank.line, &*blank.text), (1, ""));
+    assert_eq!(blank.ranges.as_slice(), std::slice::from_ref(&(0..0)));
     assert!(last.next.is_none());
 }
 

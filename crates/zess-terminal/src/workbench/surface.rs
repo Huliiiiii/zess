@@ -35,7 +35,7 @@ pub(super) enum PaneSurface {
     GitSidebar,
     Page,
     ProjectDiff,
-    ProjectEdits(u64),
+    Excerpts(u64),
     PendingComparison,
     Comparison,
     Document { buffer_id: u64 },
@@ -90,7 +90,9 @@ impl Workbench {
             match &layer.content {
                 LayerContent::Manager(_) => return PaneSurface::Manager(layer.id),
                 LayerContent::GitSidebar { .. } => return PaneSurface::GitSidebar,
-                LayerContent::ProjectEdits { .. } => return PaneSurface::ProjectEdits(layer.id),
+                LayerContent::ProjectEdits { .. } | LayerContent::Results { .. } => {
+                    return PaneSurface::Excerpts(layer.id);
+                }
                 LayerContent::Page(_)
                 | LayerContent::Document { .. }
                 | LayerContent::ProjectDiff { .. } => {}
@@ -266,7 +268,7 @@ impl Workbench {
             PaneSurface::Page
             | PaneSurface::Manager(_)
             | PaneSurface::GitSidebar
-            | PaneSurface::ProjectEdits(_)
+            | PaneSurface::Excerpts(_)
             | PaneSurface::ProjectDiff
             | PaneSurface::Document { .. } => None,
         };

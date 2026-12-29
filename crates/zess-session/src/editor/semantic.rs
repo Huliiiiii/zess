@@ -356,6 +356,7 @@ impl Session {
                 !matches!(
                     scope.as_str(),
                     zess_protocol::DEFINITION_KEY_SCOPE
+                        | zess_protocol::REFERENCES_KEY_SCOPE
                         | zess_protocol::CODE_ACTION_KEY_SCOPE
                         | zess_protocol::INLAY_HINTS_KEY_SCOPE
                 )
@@ -786,6 +787,7 @@ impl Session {
             deleted: self.file_deleted(id),
             lsp: zess_protocol::LanguageServerCapabilities {
                 definition: self.language_servers.supports_definition(id),
+                references: self.language_servers.supports_references(id),
                 code_action: self.language_servers.supports_code_action(id),
                 inlay_hints: self.language_servers.supports_inlay_hints(id),
             },

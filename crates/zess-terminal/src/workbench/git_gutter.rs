@@ -165,10 +165,7 @@ impl Workbench {
         let file_for = |pane: DocumentPane| {
             if !self.git_gutter_enabled(pane)
                 || self.git_comparison_pane(pane)
-                || matches!(
-                    self.pane_surface(pane.view_id),
-                    PaneSurface::ProjectEdits(_)
-                )
+                || matches!(self.pane_surface(pane.view_id), PaneSurface::Excerpts(_))
             {
                 return None;
             }

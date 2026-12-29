@@ -5,7 +5,7 @@ use manager::Manager;
 use zess_protocol::workspace_view::{Layer, LayerContent, layout::SplitRatio};
 mod close;
 mod commands;
-mod edits;
+mod excerpts;
 mod history;
 mod jumps;
 pub(super) use jumps::{JumpLocation, JumpRestore};
@@ -24,7 +24,7 @@ pub(super) struct StackState {
     mounted: BTreeMap<u64, (u64, u64)>,
     pub(super) hidden: BTreeMap<u64, u64>,
     managers: BTreeMap<u64, Manager>,
-    pub(super) edits: BTreeMap<u64, project_edits::ProjectEdits>,
+    pub(super) excerpts: BTreeMap<u64, super::excerpts::ExcerptView>,
     registers: BTreeMap<char, Vec<LayerContent>>,
     choosing_register: bool,
     register: Option<char>,
@@ -218,8 +218,8 @@ impl Workbench {
                         *position = Some(state);
                     }
                 }
-                LayerContent::ProjectEdits { .. } => {
-                    if let Some(edits) = self.stack.edits.get(&layer.id) {
+                LayerContent::ProjectEdits { .. } | LayerContent::Results { .. } => {
+                    if let Some(edits) = self.stack.excerpts.get(&layer.id) {
                         layer.content = edits.content(&self.documents);
                     }
                 }
@@ -325,8 +325,8 @@ impl Workbench {
         saved: &WorkspaceView,
         state: &SessionSnapshot,
     ) -> Result<()> {
-        for edits in std::mem::take(&mut self.stack.edits).into_values() {
-            self.documents.remove_view(edits.active_document().view_id);
+        for edits in std::mem::take(&mut self.stack.excerpts).into_values() {
+            self.documents.remove_view(edits.view_id);
         }
         for (_, key) in std::mem::take(&mut self.stack.hidden) {
             self.documents.remove_view(key);
@@ -344,7 +344,7 @@ impl Workbench {
                 self.stack.next_id = self.stack.next_id.max(layer.id);
                 match &layer.content {
                     LayerContent::Document { buffer_id, .. } => is_document(state, *buffer_id),
-                    LayerContent::ProjectEdits { .. } => layer
+                    LayerContent::ProjectEdits { .. } | LayerContent::Results { .. } => layer
                         .content
                         .document_ids()
                         .all(|&id| is_document(state, id)),
@@ -400,7 +400,7 @@ impl Workbench {
                 }
             }
         }
-        self.restore_project_edits()
+        self.restore_excerpts()
     }
 
     fn restore_panes(
@@ -534,11 +534,11 @@ impl Workbench {
         self.unmount_documents();
         let live: BTreeSet<_> = self.stack.layers.values().flatten().map(|l| l.id).collect();
         self.stack.managers.retain(|id, _| live.contains(id));
-        self.stack.edits.retain(|id, edits| {
+        self.stack.excerpts.retain(|id, edits| {
             if live.contains(id) {
                 return true;
             }
-            self.documents.remove_view(edits.active_document().view_id);
+            self.documents.remove_view(edits.view_id);
             false
         });
         self.stack.hidden.retain(|id, key| {
@@ -580,7 +580,7 @@ impl Workbench {
 
     fn project_stacks(&mut self) -> Result<()> {
         self.restore_hidden_views()?;
-        self.restore_project_edits()?;
+        self.restore_excerpts()?;
         let mut resources = crate::pages::PageResources::default();
         let panes = self.panes.as_ref().unwrap().panes();
         let visible: BTreeSet<_> = self

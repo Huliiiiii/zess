@@ -29,7 +29,7 @@ fn start(session: &Session, edit: Value) -> PendingEdit {
         session,
         &WorkspaceSnapshot::capture(session),
         serde_json::from_value(edit).unwrap(),
-        Encoding::Utf16,
+        Encoding::UTF16,
         ServerInstance(1),
     )
     .unwrap()
@@ -271,7 +271,7 @@ fn synchronized_edit(session: &Session, changes: &Value) -> PendingEdit {
         session,
         &snapshot,
         serde_json::from_value(json!({"changes": changes})).unwrap(),
-        Encoding::Utf16,
+        Encoding::UTF16,
         server,
     )
     .unwrap()
@@ -519,7 +519,7 @@ fn later_batches_keep_the_original_revision_of_files_edited_by_another_client() 
             (Url::from_file_path(&third).unwrap().as_str()): [replace(0, 1, "one")]
         }}))
         .unwrap(),
-        Encoding::Utf16,
+        Encoding::UTF16,
         ServerInstance(1),
     )
     .unwrap();
@@ -549,7 +549,7 @@ fn later_batches_keep_the_original_revision_of_files_edited_by_another_client() 
             (Url::from_file_path(&second).unwrap().as_str()): [replace(0, 1, "X")]
         }}))
         .unwrap(),
-        Encoding::Utf16,
+        Encoding::UTF16,
         ServerInstance(1),
     )
     .unwrap();

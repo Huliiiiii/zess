@@ -3,6 +3,7 @@ mod code_actions;
 mod command_order;
 mod document_reload;
 mod page_yank;
+mod references;
 mod restart;
 mod review;
 mod theme_preview;

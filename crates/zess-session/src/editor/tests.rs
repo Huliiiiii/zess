@@ -34,6 +34,7 @@ mod prompt_lifecycle;
 mod regex_input;
 mod resource_documents;
 mod resource_reload;
+mod result_documents;
 mod review;
 mod simulation;
 mod status;

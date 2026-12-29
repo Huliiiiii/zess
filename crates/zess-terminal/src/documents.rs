@@ -1409,7 +1409,7 @@ impl Documents {
         Some(self.view(buffer, view)?.cursor())
     }
 
-    pub(super) fn definition_source(&mut self, pane: DocumentPane) -> Option<(usize, usize)> {
+    pub(super) fn language_jump_source(&mut self, pane: DocumentPane) -> Option<(usize, usize)> {
         let doc = self.copies.get_mut(&pane.buffer_id)?;
         doc.ensure_view(pane.view_id);
         doc.text.cancel_pending_command(pane.view_id);

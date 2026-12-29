@@ -173,52 +173,70 @@ impl ChangedLineStyle {
             InlineChange::Words(ranges) => (*ranges, self.word_style()),
             InlineChange::Indentation(range) => (std::slice::from_ref(range), self.word_style()),
         };
-        let Some((&first, &last)) = positions.first().zip(positions.last()) else {
-            self.paint(spans, width);
-            return;
-        };
-        let index = ranges.partition_point(|range| range.end <= first);
-        if ranges.get(index).is_none_or(|range| range.start > last) {
-            self.paint(spans, width);
-            return;
-        }
+        paint_source_ranges(spans, positions, ranges, |span, matched| {
+            self.paint_span(
+                span,
+                if matched {
+                    highlight
+                } else {
+                    self.body_style()
+                },
+            );
+        });
+        self.pad(spans, width);
+    }
+}
 
-        let mut ranges = ranges[index..].iter().peekable();
-        let mut column = 0;
-        for mut span in std::mem::take(spans) {
-            if span.style == zess_ui::WRAP_INDICATOR_STYLE {
-                column += spans_width(std::slice::from_ref(&span));
-                self.paint_span(&mut span, self.body_style());
-                spans.push(span);
+pub(crate) fn paint_source_ranges(
+    spans: &mut Vec<Span>,
+    positions: &[usize],
+    ranges: &[Range<usize>],
+    paint: impl Fn(&mut Span, bool),
+) {
+    let Some((&first, &last)) = positions.first().zip(positions.last()) else {
+        for span in spans {
+            paint(span, false);
+        }
+        return;
+    };
+    let index = ranges.partition_point(|range| range.end <= first);
+    if ranges.get(index).is_none_or(|range| range.start > last) {
+        for span in spans {
+            paint(span, false);
+        }
+        return;
+    }
+
+    let mut ranges = ranges[index..].iter().peekable();
+    let mut column = 0;
+    for mut span in std::mem::take(spans) {
+        if span.style == zess_ui::WRAP_INDICATOR_STYLE {
+            column += spans_width(std::slice::from_ref(&span));
+            paint(&mut span, false);
+            spans.push(span);
+            continue;
+        }
+        let mut previous = None;
+        for grapheme in span.text.graphemes(true) {
+            let position = positions[column];
+            column += grapheme.width();
+            while ranges.peek().is_some_and(|range| range.end <= position) {
+                ranges.next();
+            }
+            let changed = ranges.peek().is_some_and(|range| range.contains(&position));
+            if let Some(last) = spans.last_mut().filter(|_| previous == Some(changed)) {
+                last.text.push_str(grapheme);
                 continue;
             }
-            let mut previous = None;
-            for grapheme in span.text.graphemes(true) {
-                let position = positions[column];
-                column += grapheme.width();
-                while ranges.peek().is_some_and(|range| range.end <= position) {
-                    ranges.next();
-                }
-                let changed = ranges.peek().is_some_and(|range| range.contains(&position));
-                if let Some(last) = spans.last_mut().filter(|_| previous == Some(changed)) {
-                    last.text.push_str(grapheme);
-                    continue;
-                }
-                let mut part = Span {
-                    text: grapheme.into(),
-                    style: span.style.clone(),
-                    base_style: span.base_style.clone(),
-                };
-                if changed {
-                    self.paint_span(&mut part, highlight);
-                } else {
-                    self.paint_span(&mut part, self.body_style());
-                }
-                spans.push(part);
-                previous = Some(changed);
-            }
+            let mut part = Span {
+                text: grapheme.into(),
+                style: span.style.clone(),
+                base_style: span.base_style.clone(),
+            };
+            paint(&mut part, changed);
+            spans.push(part);
+            previous = Some(changed);
         }
-        self.pad(spans, width);
     }
 }
 

@@ -102,8 +102,8 @@ impl Workbench {
                         .stack_page_info(page);
                     (title, modified)
                 }
-                LayerContent::ProjectEdits { transaction, .. } => (
-                    transaction.title.clone(),
+                LayerContent::ProjectEdits { .. } | LayerContent::Results { .. } => (
+                    self.stack.excerpts[&layer.id].title().to_owned(),
                     layer
                         .content
                         .document_ids()

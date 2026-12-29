@@ -271,7 +271,8 @@ impl CommandScope {
             | CommandAction::DiscardDocument { buffer_id }
             | CommandAction::DiscardScratch { buffer_id, .. }
             | CommandAction::ReloadDocument { buffer_id, .. }
-            | CommandAction::GotoDefinition { buffer_id, .. } => CommandScope::Document(*buffer_id),
+            | CommandAction::GotoDefinition { buffer_id, .. }
+            | CommandAction::GotoReferences { buffer_id, .. } => CommandScope::Document(*buffer_id),
             CommandAction::OpenComparisonSource {
                 source_buffer_id, ..
             } => CommandScope::Document(*source_buffer_id),
@@ -935,7 +936,7 @@ impl ClientCommands {
     fn complete_operation(
         &mut self,
         operation: PendingOperation,
-        outcome: &CommandOutcome,
+        outcome: &mut CommandOutcome,
         state: &zess_protocol::SessionSnapshot,
         workbench: &mut workbench::Workbench,
         ui: &mut ClientUiState,
@@ -1006,7 +1007,23 @@ impl ClientCommands {
             }
             OperationCompletion::DocumentJump(source) => {
                 if operation.interaction == self.interaction {
-                    match workbench.complete_document_jump(source, outcome, state) {
+                    let result = if let CommandOutcome::ReferencesFound {
+                        source_buffer_id,
+                        source_version,
+                        locations,
+                    } = outcome
+                    {
+                        workbench.resolve_references(
+                            source,
+                            *source_buffer_id,
+                            *source_version,
+                            std::mem::take(locations),
+                            state,
+                        )
+                    } else {
+                        workbench.complete_document_jump(source, outcome, state)
+                    };
+                    match result {
                         Ok(changed) => ui.dirty |= changed,
                         Err(error) => ui.show_error(zess_error::ErrorReport::capture(&error)),
                     }
@@ -1023,7 +1040,7 @@ impl ClientCommands {
     fn publish_outcome(
         &mut self,
         mut operation: PendingOperation,
-        outcome: CommandOutcome,
+        mut outcome: CommandOutcome,
         state: &zess_protocol::SessionSnapshot,
         workbench: &mut workbench::Workbench,
         ui: &mut ClientUiState,
@@ -1034,7 +1051,7 @@ impl ClientCommands {
             OperationCompletion::PageCommand { source_item, .. } => source_item.take(),
             _ => None,
         };
-        self.complete_operation(operation, &outcome, state, workbench, ui, effects)?;
+        self.complete_operation(operation, &mut outcome, state, workbench, ui, effects)?;
         match outcome {
             CommandOutcome::ProjectEdited { transaction, error } => {
                 let focus = self.input_after_edit.iter().all(|event| match event {
@@ -1196,6 +1213,7 @@ impl ClientCommands {
                     | CommandOutcome::DocumentLocationOpened { .. }
                     | CommandOutcome::ReviewSourceOpened { .. }
                     | CommandOutcome::DefinitionFound { .. }
+                    | CommandOutcome::ReferencesFound { .. }
                     | CommandOutcome::ProjectEdited { .. }
                     | CommandOutcome::ProjectHistoryChanged { .. }
                     | CommandOutcome::ScratchDiscarded { .. }

@@ -55,7 +55,7 @@ pub(super) struct PageFilterEdit {
     anchors: ItemAnchors,
 }
 
-pub(super) fn filter_query(filter: &PageFilter) -> Query {
+pub(crate) fn filter_query(filter: &PageFilter) -> Query {
     Query {
         kind: match filter.kind {
             FilterKind::Plain => QueryKind::Plain,
@@ -64,6 +64,17 @@ pub(super) fn filter_query(filter: &PageFilter) -> Query {
         },
         text: filter.text.clone(),
     }
+}
+
+pub(crate) fn page_filter(query: &Query) -> Option<PageFilter> {
+    (!query.text.is_empty()).then(|| PageFilter {
+        kind: match query.kind {
+            QueryKind::Plain => FilterKind::Plain,
+            QueryKind::Glob => FilterKind::Glob,
+            QueryKind::Regex => FilterKind::Regex,
+        },
+        text: query.text.clone(),
+    })
 }
 
 impl Page {
@@ -256,14 +267,7 @@ impl FilterTarget for Pages {
         let Some(page) = self.stack.last_mut() else {
             return Ok(());
         };
-        let position = (!query.text.is_empty()).then(|| PageFilter {
-            kind: match query.kind {
-                QueryKind::Plain => FilterKind::Plain,
-                QueryKind::Glob => FilterKind::Glob,
-                QueryKind::Regex => FilterKind::Regex,
-            },
-            text: query.text.clone(),
-        });
+        let position = page_filter(query);
         if page.position.filter == position {
             return Ok(());
         }

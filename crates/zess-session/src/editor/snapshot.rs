@@ -551,7 +551,20 @@ impl Session {
                 buffer_id,
                 row,
                 column,
-            } => self.request_client_definition(*buffer_id, (*row, *column)),
+            } => self.request_client_navigation(
+                lsp::NavigationQuery::Definition,
+                *buffer_id,
+                (*row, *column),
+            ),
+            CommandAction::GotoReferences {
+                buffer_id,
+                row,
+                column,
+            } => self.request_client_navigation(
+                lsp::NavigationQuery::References,
+                *buffer_id,
+                (*row, *column),
+            ),
             CommandAction::DiscardScratch {
                 buffer_id,
                 replacement,

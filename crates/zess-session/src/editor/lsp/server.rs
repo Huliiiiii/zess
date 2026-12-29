@@ -9,40 +9,43 @@ use std::{
 use anyhow::{Context, Result, bail};
 use helix_core::{Rope, line_ending::line_end_char_index};
 use helix_lsp_types::{
-    CodeActionProviderCapability, Diagnostic, GotoDefinitionResponse, OneOf, Position,
+    CodeActionProviderCapability, Diagnostic, GotoDefinitionResponse, Location, OneOf, Position,
     PositionEncodingKind, PublishDiagnosticsParams, ServerCapabilities, TextDocumentSyncCapability,
     TextDocumentSyncKind, TextDocumentSyncSaveOptions, Url,
 };
 use serde_json::{Value, json};
 use zess_platform::{ProcessRunner, ProcessSpec};
+use zess_protocol::resource::{PositionEncoding, ReferenceLocation};
 use zess_text::TextBuffer;
 
 use super::{
-    Definition, DefinitionResult, Feature, PendingRequest, Request, Response, ServerInstance,
+    Feature, PendingRequest, Request, Response, ServerInstance,
     transport::{DocumentText, Event, Transport},
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum Encoding {
-    Utf8,
-    Utf16,
-    Utf32,
-}
+pub(super) struct Encoding(pub(super) PositionEncoding);
 
 impl Encoding {
+    pub(super) const UTF16: Self = Self(PositionEncoding::Utf16);
+
     fn negotiated(capabilities: &ServerCapabilities) -> Self {
         match &capabilities.position_encoding {
-            Some(encoding) if *encoding == PositionEncodingKind::UTF8 => Self::Utf8,
-            Some(encoding) if *encoding == PositionEncodingKind::UTF32 => Self::Utf32,
-            _ => Self::Utf16,
+            Some(encoding) if *encoding == PositionEncodingKind::UTF8 => {
+                Self(PositionEncoding::Utf8)
+            }
+            Some(encoding) if *encoding == PositionEncodingKind::UTF32 => {
+                Self(PositionEncoding::Utf32)
+            }
+            _ => Self::UTF16,
         }
     }
 
     const fn width(self, character: char) -> usize {
-        match self {
-            Self::Utf8 => character.len_utf8(),
-            Self::Utf16 => character.len_utf16(),
-            Self::Utf32 => 1,
+        match self.0 {
+            PositionEncoding::Utf8 => character.len_utf8(),
+            PositionEncoding::Utf16 => character.len_utf16(),
+            PositionEncoding::Utf32 => 1,
         }
     }
 
@@ -216,6 +219,7 @@ impl Server {
                         "general": { "positionEncodings": ["utf-8", "utf-16", "utf-32"] },
                         "textDocument": {
                             "definition": { "linkSupport": true },
+                            "references": {},
                             "publishDiagnostics": { "versionSupport": true, "dataSupport": true },
                             "codeAction": {
                                 "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [
@@ -282,6 +286,10 @@ impl Server {
         self.capabilities().is_some_and(|caps| match feature {
             Feature::GotoDefinition => matches!(
                 caps.definition_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            Feature::GotoReference => matches!(
+                caps.references_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
             Feature::CodeAction => matches!(
@@ -611,7 +619,7 @@ impl Server {
         self.transport.send(reply, None)
     }
 
-    pub(super) fn definition(value: Value, encoding: Encoding) -> Result<DefinitionResult> {
+    pub(super) fn definition(value: Value) -> Result<(PathBuf, Position)> {
         let response = serde_json::from_value::<Option<GotoDefinitionResponse>>(value)?;
         let locations = match response {
             Some(GotoDefinitionResponse::Scalar(location)) => {
@@ -627,13 +635,32 @@ impl Server {
                 .collect(),
             None => Vec::new(),
         };
-        Ok(locations.into_iter().find_map(|(uri, position)| {
-            Some(Definition {
-                path: uri.to_file_path().ok()?,
-                position,
-                encoding,
+        locations
+            .into_iter()
+            .find_map(|(uri, position)| Some((uri.to_file_path().ok()?, position)))
+            .context("No definition found")
+    }
+
+    pub(super) fn references(value: Value, encoding: Encoding) -> Result<Vec<ReferenceLocation>> {
+        let response = serde_json::from_value::<Option<Vec<Location>>>(value)?;
+        let mut locations = response
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|location| {
+                let path = location.uri.to_file_path().ok()?;
+                let range = location.range;
+                Some(ReferenceLocation {
+                    path,
+                    start: (range.start.line, range.start.character),
+                    end: (range.end.line, range.end.character),
+                    encoding: encoding.0,
+                })
             })
-        }))
+            .collect::<Vec<_>>();
+        locations
+            .sort_unstable_by(|a, b| (&a.path, a.start, a.end).cmp(&(&b.path, b.start, b.end)));
+        locations.dedup();
+        Ok(locations)
     }
 
     pub(super) fn diagnostics(&self, uri: &Url, version: u64) -> &[(Range<usize>, Diagnostic)] {
@@ -780,7 +807,7 @@ impl Server {
             let error = zess_error::SharedError::from(error);
             let encoding = self
                 .capabilities()
-                .map_or(Encoding::Utf16, Encoding::negotiated);
+                .map_or(Encoding::UTF16, Encoding::negotiated);
             if let CommandState::Executing(command) = std::mem::take(&mut self.command) {
                 responses.push(command.response(Err(error.clone().into()), encoding));
             }

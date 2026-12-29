@@ -72,22 +72,14 @@ enum Matcher {
     Regex(Regex),
 }
 
-impl Filter {
-    pub fn compile_smart_regex(pattern: &str) -> Result<Self, CompileError> {
-        let case = if pattern.chars().any(char::is_uppercase) {
-            Case::Sensitive
-        } else {
-            Case::Insensitive
-        };
-        Self::compile(
-            &Query {
-                kind: QueryKind::Regex,
-                text: pattern.into(),
-            },
-            case,
-        )
-    }
+pub fn compile_smart_regex(pattern: &str) -> Result<Regex, CompileError> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(!pattern.chars().any(char::is_uppercase))
+        .build()
+        .map_err(CompileError::Regex)
+}
 
+impl Filter {
     pub fn compile(query: &Query, case: Case) -> Result<Self, CompileError> {
         let pattern = query.text.as_str();
         if pattern.is_empty() {

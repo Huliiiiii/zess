@@ -504,6 +504,7 @@ register-buffer "dynamic"
             zess_plugin::ResourceArgument::SearchNextPage(zess_plugin::SearchCursor {
                 path: "nested files/needle.txt".into(),
                 line: 4002,
+                column: None,
             }),
             serde_json::json!({"start": {"path": "nested files/needle.txt", "line": 4002}}),
         ),

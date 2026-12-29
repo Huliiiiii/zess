@@ -9,12 +9,12 @@ use crate::filesystem::{FileOperation, Request, preview_file_text};
 use crate::jobs::Cancellation;
 use crate::query::{ComparisonFile, FileRead, IndexDocument, QueryRequest, QueryResult};
 
-struct ComparisonReader<'a> {
+struct CancellableReader<'a> {
     file: Box<dyn Read + Send>,
     cancellation: &'a Cancellation,
 }
 
-impl Read for ComparisonReader<'_> {
+impl Read for CancellableReader<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.cancellation.check().map_err(io::Error::other)?;
         self.file.read(bytes)
@@ -39,6 +39,17 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    pub(crate) fn open_cancellable<'a>(
+        &self,
+        path: &Path,
+        cancellation: &'a Cancellation,
+    ) -> io::Result<impl Read + 'a> {
+        Ok(CancellableReader {
+            file: self.filesystem.open_read(path)?,
+            cancellation,
+        })
+    }
+
     pub(crate) fn invalidate_comparisons(&self) {
         self.comparison_revision.fetch_add(1, Ordering::Release);
     }
@@ -166,10 +177,7 @@ impl Workspace {
                 "Git comparison requires a regular file in the workspace"
             );
             cancellation.check()?;
-            let reader = ComparisonReader {
-                file: self.filesystem.open_read(&target)?,
-                cancellation,
-            };
+            let reader = self.open_cancellable(&target, cancellation)?;
             Ok(ComparisonContent::read_text(reader)?)
         };
         let contents = match read() {

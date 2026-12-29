@@ -13,6 +13,7 @@ mod cache;
 mod documents;
 mod patches;
 mod project_symbols;
+mod results;
 mod symbol_navigation;
 
 const fn page_query(kind: FilterKind, text: String) -> Query {
@@ -271,6 +272,7 @@ pub(super) struct Subscriptions {
     active: BTreeMap<u64, Subscription>,
     inactive: BTreeMap<PageId, Subscription>,
     project_symbols: BTreeMap<u64, zess_services::ProjectSymbolTask>,
+    results: BTreeMap<u64, results::Results>,
     modified_buffers: HashSet<BufferId>,
     pub(super) fullscreen_documents: HashSet<BufferId>,
     pub(super) comparison_documents: HashSet<BufferId>,
@@ -530,7 +532,16 @@ impl Session {
         retained_document: impl Fn(BufferId) -> bool,
     ) {
         self.client_state.stack_documents.clear();
+        if let Some(workspace) = workspace {
+            self.client_state.stack_documents.extend(
+                workspace
+                    .stack_documents()
+                    .filter(|id| self.result_documents.contains_key(id)),
+            );
+        }
         self.client_state.resources.project_symbols.clear();
+        self.client_state.resources.results.clear();
+        self.release_unused_result_documents();
         let ids = self
             .client_state
             .resources
@@ -1448,6 +1459,17 @@ impl Session {
 
     pub(crate) fn handle_resource(&mut self, request: ResourceRequest) {
         let (id, generation, result) = match request {
+            ResourceRequest::ResolveResults {
+                request_id,
+                locations,
+            } => {
+                self.resolve_results(request_id, locations);
+                return;
+            }
+            ResourceRequest::ReleaseResults { request_id } => {
+                self.release_results(request_id);
+                return;
+            }
             ResourceRequest::GitWorktree { subscription_id } => {
                 if let Some(page) = self.client_state.resources.active.get(&subscription_id)
                     && let Some(snapshot) = self.services.borrow().git_worktree()
@@ -1495,6 +1517,7 @@ impl Session {
             }
             ResourceRequest::StackDocuments { buffers } => {
                 self.client_state.stack_documents = buffers.into_iter().collect();
+                self.release_unused_result_documents();
                 return;
             }
             ResourceRequest::CacheInterest { entries } => {
@@ -1587,6 +1610,7 @@ impl Session {
     }
 
     pub(super) fn tick_resources(&mut self, filesystem_changed: bool, review_changed: bool) {
+        self.poll_results();
         self.poll_project_symbols();
         self.poll_symbol_validations();
         self.client_state.resources.cache.poll();

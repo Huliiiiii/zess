@@ -30,6 +30,10 @@ impl<D> MultiBuffer<D> {
         &self.documents
     }
 
+    pub fn documents_mut(&mut self) -> &mut [D] {
+        &mut self.documents
+    }
+
     pub fn resolve(&self, position: MultiBufferPosition) -> Option<&D> {
         self.documents.get(position.document)
     }

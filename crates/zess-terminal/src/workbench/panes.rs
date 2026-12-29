@@ -165,8 +165,8 @@ impl Workbench {
         }
         if let Some(manager) = manager {
             self.split_manager(target.view_id, manager);
-        } else if let PaneSurface::ProjectEdits(id) = self.pane_surface(source.view_id) {
-            self.split_project_edits(id, target.view_id);
+        } else if let PaneSurface::Excerpts(id) = self.pane_surface(source.view_id) {
+            self.split_excerpts(id, target.view_id);
         } else if git_layer {
             self.split_git_layer(source.view_id, target.view_id);
         }
@@ -315,12 +315,12 @@ impl Workbench {
                 manager.mouse(&local, layers, scroll_lines);
             }
             PageMouseHit::Handled
-        } else if let PaneSurface::ProjectEdits(id) = surface {
+        } else if let PaneSurface::Excerpts(id) = surface {
             if state.editor_options.mouse {
                 self.stack
-                    .edits
+                    .excerpts
                     .get_mut(&id)
-                    .context("project edits are no longer available")?
+                    .context("excerpts are no longer available")?
                     .mouse(event, scroll_lines, &mut self.documents)?;
             }
             PageMouseHit::Handled

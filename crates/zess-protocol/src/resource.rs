@@ -209,9 +209,18 @@ impl ResourceEvent {
     }
 }
 
+pub use zess_plugin::{PositionEncoding, ReferenceLocation, ResultCursor, ResultLocations};
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResourceRequest {
+    ResolveResults {
+        request_id: u64,
+        locations: ResultLocations,
+    },
+    ReleaseResults {
+        request_id: u64,
+    },
     GitWorktree {
         subscription_id: u64,
     },
@@ -386,6 +395,11 @@ pub enum GitComparisonOutcome {
 pub enum ResourceUpdateKind {
     #[default]
     Page,
+    ResultDocuments {
+        request_id: u64,
+        outcome: Result<Vec<crate::DocumentRanges>, String>,
+        next: Option<ResultCursor>,
+    },
     SourceNavigation,
     GitComparison(GitComparisonOutcome),
     SubscriptionRejected,

@@ -15,8 +15,8 @@ use zess_plugin::{
 #[cfg(test)]
 use zess_protocol::resource::PageFilter;
 use zess_protocol::{
-    BufferKind, ClientActionKind, CommandAction, CommandOutcome, CommandTarget, SessionSnapshot,
-    ViewSelection, ViewSnapshot,
+    BufferKind, ClientActionKind, CommandAction, CommandOutcome, CommandTarget,
+    LanguageServerCapabilities, SessionSnapshot, ViewSelection, ViewSnapshot,
     bindings::BindingCommand,
     document::DocumentEvent,
     resource::{
@@ -48,18 +48,21 @@ mod code_actions;
 mod events;
 mod git;
 
+mod excerpt_motion;
 mod git_gutter;
 pub(super) mod host;
 mod layer;
 use layer::Draft;
+mod excerpts;
 mod panes;
 mod presentation;
-mod project_edits;
 mod quote;
+mod result_loading;
 mod review;
 mod stack;
 use stack::{JumpLocation, JumpRestore};
 mod surface;
+mod workspace_search;
 use presentation::DocumentHits;
 pub(crate) use presentation::text_view_options;
 use surface::{Fullscreen, PaneSurface, WriteOrQuit};
@@ -129,11 +132,13 @@ enum PromptTarget {
         menu: zess_protocol::CodeActionMenuId,
     },
     Text(TextTarget, TextPromptKind, Option<JumpLocation>),
+    ExcerptSearch(TextPromptKind, Option<JumpLocation>),
     Filter {
         page: (PageId, Option<u64>),
         git_origin: Option<git::GitFilterSelection>,
     },
     WorkspaceSearch,
+    SearchFilter(Box<workspace_search::FilterEdit>),
     Page {
         purpose: String,
         confirmation: Option<(u64, String)>,
@@ -208,6 +213,7 @@ pub(super) struct Workbench {
     panes: Option<DocumentPanes>,
     pane_zoomed: bool,
     stack: stack::StackState,
+    searches: workspace_search::SearchCache,
     hits: DocumentHits,
     pub(crate) statuslines: crate::statusline::Statuslines,
     width: u16,
@@ -221,6 +227,7 @@ pub(super) struct Workbench {
     fullscreen: Option<Fullscreen>,
     initial_lines: BTreeMap<(u64, u64), usize>,
     document_jump: Option<DocumentJump>,
+    result_loading: result_loading::ResultLoading,
     prompt: Option<PromptTarget>,
     clipboard: Option<(TextTarget, ClipboardRead, Option<JumpLocation>)>,
     draft: Option<Draft>,
@@ -251,28 +258,6 @@ fn is_workspace_document(state: &SessionSnapshot, buffer: u64) -> bool {
         || state.client_actions.iter().any(|action| {
             matches!(action.kind, ClientActionKind::Open { buffer_id } if buffer_id == buffer)
         })
-}
-
-#[derive(Default)]
-struct LanguageCommands {
-    definition: bool,
-    code_action: bool,
-    inlay_hints: bool,
-}
-
-impl LanguageCommands {
-    fn key_scopes(&self) -> impl Iterator<Item = &'static str> {
-        [
-            self.definition
-                .then_some(zess_protocol::DEFINITION_KEY_SCOPE),
-            self.code_action
-                .then_some(zess_protocol::CODE_ACTION_KEY_SCOPE),
-            self.inlay_hints
-                .then_some(zess_protocol::INLAY_HINTS_KEY_SCOPE),
-        ]
-        .into_iter()
-        .flatten()
-    }
 }
 
 fn position(view: &ViewSnapshot) -> Option<DocumentViewState> {
@@ -352,7 +337,7 @@ impl Workbench {
         match self.active_surface() {
             PaneSurface::Fullscreen(pane) => Some(pane),
             PaneSurface::Page => None,
-            PaneSurface::ProjectEdits(id) => self.project_edits_document(id),
+            PaneSurface::Excerpts(id) => self.excerpt_document(id),
             PaneSurface::ProjectDiff => self.git_project_document(self.active_pane()?),
             PaneSurface::Document { .. }
             | PaneSurface::Comparison
@@ -366,25 +351,30 @@ impl Workbench {
         }
     }
 
-    fn language_commands(&self, pane: DocumentPane, state: &SessionSnapshot) -> LanguageCommands {
+    fn language_commands(
+        &self,
+        pane: DocumentPane,
+        state: &SessionSnapshot,
+    ) -> LanguageServerCapabilities {
         let Some(buffer) = state
             .buffers
             .iter()
             .find(|buffer| buffer.id == pane.buffer_id)
         else {
-            return LanguageCommands::default();
+            return LanguageServerCapabilities::default();
         };
         let editable = match self.active_surface() {
             PaneSurface::Document { buffer_id } => buffer_id == pane.buffer_id,
-            PaneSurface::ProjectEdits(id) => self.project_edits_document(id) == Some(pane),
+            PaneSurface::Excerpts(id) => self.excerpt_document(id) == Some(pane),
             _ => false,
         } && self
             .documents
             .text(pane.buffer_id)
             .is_some_and(|text| !text.readonly());
 
-        LanguageCommands {
+        LanguageServerCapabilities {
             definition: self.workspace_available() && buffer.lsp.definition,
+            references: self.workspace_available() && buffer.lsp.references,
             code_action: editable && buffer.lsp.code_action,
             inlay_hints: editable
                 && matches!(self.active_surface(), PaneSurface::Document { .. })
@@ -575,8 +565,8 @@ impl Workbench {
                 if self.active_git_project() {
                     scopes.extend([scope_id("multi-buffer"), scope_id("git-project-diff")]);
                 }
-            } else if matches!(self.active_surface(), PaneSurface::ProjectEdits(_)) {
-                scopes.extend([scope_id("multi-buffer"), scope_id("project-edits")]);
+            } else if let PaneSurface::Excerpts(id) = self.active_surface() {
+                scopes.extend(self.stack.excerpts[&id].key_scopes().map(scope_id));
             } else if self.git_gutter_is_ready(pane, state) {
                 scopes.push(scope_id("git-gutter"));
             }
@@ -588,17 +578,12 @@ impl Workbench {
                 Some(pane),
             );
         }
-        if state.prompt.is_none() && matches!(self.active_surface(), PaneSurface::ProjectEdits(_)) {
-            return (
-                vec![
-                    scope_id("global"),
-                    scope_id("text"),
-                    scope_id("multi-buffer"),
-                    scope_id("project-edits"),
-                ],
-                ModeId::NORMAL,
-                None,
-            );
+        if state.prompt.is_none()
+            && let PaneSurface::Excerpts(id) = self.active_surface()
+        {
+            let mut scopes = vec![scope_id("global"), scope_id("text")];
+            scopes.extend(self.stack.excerpts[&id].key_scopes().map(scope_id));
+            return (scopes, ModeId::NORMAL, None);
         }
         if state.prompt.is_none() && self.active_git_comparison() {
             let mut scopes = vec![
@@ -641,8 +626,25 @@ impl Workbench {
             && let Some(index) = scopes.iter().position(|scope| *scope == scope_id("text"))
         {
             let commands = self.language_commands(pane, state);
+            let language_scopes = [
+                commands
+                    .definition
+                    .then_some(zess_protocol::DEFINITION_KEY_SCOPE),
+                commands
+                    .references
+                    .then_some(zess_protocol::REFERENCES_KEY_SCOPE),
+                commands
+                    .code_action
+                    .then_some(zess_protocol::CODE_ACTION_KEY_SCOPE),
+                commands
+                    .inlay_hints
+                    .then_some(zess_protocol::INLAY_HINTS_KEY_SCOPE),
+            ];
             let after_text = index + 1;
-            scopes.splice(after_text..after_text, commands.key_scopes().map(scope_id));
+            scopes.splice(
+                after_text..after_text,
+                language_scopes.into_iter().flatten().map(scope_id),
+            );
         }
         let can_change_layout = (scopes.contains(&scope_id("git-sidebar"))
             && self.git_project_visible())
@@ -812,6 +814,10 @@ impl Workbench {
     }
 
     fn close_filter_prompt(&mut self) {
+        if matches!(self.prompt, Some(PromptTarget::SearchFilter(_))) {
+            self.notify_search_filter(PromptEvent::Cancel);
+            return;
+        }
         let Some(PromptTarget::Filter {
             page: (page_id, _),
             ref mut git_origin,
@@ -841,6 +847,11 @@ impl Workbench {
     }
 
     fn reconcile_filter_prompt(&mut self) {
+        if let Some(PromptTarget::SearchFilter(edit)) = &self.prompt
+            && self.active_search_layer() != Some(edit.layer)
+        {
+            self.close_filter_prompt();
+        }
         if let Some(PromptTarget::Filter { page, .. }) = self.prompt
             && self.focused_filter_list() != Some(page)
         {
@@ -877,6 +888,8 @@ impl Workbench {
     }
 
     pub(super) fn synchronize(&mut self, state: &SessionSnapshot) -> Vec<Effect> {
+        self.searches
+            .retain(|(layer, _), _| self.stack.excerpts.contains_key(layer));
         self.pages.set_workspace(state.workspace_root.clone());
         if let Some(git) = &mut self.git {
             git.pages.set_workspace(state.workspace_root.clone());
@@ -986,6 +999,8 @@ impl Workbench {
 
     pub(super) fn restore(&mut self, saved: &WorkspaceView, state: &SessionSnapshot) -> Result<()> {
         self.pane_zoomed = false;
+        self.searches.clear();
+        self.cancel_search_resolution();
         self.pages = self.pages.sibling();
         self.pages.restore_page_watermarks(&saved.page_watermarks);
         self.pages.take_requests();
@@ -1215,6 +1230,15 @@ impl Workbench {
         }
     }
 
+    fn jump_source_is_current(&self, source: &JumpSource) -> bool {
+        self.workspace_available()
+            && self.active_pane() == Some(source.pane)
+            && source
+                .origin
+                .as_ref()
+                .is_none_or(|origin| self.jump_origin_is_current(origin))
+    }
+
     fn apply_document_jump(&mut self, state: &SessionSnapshot) -> Result<()> {
         let Some(jump) = self.document_jump.take() else {
             return Ok(());
@@ -1225,10 +1249,7 @@ impl Workbench {
             destination,
             version,
         } = jump;
-        if !self.workspace_available()
-            || self.active_pane() != Some(source.pane)
-            || !is_document(state, buffer_id)
-        {
+        if !self.jump_source_is_current(source) || !is_document(state, buffer_id) {
             return Ok(());
         }
         match self.documents.synchronized_version(buffer_id) {
@@ -1251,13 +1272,6 @@ impl Workbench {
             }
         }
         let view = source.pane.view_id;
-        if source
-            .origin
-            .as_ref()
-            .is_some_and(|origin| !self.jump_origin_is_current(origin))
-        {
-            return Ok(());
-        }
         let selection = match destination {
             JumpDestination::Position(_) => None,
             JumpDestination::Review {
@@ -1315,7 +1329,7 @@ impl Workbench {
     }
 
     fn start_document_jump(&mut self, jump: DocumentJump, state: &SessionSnapshot) -> Result<()> {
-        if !self.workspace_available() || self.active_pane() != Some(jump.source.pane) {
+        if !self.jump_source_is_current(&jump.source) {
             return Ok(());
         }
         if !is_document(state, jump.buffer_id) {
@@ -1327,6 +1341,20 @@ impl Workbench {
         self.documents.open(jump.buffer_id);
         self.document_jump = Some(jump);
         self.apply_document_jump(state)
+    }
+
+    fn language_jump_source_is_current(
+        &self,
+        source: &JumpSource,
+        buffer_id: u64,
+        version: u64,
+        state: &SessionSnapshot,
+    ) -> bool {
+        self.jump_source_is_current(source)
+            && self
+                .active_document(state)
+                .is_some_and(|pane| pane.buffer_id == buffer_id)
+            && self.documents.synchronized_version(buffer_id) == Some(version)
     }
 
     pub(super) fn complete_document_jump(
@@ -1367,11 +1395,12 @@ impl Workbench {
                 buffer_id,
                 position,
                 version,
-            } if self
-                .active_document(state)
-                .is_some_and(|pane| pane.buffer_id == source_buffer_id)
-                && self.documents.synchronized_version(source_buffer_id)
-                    == Some(source_version) =>
+            } if self.language_jump_source_is_current(
+                &source,
+                source_buffer_id,
+                source_version,
+                state,
+            ) =>
             {
                 (buffer_id, Some(position), version)
             }
@@ -1383,6 +1412,7 @@ impl Workbench {
 
     pub(super) fn cancel_document_jump(&mut self) {
         self.document_jump = None;
+        self.result_loading.cancel_references();
         self.cancel_jump_replay();
     }
 
@@ -1455,6 +1485,7 @@ impl Workbench {
 
     pub(super) fn reconnect(&mut self) {
         self.cancel_document_jump();
+        self.cancel_search_resolution();
         self.close_code_actions();
         self.documents.reconnect();
         self.pages.clear_cache();
@@ -1634,7 +1665,7 @@ impl Workbench {
         self.prune_saved_git_worktree_comparisons(state);
         effects.extend(self.restore_loaded_views());
         self.restore_initial_lines()?;
-        self.sync_project_edits()?;
+        self.sync_excerpts()?;
         self.activate_git_project();
         self.finish_git_project_symbol(&mut effects);
         if let Err(error) = self.apply_document_jump(state) {
@@ -1758,13 +1789,13 @@ impl Workbench {
             && let TextTarget::Document(pane) = target
         {
             self.keep_edited_document(pane);
-            if let Err(error) = self.sync_project_edits() {
+            if let Err(error) = self.sync_excerpts() {
                 effects.push(Effect::Error(zess_error::ErrorReport::capture(&error)));
             }
         }
         if let TextTarget::Document(document) = target
-            && let PaneSurface::ProjectEdits(id) = self.active_surface()
-            && let Some(edits) = self.stack.edits.get_mut(&id)
+            && let PaneSurface::Excerpts(id) = self.active_surface()
+            && let Some(edits) = self.stack.excerpts.get_mut(&id)
             && edits.active_document() == document
         {
             edits.reveal();
@@ -1922,15 +1953,22 @@ impl Workbench {
             PromptTarget::Text(target, kind, _) => {
                 return self.notify_text_prompt(target, kind, event, state, effects);
             }
+            PromptTarget::ExcerptSearch(kind, _) => {
+                return self.notify_excerpt_search(kind, event, state, effects);
+            }
             PromptTarget::Filter { page, .. } => return self.notify_filter_prompt(event, page),
+            PromptTarget::SearchFilter(_) => return self.notify_search_filter(event),
             PromptTarget::WorkspaceSearch => {
                 let text = self.editor.prompt_text().to_owned();
                 if matches!(event, PromptEvent::Submit) && !text.is_empty() {
-                    if let Err(error) = zess_filter::Filter::compile_smart_regex(&text) {
+                    if let Err(error) = zess_filter::compile_smart_regex(&text) {
                         self.editor.set_prompt_error(error.to_string());
                         return;
                     }
-                    self.pages.open("workspace-search", json!({"pattern":text}));
+                    if let Err(error) = self.start_workspace_search(text) {
+                        self.editor.set_prompt_error(error.to_string());
+                        return;
+                    }
                 }
             }
             PromptTarget::Page {
@@ -2518,6 +2556,19 @@ impl Workbench {
         update: ResourceUpdate,
         state: &SessionSnapshot,
     ) -> Result<Vec<Effect>> {
+        if let ResourceUpdateKind::ResultDocuments {
+            request_id,
+            outcome,
+            next,
+        } = update.kind
+        {
+            return Ok(
+                match self.results_resolved(request_id, outcome, next, state) {
+                    Ok(()) => Vec::new(),
+                    Err(error) => vec![Effect::Notice(error.to_string())],
+                },
+            );
+        }
         let previous = self.git_filter_selection();
         let effects = self.apply_resource_update(update, state)?;
         self.follow_git_filter(previous);
@@ -2671,6 +2722,9 @@ impl Workbench {
         if self.layer_command(name, effects)? {
             return Ok(());
         }
+        if self.search_command(name, state, effects)? {
+            return Ok(());
+        }
         if name == "data.filter"
             && let Some(page) = self.focused_filter_list()
         {
@@ -2685,7 +2739,7 @@ impl Workbench {
         if name == "data.filter" && (self.pages.scope().is_some() || self.git_sidebar_focused()) {
             anyhow::bail!("the focused view does not support filtering items");
         }
-        if self.project_edits_command(name, state, effects)? {
+        if self.excerpt_motion(name, state)? || self.excerpt_command(name, state, effects)? {
             return Ok(());
         }
         if self.git_native_command(name, state, effects)? {
@@ -2700,6 +2754,7 @@ impl Workbench {
         }
         if name == "workspace.search.open" {
             self.require_workspace()?;
+            self.cancel_search_resolution();
             self.close_filter_prompt();
             self.prompt = Some(PromptTarget::WorkspaceSearch);
             self.editor.open_prompt(
@@ -2801,24 +2856,42 @@ impl Workbench {
                     self.toggle_inlay_hints(pane, state);
                 }
             }
-            zess_protocol::GOTO_DEFINITION_COMMAND => {
+            zess_protocol::GOTO_DEFINITION_COMMAND | zess_protocol::GOTO_REFERENCES_COMMAND => {
                 self.require_workspace()?;
-                let pane = doc.context("definitions require an editable file buffer")?;
-                ensure!(
-                    self.language_commands(pane, state).definition,
-                    "no language server supports definitions for this document"
-                );
+                let pane = doc.context("an editable file buffer is required")?;
+                let commands = self.language_commands(pane, state);
+                let references = name == zess_protocol::GOTO_REFERENCES_COMMAND;
+                if references {
+                    ensure!(
+                        commands.references,
+                        "no language server supports references for this document"
+                    );
+                } else {
+                    ensure!(
+                        commands.definition,
+                        "no language server supports definitions for this document"
+                    );
+                }
                 let (row, column) = self
                     .documents
-                    .definition_source(pane)
+                    .language_jump_source(pane)
                     .context("document has not loaded")?;
-                effects.push(Effect::DocumentJump {
-                    source: self.jump_source(self.active_pane().context("no active pane")?),
-                    action: CommandAction::GotoDefinition {
+                let action = if references {
+                    CommandAction::GotoReferences {
                         buffer_id: pane.buffer_id,
                         row,
                         column,
-                    },
+                    }
+                } else {
+                    CommandAction::GotoDefinition {
+                        buffer_id: pane.buffer_id,
+                        row,
+                        column,
+                    }
+                };
+                effects.push(Effect::DocumentJump {
+                    source: self.jump_source(self.active_pane().context("no active pane")?),
+                    action,
                 });
             }
             "open" | "new"
