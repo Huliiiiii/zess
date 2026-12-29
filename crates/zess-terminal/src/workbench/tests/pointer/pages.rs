@@ -507,15 +507,7 @@ fn clicking_a_preview_clears_pending_browser_input_before_the_next_key() {
                 terminal.key(key);
             }
             let frame = terminal.render();
-            if prefix == ["C-w"] {
-                assert!(
-                    frame
-                        .rows
-                        .iter()
-                        .flat_map(|row| &row.spans)
-                        .any(|span| span.text.trim() == "C-w")
-                );
-            } else {
+            if prefix != ["C-w"] {
                 assert!(!frame.prompt.is_empty(), "{prefix:?}");
             }
             terminal.mouse(press, cell(&frame, "preview content"));

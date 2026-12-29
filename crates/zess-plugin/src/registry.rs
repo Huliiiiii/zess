@@ -73,6 +73,7 @@ pub struct Registry<H> {
     pub statuslines: BTreeMap<String, H>,
     view_options: BTreeMap<BufferKindId, Map<String, Value>>,
     pub editor_options: EditorOptions,
+    pub which_key: crate::WhichKeyOptions,
     pub on_client_exit: crate::OnClientExit,
     pub keymap: Keymap,
     modes: Vec<ModeRegistration>,
@@ -100,6 +101,7 @@ impl<H> Registry<H> {
             statuslines: BTreeMap::new(),
             view_options: BTreeMap::new(),
             editor_options: EditorOptions::default(),
+            which_key: crate::WhichKeyOptions::default(),
             on_client_exit: crate::OnClientExit::default(),
             modes: Vec::new(),
         }
@@ -251,6 +253,7 @@ impl<H> Registry<H> {
             .collect();
         BindingCatalog {
             commands: self.catalog.clone(),
+            which_key: self.which_key,
             status: crate::StatusConfig::default(),
             themes: BTreeMap::new(),
             implementations,
@@ -414,6 +417,9 @@ impl<H> Registry<H> {
             return Err(anyhow!("view options must be an object"));
         }
         match kind {
+            Some("help") => {
+                crate::command_menu::HelpOptions::parse(options)?;
+            }
             Some("diff") => {
                 if let Some(value) = options.get("filler-char") {
                     let ch = value.as_str().and_then(|text| text.parse::<char>().ok());

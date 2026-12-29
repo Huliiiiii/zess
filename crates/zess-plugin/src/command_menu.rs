@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, Mutex};
 
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
@@ -511,14 +511,55 @@ impl CommandGrid {
     }
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct HelpOptions {
+    key_groups: BTreeMap<String, String>,
+}
+
+impl HelpOptions {
+    pub fn parse(options: &serde_json::Value) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        use serde::Deserialize;
+
+        Self::deserialize(options).context("invalid help options")
+    }
+
+    pub fn hint_entries(
+        &self,
+        catalog: &crate::BindingCatalog,
+        bindings: Vec<ResolvedBinding<'_>>,
+        context: CommandContext<'_>,
+        prefix: &[String],
+    ) -> Vec<(String, String)> {
+        let labels = if catalog.which_key.expand_groups {
+            None
+        } else {
+            Some(&self.key_groups)
+        };
+        binding_rows(&catalog.commands, bindings, context, prefix, labels)
+    }
+}
+
 pub fn binding_entries(
     commands: &CommandCatalog,
     bindings: Vec<ResolvedBinding<'_>>,
     context: CommandContext<'_>,
     prefix: &[String],
 ) -> Vec<(String, String)> {
+    binding_rows(commands, bindings, context, prefix, None)
+}
+
+fn binding_rows(
+    commands: &CommandCatalog,
+    bindings: Vec<ResolvedBinding<'_>>,
+    context: CommandContext<'_>,
+    prefix: &[String],
+    key_groups: Option<&BTreeMap<String, String>>,
+) -> Vec<(String, String)> {
     let mut entries = Vec::<(String, String)>::new();
     let mut groups = BTreeMap::<_, usize>::new();
+    let mut prefixes = BTreeSet::new();
     for binding in bindings {
         if !binding.keys.starts_with(prefix) {
             continue;
@@ -527,8 +568,18 @@ pub fn binding_entries(
         if command.is_some_and(|command| !command.available_in(context)) {
             continue;
         }
-        let identity = command.map_or(binding.command, |command| command.id.as_str());
         let key = &binding.keys[prefix.len()..];
+        if let Some(labels) = key_groups
+            && let [next, _, ..] = key
+        {
+            if prefixes.insert(next) {
+                let sequence = binding.keys[..=prefix.len()].join(" ");
+                let label = labels.get(&sequence).map_or("More keys", String::as_str);
+                entries.push((next.clone(), label.to_owned()));
+            }
+            continue;
+        }
+        let identity = command.map_or(binding.command, |command| command.id.as_str());
         let group = (binding.scope, identity, binding.argument);
         if let Some(index) = groups.get(&group).copied() {
             let (keys, _) = &mut entries[index];

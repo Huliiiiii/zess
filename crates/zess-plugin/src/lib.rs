@@ -13,7 +13,9 @@ mod keymap;
 pub use keymap::{KeyResolution, KeySequence, KeyState, Keymap, ResolvedBinding};
 
 mod bindings;
-pub use bindings::{BindingCatalog, BindingCommand, FILTER_LIST_KEY_SCOPE, ITEM_FILTER_MODE};
+pub use bindings::{
+    BindingCatalog, BindingCommand, FILTER_LIST_KEY_SCOPE, ITEM_FILTER_MODE, WhichKeyOptions,
+};
 
 mod confirmation;
 pub use confirmation::{CONFIRMATION_KEY_SCOPE, ConfirmationAction, ConfirmationKeys};

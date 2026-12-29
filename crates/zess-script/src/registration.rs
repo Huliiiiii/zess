@@ -519,7 +519,33 @@ struct ScriptKeySequence(KeySequence);
 
 impl steel::rvals::Custom for ScriptKeySequence {}
 
+type BindingDeclaration = ((SteelVal, SteelVal), Vec<(String, bool)>);
+
 fn register_keymap(engine: &mut Engine, id: usize) {
+    engine.register_fn(
+        "%configure-which-key",
+        move |fields: Vec<(String, bool)>| -> steel::rvals::Result<()> {
+            let registry = configuration_registry(id)?;
+            let mut registry = registry.borrow_mut();
+            let mut options = registry.plugins.which_key;
+            for (name, value) in fields {
+                match name.as_str() {
+                    "enabled" => options.enabled = value,
+                    "expand-groups" => options.expand_groups = value,
+                    _ => {
+                        return Err(SteelErr::new(
+                            ErrorKind::TypeMismatch,
+                            format!("unknown which-key option {name}"),
+                        ));
+                    }
+                }
+            }
+            registry.plugins.which_key = options;
+            registry.status_revision += 1;
+            Ok(())
+        },
+    );
+
     engine.register_fn(
         "%with-ctrl-alias",
         |prefix: SteelVal, key: SteelVal| -> steel::rvals::Result<ScriptKeySequence> {
@@ -545,12 +571,21 @@ fn register_keymap(engine: &mut Engine, id: usize) {
         "%configure-keys",
         move |scope: String,
               mode: String,
-              entries: Vec<(SteelVal, SteelVal)>|
+              entries: Vec<BindingDeclaration>|
               -> steel::rvals::Result<()> {
             let bindings = entries
                 .iter()
-                .map(|(keys, command)| {
-                    let keys = key_sequence(keys.clone())?;
+                .map(|((keys, command), options)| {
+                    let keys = options.iter().try_fold(
+                        key_sequence(keys.clone())?,
+                        |sequence, (name, value)| match name.as_str() {
+                            "hide-in-which-key" => Ok(sequence.hide_in_which_key(*value)),
+                            _ => Err(SteelErr::new(
+                                ErrorKind::TypeMismatch,
+                                format!("unknown binding option {name}"),
+                            )),
+                        },
+                    )?;
                     let (command, argument) = match command {
                         SteelVal::BoolV(false) => (None, None),
                         SteelVal::ListV(_) => {

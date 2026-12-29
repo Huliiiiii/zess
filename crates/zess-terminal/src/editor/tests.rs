@@ -560,9 +560,66 @@ fn a_ctrl_prefix_requires_the_declared_following_keys() {
 }
 
 #[test]
-fn key_hints_identify_the_script_that_receives_a_completed_chord() {
+fn key_hints_show_each_group_once_until_its_prefix_is_entered() {
+    let mut registry = commands();
+    registry.keymap.map_sequence(
+        "text",
+        "normal",
+        zess_plugin::KeySequence::from(vec!["space".into(), "h".into(), "a".into()])
+            .hide_in_which_key(true),
+        Some("custom.align".into()),
+        None,
+    );
+    for key in ["a", "g"] {
+        registry.keymap.map(
+            "text",
+            "normal",
+            vec!["space".into(), "g".into(), key.into()],
+            Some(format!("git.{key}")),
+        );
+    }
+    let mut catalog = registry.binding_catalog();
+    catalog.status.view_options.insert(
+        "help".into(),
+        serde_json::json!({"key-groups": {"space g": "Git"}}),
+    );
     let mut editor = ClientEditor::default();
-    editor.set_catalog(commands().binding_catalog(), editor.identities.clone());
+    let hints = |editor: &ClientEditor| {
+        frame(editor)
+            .rows
+            .into_iter()
+            .flat_map(|row| row.spans)
+            .filter(|span| span.style == "popup")
+            .map(|span| span.text.trim().to_owned())
+            .collect::<Vec<_>>()
+    };
+    editor.set_catalog(catalog.clone(), editor.identities.clone());
+    send(&mut editor, " ");
+    assert_eq!(hints(&editor), ["a  Align selected lines", "g  Git"]);
+    send(&mut editor, "g");
+    assert_eq!(hints(&editor), ["a  git.a", "g  git.g"]);
+
+    catalog.which_key.expand_groups = true;
+    editor.set_catalog(catalog, editor.identities.clone());
+    send(&mut editor, " ");
+    assert_eq!(
+        hints(&editor),
+        ["a    Align selected lines", "g a  git.a", "g g  git.g"]
+    );
+    send(&mut editor, "h");
+    assert!(hints(&editor).is_empty());
+    let ClientInput::Command(command) = send(&mut editor, "a") else {
+        panic!("the hidden binding must still run")
+    };
+    assert_eq!(command.name, "custom.align");
+}
+
+#[test]
+fn a_chord_runs_without_opening_a_menu_when_key_hints_are_off() {
+    let mut editor = ClientEditor::default();
+    let mut catalog = commands().binding_catalog();
+    catalog.which_key.enabled = false;
+    editor.set_catalog(catalog, editor.identities.clone());
     assert!(matches!(send(&mut editor, " "), ClientInput::Consumed));
     let frame = frame(&editor);
     assert!(frame.prompt.is_empty());
@@ -570,15 +627,7 @@ fn key_hints_identify_the_script_that_receives_a_completed_chord() {
         frame
             .rows
             .iter()
-            .flat_map(|row| &row.spans)
-            .any(|span| span.text.trim() == "space")
-    );
-    assert!(
-        frame
-            .rows
-            .iter()
-            .flat_map(|row| &row.spans)
-            .any(|span| span.text.contains("Align selected lines"))
+            .all(|row| row.spans.len() == 1 && row.spans[0].text == "document")
     );
     let ClientInput::Command(CommandInvocation { name, argument }) = send(&mut editor, "a") else {
         panic!("no command")

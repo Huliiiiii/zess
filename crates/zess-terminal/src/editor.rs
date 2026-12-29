@@ -8,7 +8,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Query, QueryKind};
 use zess_plugin::command_menu::{
-    CommandGrid, Completion, CompletionDirection, binding_entries, command_prompt_selection,
+    CommandGrid, Completion, CompletionDirection, HelpOptions, command_prompt_selection,
     complete_command, render_key_hints,
 };
 use zess_plugin::{
@@ -397,6 +397,7 @@ struct Bindings {
     confirmation: Option<ConfirmationKeys>,
     manager_placement: Placement,
     git_options: GitLayoutOptions,
+    help_options: HelpOptions,
     catalog: BindingCatalog,
     keymap: Keymap,
 }
@@ -608,10 +609,17 @@ impl ClientEditor {
             .transpose()
             .expect("the session validates Git layout options before publishing bindings")
             .unwrap_or_default();
+        let help_options = options
+            .get("help")
+            .map(HelpOptions::parse)
+            .transpose()
+            .expect("the session validates help options before publishing bindings")
+            .unwrap_or_default();
         self.bindings = Some(Bindings {
             confirmation,
             manager_placement,
             git_options,
+            help_options,
             catalog,
             keymap,
         });
@@ -1199,7 +1207,7 @@ impl ClientEditor {
         }
         if let Some(prompt) = &self.prompt {
             prompt.render(bindings, frame);
-        } else if self.has_key_prefix() {
+        } else if self.has_key_prefix() && catalog.which_key.enabled {
             let (scopes, mode) = key_context(
                 &self.identities,
                 self.prompt.as_ref(),
@@ -1221,10 +1229,10 @@ impl ClientEditor {
             if keymap.synchronize_ids(&mut self.matching.clone(), original, mode) {
                 return;
             }
-            let mut bindings = keymap.prefix_bindings(&scopes, mode);
+            let mut effective = keymap.which_key_bindings(&scopes, mode);
             if original != scopes.as_ref() {
                 let previous = keymap.effective_bindings_ids(original, mode);
-                bindings.retain(|binding| {
+                effective.retain(|binding| {
                     binding.keys.starts_with(&self.prefix.keys) && previous.contains(binding)
                 });
             }
@@ -1232,15 +1240,15 @@ impl ClientEditor {
                 .hint_group
                 .filter(|(_, group)| {
                     self.prefix.contextual()
-                        && bindings
+                        && effective
                             .iter()
                             .filter(|binding| binding.keys.starts_with(&self.prefix.keys))
                             .all(|binding| group.contains(&binding.scope))
                 })
                 .map_or_else(|| self.prefix.keys.join(" "), |(title, _)| title.to_owned());
-            let entries = binding_entries(
-                &catalog.commands,
-                bindings,
+            let entries = bindings.help_options.hint_entries(
+                catalog,
+                effective,
                 CommandContext {
                     surface: self.surface,
                     scopes: &scopes,
@@ -1252,6 +1260,9 @@ impl ClientEditor {
                 },
                 &self.prefix.keys,
             );
+            if entries.is_empty() {
+                return;
+            }
             if render_key_hints(&mut frame.rows, frame.width.into(), &title, &entries)
                 || !self.prefix.contextual()
             {

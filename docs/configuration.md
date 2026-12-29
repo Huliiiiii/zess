@@ -58,6 +58,31 @@ configure
 
 要单独改绑或解除其中一种按法，直接写完整序列，例如 `("C-w" "C-h") #f`。如果只解除 `C-w h`，自动提示会列出仍然有效的 `C-h`。要同时解除两种按法，写 `,(with-ctrl-alias "C-w" "h") #f`。
 
+按下前缀键后，Zess 默认只提示下一步可按的键。例如，按 `Space` 后，菜单用一行 `g  Git` 表示 Git 分组。再按 `g`，菜单会列出当前可用的 Git 操作。
+
+在 `configure` 的 `which-key` 下设置自动提示。`enabled` 默认为 `#t`，设为 `#f` 可以关闭提示，组合键仍然有效。`expand-groups` 默认为 `#f`，设为 `#t` 时，菜单会直接列出所有后续按键序列，例如 `g g`。
+
+```wisp
+configure
+  which-key
+    enabled #t
+    expand-groups #f
+  help
+    key-groups : options ("space g" "Git")
+```
+
+`help` 下的 `key-groups` 为分组指定名称。把完整前缀写在引号内，键名用空格分隔。
+
+要在自动提示中隐藏单条绑定，在命令后加上 `(hide-in-which-key #t)`。例如，下面的配置让 `Space g g` 仍然能打开 Git 侧栏。按下 `Space g` 后，菜单会省略这条绑定。如果一个分组下的所有绑定都已隐藏，菜单也会省略这个分组。
+
+```wisp
+configure
+  keys global (normal select)
+    ("space" "g" "g") "git.sidebar" (hide-in-which-key #t)
+```
+
+手动打开 Help 可以查看当前所有有效键位，包括自动提示中隐藏的按法。在普通模式或选择模式下按 `Space ?`，在代码操作列表中按 `A-?`（`Alt+?`）。
+
 用 `zess .` 或 `zess DIR` 打开目录时，`directory-page` 默认为 `"files"`，显示文件树。设为 `"git"` 后，如果指定的目录是工作区根目录且位于 Git 工作树内，Zess 会打开 Git 侧栏和 Project Diff，并将焦点移到侧栏。即使仓库没有改动，也会打开这两个视图。目录不在 Git 工作树内，或指定的是当前工作区下的子目录时，Zess 仍显示该目录的文件树。
 
 这个选项使用会话的配置，重载后从下次打开目录起生效。仅指定 `--workspace`、打开文件或恢复会话时，Zess 不会根据这个选项切换页面。按 `Space e` 或执行 `:files` 仍可打开文件树。

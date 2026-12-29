@@ -314,6 +314,7 @@ configure
     sidebar-side "left"
     split-direction "right"
   help
+    key-groups : options ("space g" "Git")
     statusline ""
     gutter #f
     header-style "ui.heading"

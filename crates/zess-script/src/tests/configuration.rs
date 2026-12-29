@@ -15,7 +15,11 @@ let
   configure
     editor
       mouse editor
+    which-key
+      enabled #f
 configure
+  which-key
+    expand-groups #t
   editor
     theme "zed-one-dark"
     scroll-lines : + 2 3
@@ -31,6 +35,11 @@ configure
         .unwrap();
     let editor = runtime.editor_options();
     assert!(!editor.mouse);
+    let catalog = runtime.configuration().bindings;
+    assert!(!catalog.which_key.enabled);
+    assert!(catalog.which_key.expand_groups);
+    let help = &catalog.status.view_options["help"];
+    assert_eq!(help["key-groups"]["space g"], "Git");
     assert_eq!(editor.scroll_lines, 5);
     assert_eq!(editor.preview_debounce, Duration::ZERO);
     assert_eq!(runtime.configured_theme().as_deref(), Some("zed-one-dark"));
@@ -161,6 +170,10 @@ fn selectors_without_settings_are_rejected() {
     for section in [
         "keys global\n    \"x\" \"help\"",
         "keys (global text)",
+        "keys global normal\n    \"x\" \"help\" (hide-in-which-key 1)",
+        "keys global normal\n    \"x\" \"help\" (hide-in-help #t)",
+        "which-key\n    enabled \"off\"",
+        "which-key\n    expand-group #t",
         "theme zed-one-dark diff.added",
         "statusline files",
     ] {

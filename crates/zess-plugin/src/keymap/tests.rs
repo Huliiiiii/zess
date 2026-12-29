@@ -46,7 +46,7 @@ fn ctrl_aliases_can_be_rebound_or_removed_individually() {
     }
     assert_eq!(
         keymap
-            .prefix_bindings(
+            .which_key_bindings(
                 &scopes.map(|scope| keymap.identities().intern_scope(scope)),
                 ModeId::NORMAL
             )

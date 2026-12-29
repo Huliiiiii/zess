@@ -22,6 +22,8 @@ pub enum BindingCommand {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BindingCatalog {
     pub commands: CommandCatalog,
+    #[serde(default)]
+    pub which_key: WhichKeyOptions,
     pub status: crate::StatusConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub themes: BTreeMap<String, zess_ui::ThemeStyleLayer>,
@@ -29,6 +31,21 @@ pub struct BindingCatalog {
     pub(crate) keymap: KeymapDefinition,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) filterable_kinds: Vec<BufferKindName>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct WhichKeyOptions {
+    pub enabled: bool,
+    pub expand_groups: bool,
+}
+
+impl Default for WhichKeyOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            expand_groups: false,
+        }
+    }
 }
 
 impl BindingCatalog {

@@ -133,7 +133,7 @@ fn file_yank_bindings_are_exported_in_both_modes() {
         for prefix in ["y", "C-y"] {
             let entries = zess_plugin::command_menu::binding_entries(
                 &catalog.commands,
-                keymap.prefix_bindings(context.scopes, mode),
+                keymap.which_key_bindings(context.scopes, mode),
                 context,
                 &[prefix.into()],
             );
@@ -161,7 +161,7 @@ fn keys_for_a_command_and_its_alias_share_one_help_row() {
     "focus-left-alias" "focus-left"
   keys text normal
     "F5" "focus-left"
-    "F6" "focus-left-alias"
+    "F6" "focus-left-alias" (hide-in-which-key #t)
 "#,
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();

@@ -1292,7 +1292,7 @@ configure
     "x" "say"
   keys review normal
     "x" #f
-    ("z" "i") "inspect"
+    ("z" "i") "inspect" (hide-in-which-key #t)
     ,(with-ctrl-alias "C-x" "i") "inspect"
   keys review accept
     "z" "say"
@@ -1314,6 +1314,15 @@ configure
         KeyResolution::Command("say")
     ));
     let scopes = ["global", "review"];
+    let scope_ids = scopes.map(|scope| keys.identities().intern_scope(scope));
+    let hints = keys.which_key_bindings(&scope_ids, ModeId::NORMAL);
+    assert_eq!(
+        hints
+            .iter()
+            .map(|binding| binding.keys.join(" "))
+            .collect::<Vec<_>>(),
+        ["C-x i"]
+    );
     for key in ["i", "C-i"] {
         assert!(matches!(
             keys.resolve(&scopes, "normal", &["C-x".into(), key.into()]),

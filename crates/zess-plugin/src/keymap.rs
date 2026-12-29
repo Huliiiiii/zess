@@ -70,6 +70,8 @@ pub struct KeySequence {
     keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ctrl_alias: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hide_in_which_key: bool,
 }
 
 impl KeySequence {
@@ -81,7 +83,14 @@ impl KeySequence {
         Ok(Self {
             keys: vec![prefix.into(), key.into()],
             ctrl_alias: Some(vec![prefix.into(), format!("C-{key}")]),
+            hide_in_which_key: false,
         })
+    }
+
+    #[must_use]
+    pub const fn hide_in_which_key(mut self, hide: bool) -> Self {
+        self.hide_in_which_key = hide;
+        self
     }
 }
 
@@ -90,6 +99,7 @@ impl From<Vec<String>> for KeySequence {
         Self {
             keys,
             ctrl_alias: None,
+            hide_in_which_key: false,
         }
     }
 }
@@ -301,20 +311,21 @@ impl Keymap {
         self.collect_bindings(scopes, mode, |_, _| true)
     }
 
-    pub fn prefix_bindings(
+    pub fn which_key_bindings(
         &self,
         scopes: &[KeyScopeId],
         mode: ModeId,
     ) -> Vec<ResolvedBinding<'_>> {
         self.collect_bindings(scopes, mode, |compiled, id| match id {
-            BindingId::Primary(_) => true,
+            BindingId::Primary(index) => !self.bindings[index].sequence.hide_in_which_key,
             BindingId::CtrlAlias(index) => {
                 let sequence = &self.bindings[index].sequence;
                 // Offer the alias when its primary was replaced or unbound.
-                compiled
-                    .lookup(&sequence.keys)
-                    .and_then(|node| node.binding)
-                    != Some(BindingId::Primary(index))
+                !sequence.hide_in_which_key
+                    && compiled
+                        .lookup(&sequence.keys)
+                        .and_then(|node| node.binding)
+                        != Some(BindingId::Primary(index))
             }
         })
     }
