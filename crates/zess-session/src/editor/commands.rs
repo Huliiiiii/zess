@@ -58,6 +58,7 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     ToggleInlayHints => (TOGGLE_INLAY_HINTS_COMMAND, "Toggle inlay hints"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
     CommandPrompt => ("command-prompt", "Enter a command"),
+    CopySessionId => ("copy-session-id", "Copy the current session ID to the clipboard"),
     SessionManager => ("session.manager.open", "Open Session Manager"),
     AttachSession => ("session.manager.attach", "Attach to selected session"),
     CreateSession => ("session.manager.create", "Create a session"),
@@ -584,6 +585,7 @@ impl Session {
             .trim();
         match command {
             EditorCommand::Git => self.start_git_command(argument)?,
+            EditorCommand::CopySessionId => bail!("copy-session-id requires a terminal client"),
             EditorCommand::SessionManager
             | EditorCommand::AttachSession
             | EditorCommand::CreateSession

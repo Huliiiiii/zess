@@ -107,6 +107,7 @@ pub(super) enum Effect {
     },
     Notice(String),
     Error(zess_error::ErrorReport),
+    CopySessionId,
     OpenSessionManager,
     Restart(RestartTarget),
 }
@@ -2806,6 +2807,10 @@ impl Workbench {
         }
         if let Some(command) = SourceCopyCommand::from_command(name) {
             return self.copy_source(command, state, effects);
+        }
+        if name == "copy-session-id" {
+            effects.push(Effect::CopySessionId);
+            return Ok(());
         }
         if name == "session.manager.open" {
             effects.push(Effect::OpenSessionManager);
