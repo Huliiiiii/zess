@@ -11,9 +11,6 @@ register-key-scope "project-edits" "Project edits"
 register-key-scope "lsp-definition" "Language Server"
 register-key-scope "lsp-code-action" "Code Actions"
 register-key-scope "lsp-code-action-picker" "Code action picker"
-register-key-scope "lsp-code-action-preview" "Code action preview"
-register-key-scope "lsp-code-action-preview-ready" "Review changes"
-register-key-scope "lsp-code-action-preview-select" "Select changes"
 register-key-scope "lsp-inlay-hints" "Inlay Hints"
 register-key-scope "data" "Items"
 register-key-scope "filter-list" "List filtering"
@@ -178,21 +175,7 @@ configure
   keys lsp-code-action (normal select)
     ("space" "a") "code-action"
   keys lsp-code-action-picker prompt
-    "C-p" "code-action.preview"
     "A-?" "help"
-  keys lsp-code-action-preview prompt
-    "Esc" "code-action.back"
-    "?" "help"
-  keys lsp-code-action-preview-ready prompt
-    "Enter" "code-action.apply"
-    "Up" "code-action.previous-change"
-    "Down" "code-action.next-change"
-    "PageUp" "code-action.page-up"
-    "PageDown" "code-action.page-down"
-  keys lsp-code-action-preview-select prompt
-    "space" "code-action.toggle-change"
-    "f" "code-action.toggle-file"
-    "a" "code-action.toggle-all"
   keys lsp-inlay-hints (normal select)
     ("space" "i") "toggle-inlay-hints"
   keys text (normal select)

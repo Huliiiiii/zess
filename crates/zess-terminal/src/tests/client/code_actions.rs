@@ -1,5 +1,3 @@
-mod preview;
-
 use super::*;
 use zess_protocol::{
     CODE_ACTION_COMMAND, CODE_ACTION_KEY_SCOPE, CodeActionItem, CodeActionMenu, CodeActionMenuId,
@@ -29,6 +27,7 @@ fn session() -> ServerMessage {
             &["space", "a"],
             CODE_ACTION_COMMAND,
         ),
+        ("global", "prompt", &["?"], "help"),
         ("help", "normal", &["q"], "help.close"),
         ("global", "normal", &["space", "/"], "workspace.search.open"),
         ("global", "prompt", &["Down"], "prompt.complete-down"),
@@ -43,17 +42,6 @@ fn session() -> ServerMessage {
         );
         registry.binding(scope, mode, keys, command);
     }
-    preview::bind_keys(&mut registry);
-    let help_scopes = ["global", "lsp-code-action-preview"];
-    registry.register_action(
-        "help",
-        "",
-        zess_plugin::CommandScope::focused(&help_scopes),
-        CommandImplementation::Native,
-    );
-    for scope in help_scopes {
-        registry.binding(scope, "prompt", &["?"], "help");
-    }
     registry.register_action(
         "commit",
         "",
@@ -67,17 +55,6 @@ fn session() -> ServerMessage {
     registry.register_command_line(CODE_ACTION_COMMAND, CODE_ACTION_COMMAND);
     registry.register_command_line("insert", "insert");
     snapshot_with_bindings(1, state, registry.binding_catalog())
-}
-
-fn completed(id: u64, outcome: CommandOutcome) -> ServerMessage {
-    ServerMessage::CommandResult {
-        request_id: RequestId(id),
-        server_instance: ServerInstanceId("server".into()),
-        result: OperationResult::Completed {
-            outcome,
-            state_revision: 1,
-        },
-    }
 }
 
 fn menu(id: u64) -> ServerMessage {

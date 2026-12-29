@@ -27,21 +27,17 @@ impl FileWatch {
         })
     }
 
-    pub(super) fn notification_count(&self) -> u64 {
-        self.observation.notification_count()
-    }
-
-    pub(super) fn take_change(&mut self) -> bool {
-        let observed = self.observation.changed();
-        if observed {
-            self.observation.acknowledge();
-        }
-        observed
+    pub(super) fn after_read(path: &Path, services: &mut NativeServices) -> Result<Self> {
+        let mut watch = Self::new(path, services)?;
+        // Cover writes between reading or saving the file and binding the watch.
+        watch.reload = Reload::Pending;
+        Ok(watch)
     }
 
     fn poll(&mut self, text: &mut TextBuffer, services: &mut NativeServices) -> Result<bool> {
-        let observed = self.take_change();
+        let observed = self.observation.changed();
         if observed {
+            self.observation.acknowledge();
             self.reload = Reload::Pending;
         }
 
@@ -252,12 +248,9 @@ impl Session {
         let Some(path) = text.path() else {
             return Ok(());
         };
-        let watch = FileWatch::new(path, &mut self.services.borrow_mut());
+        let watch = FileWatch::after_read(path, &mut self.services.borrow_mut());
         self.remove_file_watch(buffer);
-        let mut watch = watch?;
-        // Re-read after binding to cover writes between saving and registration.
-        watch.reload = Reload::Pending;
-        self.file_watches.insert(buffer, watch);
+        self.file_watches.insert(buffer, watch?);
         Ok(())
     }
 

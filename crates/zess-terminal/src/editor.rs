@@ -24,8 +24,6 @@ use zess_ui::{CursorShape, Frame, MouseEvent, MouseKind};
 
 use crate::terminal_frame::{clip_to_width, sanitize};
 
-mod action_preview;
-mod code_actions;
 pub(crate) mod filter;
 mod help;
 mod picker;
@@ -358,11 +356,6 @@ impl Prompt {
                 (":", None)
             }
             PromptKind::Picker(picker) => {
-                if let code_actions::Preview::Ready(_, preview) = &picker.preview {
-                    let hints = picker::fit_hints(&picker.hints(bindings), frame.width.into());
-                    preview.render(frame, self.error.as_deref().unwrap_or(&hints));
-                    return;
-                }
                 picker.render(frame, bindings);
                 ("filter", Some(&picker.kind))
             }
@@ -477,7 +470,7 @@ fn key_context<'a>(
     mode: ModeId,
 ) -> (Cow<'a, [KeyScopeId]>, ModeId) {
     match prompt.map(|prompt| &prompt.kind) {
-        Some(PromptKind::Picker(picker)) => (Cow::Owned(picker.scopes(identities)), ModeId::PROMPT),
+        Some(PromptKind::Picker(_)) => (Cow::Owned(Picker::scopes(identities)), ModeId::PROMPT),
         Some(PromptKind::Command | PromptKind::HelpFilter { .. }) => (
             Cow::Owned(vec![identities.intern_scope("global")]),
             ModeId::PROMPT,
@@ -574,7 +567,6 @@ pub(super) struct ClientEditor {
     surface: CommandSurface,
     bindings: Option<Bindings>,
     prompt: Option<Prompt>,
-    next_preview_id: u64,
     pending_theme: Option<(u64, String)>,
     help: Option<OpenHelp>,
     prefix: KeyPrefix,
@@ -897,9 +889,6 @@ impl ClientEditor {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> bool {
-        if self.preview_active() {
-            return true;
-        }
         let Some(prompt) = &mut self.prompt else {
             return self.help_focused();
         };
@@ -1014,9 +1003,6 @@ impl ClientEditor {
     }
 
     fn unbound_key(&mut self, key: &str) -> ClientInput {
-        if self.preview_active() {
-            return ClientInput::Consumed;
-        }
         if let Some(prompt) = &mut self.prompt {
             let text = if key == "space" { " " } else { key };
             if text.chars().count() == 1 && !text.contains(['\n', '\r']) {
@@ -1094,22 +1080,6 @@ impl ClientEditor {
         if native == Some("help") {
             self.open_help(&context);
             return Ok(ClientInput::Consumed);
-        }
-        if let Some(Prompt {
-            kind: PromptKind::Picker(picker),
-            error,
-            ..
-        }) = &mut self.prompt
-            && (picker.preview.active() || native == Some("code-action.preview"))
-        {
-            return code_actions::preview_command(
-                picker,
-                error,
-                &mut self.next_preview_id,
-                native,
-                width,
-                height,
-            );
         }
         if let Some(command) = native
             && OpenHelp::dispatch(&mut self.help, &mut self.prompt, command, height)

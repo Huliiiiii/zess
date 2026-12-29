@@ -1,4 +1,3 @@
-mod preview;
 #[cfg(test)]
 mod tests;
 
@@ -23,8 +22,6 @@ use zess_text::TextBuffer;
 
 use super::{Encoding, ServerInstance};
 use crate::editor::{Buffer, Session, files::FileWatch, project_history::PendingTransaction};
-
-pub(super) use preview::{PendingPreview, PreparedPreview};
 
 #[derive(Clone)]
 struct OpenDocument {
@@ -90,21 +87,8 @@ impl WorkspaceSnapshot {
             )
         })
     }
-}
 
-struct EditLocation {
-    uri: Url,
-    path: PathBuf,
-    exists: bool,
-}
-
-impl EditLocation {
-    fn resolve(
-        uri: Url,
-        root: &Path,
-        filesystem: &dyn FileSystem,
-        is_open: impl FnOnce(&Path) -> bool,
-    ) -> Result<Self> {
+    fn resolve_path(&self, uri: &Url, root: &Path, filesystem: &dyn FileSystem) -> Result<PathBuf> {
         ensure!(
             !uri.as_str().contains(['?', '#']),
             "workspace edit requires a file URI"
@@ -113,7 +97,7 @@ impl EditLocation {
             .to_file_path()
             .ok()
             .context("workspace edit requires a file URI")?;
-        let (path, exists) = match filesystem.canonicalize(&path) {
+        let path = match filesystem.canonicalize(&path) {
             Ok(target) => {
                 let metadata = filesystem.metadata(&target)?;
                 ensure!(
@@ -121,7 +105,7 @@ impl EditLocation {
                     "{} is not a writable file",
                     target.display()
                 );
-                (target, true)
+                target
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let parent = path.parent().context("missing workspace edit directory")?;
@@ -130,14 +114,14 @@ impl EditLocation {
                     .context("missing workspace edit file name")?;
                 let target = filesystem.canonicalize(parent)?.join(name);
                 ensure!(
-                    is_open(&target)
+                    self.documents.contains_key(&target)
                         && filesystem
                             .symlink_metadata(&target)
                             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
                     "workspace edit cannot create {}",
                     target.display()
                 );
-                (target, false)
+                target
             }
             Err(error) => return Err(error.into()),
         };
@@ -146,31 +130,12 @@ impl EditLocation {
             "workspace edit leaves the workspace: {}",
             path.display()
         );
-        Ok(Self { uri, path, exists })
-    }
-
-    fn read(&self, filesystem: &dyn FileSystem) -> Result<String> {
-        let (target, text) = filesystem.read_text_file(&self.path)?;
-        ensure!(
-            target == self.path,
-            "workspace edit target changed: {}",
-            self.path.display()
-        );
-        Ok(text)
-    }
-
-    fn validate_contents(&self, before: &Rope, filesystem: &dyn FileSystem) -> Result<()> {
-        ensure!(
-            *before == self.read(filesystem)?.as_str(),
-            "workspace document differs from disk: {}",
-            self.path.display()
-        );
-        Ok(())
+        Ok(path)
     }
 }
 
 struct FileEdits {
-    location: EditLocation,
+    path: PathBuf,
     revision: Option<Revision>,
     edits: Vec<TextEdit>,
 }
@@ -195,16 +160,13 @@ impl FileEdits {
 
         let mut paths = HashSet::new();
         let mut resolve = |uri: Url, version: Option<i32>, edits: Vec<TextEdit>| -> Result<Self> {
-            let location = EditLocation::resolve(uri, root, filesystem, |path| {
-                snapshot.documents.contains_key(path)
-            })?;
-            let path = &location.path;
+            let path = snapshot.resolve_path(&uri, root, filesystem)?;
             ensure!(
                 paths.insert(path.clone()),
                 "multiple edits for document {}",
                 path.display()
             );
-            let revision = snapshot.documents.get(path).map(|document| Revision {
+            let revision = snapshot.documents.get(&path).map(|document| Revision {
                 buffer: document.buffer,
                 version: document.version,
                 synchronized: document.servers.contains(&server),
@@ -218,7 +180,7 @@ impl FileEdits {
                 );
             }
             Ok(Self {
-                location,
+                path,
                 revision,
                 edits,
             })
@@ -297,62 +259,52 @@ fn current_document<'a>(
 }
 
 enum Source {
-    Open {
-        revision: Revision,
-        rope: Rope,
-        modified: bool,
-    },
+    Open(Revision, Rope),
     File(FileWatch),
 }
 
 struct PreparedEdit {
-    location: EditLocation,
-    before: Rope,
+    path: PathBuf,
     target: Target,
     transaction: Transaction,
 }
 
 enum Target {
-    Open {
-        revision: Revision,
-        modified: bool,
-    },
-    File {
-        watch: FileWatch,
-        notifications: u64,
-    },
+    Open(Revision),
+    File(FileWatch, Rope),
 }
 
 impl PreparedEdit {
     fn prepare(
-        location: EditLocation,
+        path: PathBuf,
         source: Source,
         edits: Vec<TextEdit>,
         encoding: Encoding,
         filesystem: &dyn FileSystem,
     ) -> Result<Self> {
-        let path = &location.path;
+        let read_file = || -> Result<String> {
+            let (target, text) = filesystem.read_text_file(&path)?;
+            ensure!(
+                target == path,
+                "workspace edit target changed: {}",
+                path.display()
+            );
+            Ok(text)
+        };
         let (target, rope) = match source {
-            Source::Open {
-                revision,
-                rope,
-                modified,
-            } => {
+            Source::Open(revision, rope) => {
                 if !revision.synchronized {
-                    location.validate_contents(&rope, filesystem)?;
+                    ensure!(
+                        rope == read_file()?.as_str(),
+                        "workspace document differs from disk: {}",
+                        path.display()
+                    );
                 }
-                (Target::Open { revision, modified }, rope)
+                (Target::Open(revision), rope)
             }
             Source::File(watch) => {
-                let notifications = watch.notification_count();
-                let rope = Rope::from_str(&location.read(filesystem)?);
-                (
-                    Target::File {
-                        watch,
-                        notifications,
-                    },
-                    rope,
-                )
+                let rope = Rope::from_str(&read_file()?);
+                (Target::File(watch, rope.clone()), rope)
             }
         };
         let offset = |position| {
@@ -408,48 +360,10 @@ impl PreparedEdit {
             }
         }
         Ok(Self {
-            location,
-            before: rope,
+            path,
             target,
             transaction,
         })
-    }
-
-    fn revalidate(&self, root: &Path, filesystem: &dyn FileSystem) -> Result<()> {
-        let path = &self.location.path;
-        let current =
-            EditLocation::resolve(self.location.uri.clone(), root, filesystem, |target| {
-                target == path && matches!(self.target, Target::Open { .. })
-            })?;
-        ensure!(
-            current.path == *path && current.exists == self.location.exists,
-            "workspace edit target changed: {}",
-            path.display()
-        );
-
-        if matches!(self.target, Target::Open { revision, .. } if revision.synchronized) {
-            if current.exists {
-                filesystem.open_read(path)?;
-            }
-        } else {
-            current.validate_contents(&self.before, filesystem)?;
-        }
-        Ok(())
-    }
-
-    fn take_file_change(&mut self) -> bool {
-        match &mut self.target {
-            Target::File {
-                watch,
-                notifications,
-            } => {
-                let published = watch.take_change();
-                let current = watch.notification_count();
-                let previous = std::mem::replace(notifications, current);
-                published || previous != current
-            }
-            Target::Open { .. } => false,
-        }
     }
 
     fn apply_all(
@@ -460,10 +374,10 @@ impl PreparedEdit {
         transaction.validate_continuation(session)?;
         for edit in &edits {
             let revision = match edit.target {
-                Target::Open { revision, .. } => Some(revision),
-                Target::File { .. } => None,
+                Target::Open(revision) => Some(revision),
+                Target::File(..) => None,
             };
-            current_document(session, &edit.location.path, revision)?;
+            current_document(session, &edit.path, revision)?;
         }
 
         for edit in edits {
@@ -471,12 +385,12 @@ impl PreparedEdit {
                 continue;
             }
             let buffer = match edit.target {
-                Target::Open { revision, .. } => revision.buffer,
-                Target::File { watch, .. } => {
+                Target::Open(revision) => revision.buffer,
+                Target::File(watch, rope) => {
                     let text = TextBuffer::from_saved_file(
-                        &edit.location.path,
-                        edit.location.path.clone(),
-                        edit.before,
+                        &edit.path,
+                        edit.path.clone(),
+                        rope,
                         session.services.borrow().file_system(),
                         session.syntax_provider.clone(),
                     );
@@ -520,7 +434,6 @@ pub(super) struct PendingEdit(Stage);
 enum Stage {
     Resolving(Receiver<Result<Vec<FileEdits>>>, Encoding),
     Preparing(Receiver<Result<Vec<PreparedEdit>>>),
-    Revalidating(Receiver<Result<Vec<PreparedEdit>>>),
 }
 
 impl PendingEdit {
@@ -545,11 +458,14 @@ impl PendingEdit {
         session: &mut Session,
         transaction: &mut PendingTransaction,
     ) -> Option<Result<()>> {
-        let edits = self.try_prepare(session).transpose()?;
-        Some(edits.and_then(|edits| PreparedEdit::apply_all(session, edits, transaction)))
+        self.advance(session, transaction).transpose()
     }
 
-    fn try_prepare(&mut self, session: &Session) -> Result<Option<Vec<PreparedEdit>>> {
+    fn advance(
+        &mut self,
+        session: &mut Session,
+        transaction: &mut PendingTransaction,
+    ) -> Result<Option<()>> {
         match &self.0 {
             Stage::Resolving(result_rx, encoding) => {
                 let Some(files) = poll(result_rx)? else {
@@ -560,25 +476,20 @@ impl PendingEdit {
                 let inputs = files
                     .into_iter()
                     .map(|file| {
-                        let path = &file.location.path;
-                        let source = match current_document(session, path, file.revision)? {
-                            Some((revision, text)) => Source::Open {
-                                revision,
-                                rope: text.rope().clone(),
-                                modified: text.modified(),
-                            },
-                            None => Source::File(FileWatch::new(path, &mut services)?),
+                        let source = match current_document(session, &file.path, file.revision)? {
+                            Some((revision, text)) => Source::Open(revision, text.rope().clone()),
+                            None => Source::File(FileWatch::new(&file.path, &mut services)?),
                         };
-                        Ok((file.location, source, file.edits))
+                        Ok((file.path, source, file.edits))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let encoding = *encoding;
                 self.0 = Stage::Preparing(background(move || {
                     inputs
                         .into_iter()
-                        .map(|(location, source, edits)| {
+                        .map(|(path, source, edits)| {
                             PreparedEdit::prepare(
-                                location,
+                                path,
                                 source,
                                 edits,
                                 encoding,
@@ -589,30 +500,9 @@ impl PendingEdit {
                 })?);
                 Ok(None)
             }
-            Stage::Preparing(result_rx) => poll(result_rx),
-            Stage::Revalidating(result_rx) => {
-                let Some(mut edits) = poll(result_rx)? else {
-                    return Ok(None);
-                };
-                let invalidated = edits
-                    .iter_mut()
-                    .enumerate()
-                    .filter_map(|(index, edit)| edit.take_file_change().then_some(index))
-                    .collect::<Vec<_>>();
-                if invalidated.is_empty() {
-                    return Ok(Some(edits));
-                }
-
-                let root = session.workspace.clone();
-                let filesystem = session.services.borrow().file_system();
-                self.0 = Stage::Revalidating(background(move || {
-                    for index in invalidated {
-                        edits[index].revalidate(&root, filesystem.as_ref())?;
-                    }
-                    Ok(edits)
-                })?);
-                Ok(None)
-            }
+            Stage::Preparing(result_rx) => poll(result_rx)?
+                .map(|edits| PreparedEdit::apply_all(session, edits, transaction))
+                .transpose(),
         }
     }
 }

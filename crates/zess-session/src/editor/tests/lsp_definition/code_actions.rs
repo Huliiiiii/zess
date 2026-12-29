@@ -1,5 +1,3 @@
-mod preview;
-
 use super::*;
 use zess_protocol::{
     CodeActionItem, CodeActionMenuId, CodeActionRequest, CodeActionRequestId,
@@ -16,17 +14,6 @@ fn complete(
         return outcome;
     }
     wait_for_completion(fixture, session, id)
-}
-
-fn wait_for_completion(fixture: &Fixture, session: &mut Session, id: &str) -> CommandOutcome {
-    wait_for_server(fixture, session, |session| {
-        !session.client_state.operation_completions.is_empty()
-    });
-    let mut results = session.take_operation_completions();
-    assert_eq!(results.len(), 1);
-    let (operation, outcome) = results.pop().unwrap();
-    assert_eq!(operation, id);
-    outcome
 }
 
 fn request_actions(session: &mut Session, buffer: u64, id: u64) {

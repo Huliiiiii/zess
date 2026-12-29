@@ -150,7 +150,6 @@ impl QueryKey {
 #[derive(Default)]
 struct Signal {
     invalidation: Mutex<Invalidation>,
-    notifications: AtomicU64,
     revision: AtomicU64,
 }
 
@@ -163,7 +162,6 @@ enum Invalidation {
 
 impl Signal {
     fn invalidate(&self) {
-        self.notifications.fetch_add(1, Ordering::Relaxed);
         *self.invalidation.lock().unwrap() = Invalidation::Dependencies;
     }
 }
@@ -232,12 +230,6 @@ impl Observation {
             seen: revision,
             pending: revision,
         }
-    }
-
-    /// Includes notifications that have yet to trigger a refresh. Compare
-    /// samples from the same observation to detect events during a read.
-    pub fn notification_count(&self) -> u64 {
-        self.query.signal.notifications.load(Ordering::Relaxed)
     }
 
     pub fn changed(&mut self) -> bool {

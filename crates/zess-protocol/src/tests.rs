@@ -1,46 +1,6 @@
 use super::*;
 
 #[test]
-fn fragmented_code_action_preview_preserves_change_text_and_identity() {
-    let preview = CodeActionPreview {
-        files: vec![CodeActionPreviewFile {
-            path: "lib.rs".into(),
-            modified_before_edit: true,
-            changes: vec![CodeActionChange {
-                id: CodeActionChangeId(0),
-                original_line: 4,
-                modified_line: 4,
-                context_before: "fn main() {\r\n".into(),
-                removed: "    old();\r\n".into(),
-                added: "    display(\"候補\");\r\n".repeat(32),
-                context_after: "}".into(),
-            }],
-        }],
-        command: Some("finish".into()),
-    };
-    let message = ServerMessage::CodeActionPreview {
-        menu: CodeActionMenuId(5),
-        preview: CodeActionPreviewId(17),
-        result: Ok(preview.clone()),
-    };
-    let json = serde_json::to_string(&message).unwrap();
-    let mut stream = chunks::MessageStream::default();
-    let mut parts = chunks::json_parts(&json, 512);
-    let (first, last) = parts.next().unwrap();
-    assert!(!last);
-    assert!(stream.server(first.into(), last).unwrap().is_none());
-    let Some(ServerMessage::CodeActionPreview {
-        menu: CodeActionMenuId(5),
-        preview: CodeActionPreviewId(17),
-        result: Ok(actual),
-    }) = parts.find_map(|(part, last)| stream.server(part.into(), last).unwrap())
-    else {
-        panic!("expected the complete preview");
-    };
-    assert_eq!(actual, preview);
-}
-
-#[test]
 fn pane_stacks_roundtrip_through_save_workspace_view_and_attached_messages() {
     use workspace_view::{DocumentViewState, Layer, LayerContent, ProjectPosition, WorkspaceView};
 

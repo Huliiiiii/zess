@@ -1,13 +1,12 @@
 use anyhow::ensure;
 use helix_lsp_types::{CodeAction, CodeActionOrCommand, CodeActionResponse, Command};
 use zess_protocol::{
-    CodeActionItem, CodeActionMenu, CodeActionPreview, CodeActionPreviewId, CodeActionRequest,
-    CodeActionRequestId, CodeActionSelection, TextRange,
+    CodeActionItem, CodeActionMenu, CodeActionRequest, CodeActionRequestId, TextRange,
 };
 
 use super::{
     server::CommandId,
-    workspace_edit::{PendingEdit, PendingPreview, PreparedPreview, WorkspaceSnapshot},
+    workspace_edit::{PendingEdit, WorkspaceSnapshot},
     *,
 };
 use crate::editor::project_history::PendingTransaction;
@@ -119,48 +118,7 @@ enum Actions {
     Ready {
         menu: Menu,
         choices: Vec<Choice>,
-        preview: Option<Preview>,
     },
-}
-
-pub(super) enum ResolveFor {
-    Apply(String),
-    Preview(CodeActionMenuId, CodeActionPreviewId),
-}
-
-struct Preview {
-    id: CodeActionPreviewId,
-    index: usize,
-    stage: PreviewStage,
-}
-
-impl Preview {
-    fn try_prepare(&mut self, session: &Session) -> Option<Result<CodeActionPreview>> {
-        let PreviewStage::Preparing(pending, command) = &mut self.stage else {
-            return None;
-        };
-        let (prepared, files) = match pending.try_prepare(session)? {
-            Ok(result) => result,
-            Err(error) => return Some(Err(error)),
-        };
-        if files.iter().all(|file| file.changes.is_empty()) {
-            return Some(Err(anyhow::anyhow!(
-                "this code action has no text changes to preview"
-            )));
-        }
-        let name = command.as_ref().map(|command| command.command.clone());
-        self.stage = PreviewStage::Ready(prepared, command.take());
-        Some(Ok(CodeActionPreview {
-            files,
-            command: name,
-        }))
-    }
-}
-
-enum PreviewStage {
-    Resolving,
-    Preparing(PendingPreview, Option<Command>),
-    Ready(PreparedPreview, Option<Command>),
 }
 
 impl Actions {
@@ -173,28 +131,7 @@ impl Actions {
 }
 
 impl ClientRequests {
-    fn clear_preview(&mut self, servers: &mut LanguageServers) {
-        let Actions::Ready { menu, preview, .. } = &mut self.actions else {
-            return;
-        };
-        if let Some(Preview {
-            stage: PreviewStage::Resolving,
-            ..
-        }) = preview.take()
-        {
-            servers.cancel(|pending| {
-                matches!(pending.target, Request::Resolve {
-                target: ResolveFor::Preview(id, _), ..
-            } if id == menu.id)
-            });
-        }
-        self.messages.retain(|message| {
-            !matches!(message, ServerMessage::CodeActionPreview { menu: id, .. } if *id == menu.id)
-        });
-    }
-
     fn clear_actions(&mut self, servers: &mut LanguageServers) {
-        self.clear_preview(servers);
         if let Actions::Collecting { menu, .. } = std::mem::take(&mut self.actions) {
             // Menu IDs are unique across clients, unlike request IDs.
             servers.cancel(
@@ -230,19 +167,6 @@ impl ClientRequests {
             result: result.map_err(|error| zess_error::ErrorReport::capture(&error)),
         });
     }
-
-    fn publish_preview(
-        &mut self,
-        menu: CodeActionMenuId,
-        preview: CodeActionPreviewId,
-        result: Result<CodeActionPreview>,
-    ) {
-        self.messages.push(ServerMessage::CodeActionPreview {
-            menu,
-            preview,
-            result: result.map_err(|error| zess_error::ErrorReport::capture(&error)),
-        });
-    }
 }
 
 struct Execution {
@@ -272,19 +196,32 @@ impl Execution {
             CodeActionOrCommand::CodeAction(action) => {
                 self.provider.validate_source(&self.source, session)?;
                 let server = self.provider.server(&mut session.language_servers)?;
-                if let Some(action) = server.resolve_action(
-                    session.active_client.clone(),
-                    ResolveFor::Apply(self.operation.clone()),
-                    action,
-                )? {
-                    self.apply(session, action)?;
+                if server.can_resolve()
+                    && (action.edit.is_none()
+                        || (action.command.is_none() && action.data.is_some()))
+                {
+                    server.request(
+                        "codeAction/resolve",
+                        serde_json::to_value(&action)?,
+                        PendingRequest {
+                            owner: session.active_client.clone(),
+                            target: Request::Resolve {
+                                operation: self.operation.clone(),
+                                original: Box::new(action),
+                            },
+                        },
+                    )
+                } else {
+                    self.apply(session, action)
                 }
-                Ok(())
             }
         }
     }
 
     fn apply(&mut self, session: &mut Session, action: CodeAction) -> Result<()> {
+        if let Some(disabled) = action.disabled {
+            bail!("{}", disabled.reason);
+        }
         if let Some(edit) = action.edit {
             let server = self.provider.validate_source(&self.source, session)?;
             if let Some(command) = &action.command {
@@ -391,32 +328,6 @@ impl Execution {
 }
 
 impl Server {
-    fn resolve_action(
-        &mut self,
-        owner: Option<String>,
-        target: ResolveFor,
-        action: CodeAction,
-    ) -> Result<Option<CodeAction>> {
-        if self.can_resolve()
-            && (action.edit.is_none() || (action.command.is_none() && action.data.is_some()))
-        {
-            self.request(
-                "codeAction/resolve",
-                serde_json::to_value(&action)?,
-                PendingRequest {
-                    owner,
-                    target: Request::Resolve {
-                        target,
-                        original: Box::new(action),
-                    },
-                },
-            )?;
-            Ok(None)
-        } else {
-            Ok(Some(action))
-        }
-    }
-
     fn code_actions(
         &mut self,
         document: &Document,
@@ -605,202 +516,9 @@ impl Session {
             items: choices.iter().map(Choice::item).collect(),
         };
         if !choices.is_empty() {
-            self.client_state.lsp.actions = Actions::Ready {
-                menu,
-                choices,
-                preview: None,
-            };
+            self.client_state.lsp.actions = Actions::Ready { menu, choices };
         }
         Ok(outcome)
-    }
-
-    pub(crate) fn preview_code_action(
-        &mut self,
-        id: CodeActionMenuId,
-        index: usize,
-        preview: CodeActionPreviewId,
-    ) {
-        let lsp = &mut self.client_state.lsp;
-        if !matches!(&lsp.actions, Actions::Ready { menu, .. } if menu.id == id) {
-            lsp.publish_preview(
-                id,
-                preview,
-                Err(anyhow::anyhow!("code action menu is no longer available")),
-            );
-            return;
-        }
-        lsp.clear_preview(&mut self.language_servers);
-        let result = self.resolve_preview(id, index, preview);
-        self.prepare_code_action_preview(id, index, preview, result);
-    }
-
-    fn resolve_preview(
-        &mut self,
-        id: CodeActionMenuId,
-        index: usize,
-        preview: CodeActionPreviewId,
-    ) -> Result<Option<CodeAction>> {
-        let Actions::Ready { menu, choices, .. } = &self.client_state.lsp.actions else {
-            unreachable!()
-        };
-        let choice = choices
-            .get(index)
-            .context("code action selection is no longer available")?;
-        choice.provider.validate_source(&menu.source, self)?;
-        let CodeActionOrCommand::CodeAction(action) = &choice.action else {
-            bail!("this code action only runs a command and has no text changes to preview");
-        };
-        let server = choice.provider.server(&mut self.language_servers)?;
-        server.resolve_action(
-            self.active_client.clone(),
-            ResolveFor::Preview(id, preview),
-            action.clone(),
-        )
-    }
-
-    fn prepare_code_action_preview(
-        &mut self,
-        id: CodeActionMenuId,
-        index: usize,
-        preview: CodeActionPreviewId,
-        result: Result<Option<CodeAction>>,
-    ) {
-        let stage = result.and_then(|action| {
-            let Some(action) = action else {
-                return Ok(PreviewStage::Resolving);
-            };
-            let edit = action
-                .edit
-                .context("this code action has no text changes to preview")?;
-            let Actions::Ready { menu, choices, .. } = &self.client_state.lsp.actions else {
-                unreachable!()
-            };
-            let server = choices[index]
-                .provider
-                .validate_source(&menu.source, self)?;
-            let edit = PendingEdit::start(
-                self,
-                &menu.workspace,
-                edit,
-                server.encoding(),
-                server.instance,
-            )?;
-            Ok(PreviewStage::Preparing(
-                PendingPreview::new(edit),
-                action.command,
-            ))
-        });
-        let lsp = &mut self.client_state.lsp;
-        let Actions::Ready {
-            preview: active, ..
-        } = &mut lsp.actions
-        else {
-            unreachable!()
-        };
-        match stage {
-            Ok(stage) => {
-                *active = Some(Preview {
-                    id: preview,
-                    index,
-                    stage,
-                });
-            }
-            Err(error) => {
-                *active = None;
-                lsp.publish_preview(id, preview, Err(error));
-            }
-        }
-    }
-
-    pub(super) fn poll_code_action_preview(&mut self) {
-        let Actions::Ready { menu, preview, .. } = &mut self.client_state.lsp.actions else {
-            return;
-        };
-        let Some(mut active) =
-            preview.take_if(|active| matches!(active.stage, PreviewStage::Preparing(..)))
-        else {
-            return;
-        };
-        let menu_id = menu.id;
-        let result = active.try_prepare(self);
-        let lsp = &mut self.client_state.lsp;
-        let id = active.id;
-        if !matches!(result, Some(Err(_))) {
-            let Actions::Ready { preview, .. } = &mut lsp.actions else {
-                unreachable!()
-            };
-            *preview = Some(active);
-        }
-        if let Some(result) = result {
-            lsp.publish_preview(menu_id, id, result);
-        }
-    }
-
-    pub(crate) fn cancel_code_action_preview(
-        &mut self,
-        id: CodeActionMenuId,
-        preview: CodeActionPreviewId,
-    ) {
-        let lsp = &mut self.client_state.lsp;
-        if matches!(&lsp.actions, Actions::Ready {menu, preview: Some(active), ..} if menu.id == id && active.id == preview)
-        {
-            lsp.clear_preview(&mut self.language_servers);
-        } else {
-            lsp.messages.retain(|message| {
-                !matches!(message, ServerMessage::CodeActionPreview { menu, preview: queued, .. } if *menu == id && *queued == preview)
-            });
-        }
-    }
-
-    pub(in crate::editor) fn apply_code_action_preview(
-        &mut self,
-        id: CodeActionMenuId,
-        preview: CodeActionPreviewId,
-        selection: &CodeActionSelection,
-    ) -> Result<CommandOutcome> {
-        let operation = self.code_action_operation()?;
-        let Actions::Ready {
-            menu,
-            choices,
-            preview: Some(active),
-        } = &self.client_state.lsp.actions
-        else {
-            bail!("code action preview is no longer available");
-        };
-        ensure!(
-            menu.id == id && active.id == preview,
-            "code action preview is no longer available"
-        );
-        let PreviewStage::Ready(_, command) = &active.stage else {
-            bail!("code action preview is not ready");
-        };
-        let server = choices[active.index]
-            .provider
-            .validate_source(&menu.source, self)?;
-        if let Some(command) = command {
-            ensure!(
-                matches!(selection, CodeActionSelection::All),
-                "code actions with a command require all changes"
-            );
-            server.validate_command(&command.command)?;
-        }
-        let Actions::Ready { preview, .. } = &mut self.client_state.lsp.actions else {
-            unreachable!()
-        };
-        let Some(Preview {
-            index,
-            stage: PreviewStage::Ready(prepared, command),
-            ..
-        }) = preview.take()
-        else {
-            unreachable!()
-        };
-        let edit = prepared.select(self, selection.clone())?;
-        Ok(self.execute_code_action(
-            operation,
-            index,
-            Step::Editing(edit, AfterEdit::Action(command)),
-        ))
     }
 
     pub(in crate::editor) fn apply_code_action(
@@ -808,40 +526,24 @@ impl Session {
         id: CodeActionMenuId,
         index: usize,
     ) -> Result<CommandOutcome> {
-        ensure!(
-            matches!(
-                &self.client_state.lsp.actions,
-                Actions::Ready { menu, choices, .. } if menu.id == id && index < choices.len()
-            ),
-            "code action selection is no longer available"
-        );
-        let operation = self.code_action_operation()?;
-        Ok(self.execute_code_action(operation, index, Step::Resolving))
-    }
-
-    fn code_action_operation(&self) -> Result<String> {
+        let operation = self
+            .client_state
+            .current_operation
+            .clone()
+            .context("applying a code action requires an operation ID")?;
         ensure!(
             self.client_state.lsp.execution.is_none(),
             "a code action is already being applied"
         );
-        self.client_state
-            .current_operation
-            .clone()
-            .context("applying a code action requires an operation ID")
-    }
-
-    fn execute_code_action(
-        &mut self,
-        operation: String,
-        index: usize,
-        step: Step,
-    ) -> CommandOutcome {
-        self.client_state
-            .lsp
-            .clear_preview(&mut self.language_servers);
-        let Actions::Ready {
-            menu, mut choices, ..
-        } = std::mem::take(&mut self.client_state.lsp.actions)
+        ensure!(
+            matches!(
+                &self.client_state.lsp.actions,
+                Actions::Ready { menu, choices } if menu.id == id && index < choices.len()
+            ),
+            "code action selection is no longer available"
+        );
+        let Actions::Ready { menu, mut choices } =
+            std::mem::take(&mut self.client_state.lsp.actions)
         else {
             unreachable!()
         };
@@ -854,17 +556,15 @@ impl Session {
             provider,
             source: menu.source,
             workspace: menu.workspace,
-            step,
+            step: Step::Resolving,
         };
-        if matches!(execution.step, Step::Resolving)
-            && let Err(error) = execution.start(self, action)
-        {
+        if let Err(error) = execution.start(self, action) {
             self.finish_code_action(execution, Err(error));
-            return CommandOutcome::Applied;
+            return Ok(CommandOutcome::Applied);
         }
         self.client_state.pending_operations.insert(operation);
         self.client_state.lsp.execution = Some(execution);
-        CommandOutcome::Applied
+        Ok(CommandOutcome::Applied)
     }
 
     fn take_execution(&mut self, operation: &str) -> Option<Execution> {
@@ -876,10 +576,13 @@ impl Session {
 
     pub(super) fn resolved_code_action(
         &mut self,
-        target: ResolveFor,
+        operation: &str,
         original: CodeAction,
         result: Result<Value>,
     ) {
+        let Some(mut execution) = self.take_execution(operation) else {
+            return;
+        };
         let result = result.and_then(|value| {
             let mut resolved: CodeAction = serde_json::from_value(value)?;
             ensure!(
@@ -906,37 +609,11 @@ impl Session {
                 );
                 resolved.command = Some(command);
             }
-            if let Some(disabled) = resolved.disabled {
-                bail!("{}", disabled.reason);
-            }
-            Ok(resolved)
+            execution.apply(self, resolved)
         });
-        match target {
-            ResolveFor::Apply(operation) => {
-                let Some(mut execution) = self.take_execution(&operation) else {
-                    return;
-                };
-                match result.and_then(|action| execution.apply(self, action)) {
-                    Ok(()) => self.client_state.lsp.execution = Some(execution),
-                    Err(error) => self.finish_code_action(execution, Err(error)),
-                }
-            }
-            ResolveFor::Preview(menu, preview) => {
-                let Actions::Ready {
-                    menu: current,
-                    preview: Some(active),
-                    ..
-                } = &self.client_state.lsp.actions
-                else {
-                    return;
-                };
-                if current.id == menu
-                    && active.id == preview
-                    && matches!(active.stage, PreviewStage::Resolving)
-                {
-                    self.prepare_code_action_preview(menu, active.index, preview, result.map(Some));
-                }
-            }
+        match result {
+            Ok(()) => self.client_state.lsp.execution = Some(execution),
+            Err(error) => self.finish_code_action(execution, Err(error)),
         }
     }
 
@@ -965,7 +642,7 @@ impl Session {
                 Step::Resolving => {
                     let operation = &execution.operation;
                     self.cancel_language_requests(|request| {
-                        matches!(request, Request::Resolve { target: ResolveFor::Apply(id), .. } if id == operation)
+                        matches!(request, Request::Resolve { operation: id, .. } if id == operation)
                     });
                 }
                 Step::Editing(_, AfterEdit::Action(_)) => {}
@@ -996,9 +673,7 @@ impl Session {
 
     pub(crate) fn dismiss_code_actions(&mut self, id: CodeActionMenuId) {
         if matches!(&self.client_state.lsp.actions, Actions::Ready { menu, .. } if menu.id == id) {
-            self.client_state
-                .lsp
-                .clear_actions(&mut self.language_servers);
+            self.client_state.lsp.actions = Actions::Idle;
         }
     }
 

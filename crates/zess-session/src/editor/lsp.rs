@@ -241,7 +241,7 @@ enum Request {
     Definition(Source, DefinitionTarget),
     Actions(CodeActionMenuId, usize),
     Resolve {
-        target: actions::ResolveFor,
+        operation: String,
         original: Box<helix_lsp_types::CodeAction>,
     },
     Execute(String),
@@ -725,13 +725,13 @@ impl Session {
                     request,
                 } => self.complete_hints(view_id, &source, request, result, encoding),
                 Request::Actions(menu, slot) => self.collect_code_actions(menu, slot, result),
-                Request::Resolve { target, original } => {
-                    self.resolved_code_action(target, *original, result);
-                }
+                Request::Resolve {
+                    operation,
+                    original,
+                } => self.resolved_code_action(&operation, *original, result),
                 Request::Execute(operation) => self.executed_code_action(&operation, result),
             }
         }
-        self.poll_code_action_preview();
         changed | self.poll_code_action_edit()
     }
 

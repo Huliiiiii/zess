@@ -3,10 +3,12 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Case, CompileError, Filter, Query, QueryKind};
-use zess_plugin::command_menu::CompletionDirection;
-use zess_ui::{Frame, MouseEvent, MouseKind, SELECTION_STYLE, fit_matches};
+use zess_plugin::{
+    CommandContext, IdentityRegistry, KeyScopeId, ModeId, command_menu::CompletionDirection,
+};
+use zess_ui::{Frame, KeyLabel, MouseEvent, MouseKind, SELECTION_STYLE, fit_matches};
 
-use super::{Bindings, PromptEvent, code_actions::Preview};
+use super::{Bindings, PromptEvent};
 use crate::terminal_frame::sanitize;
 
 pub(crate) struct PickerItem {
@@ -51,7 +53,6 @@ pub(super) struct Picker {
     title: String,
     items: Vec<PickerItem>,
     pub(super) kind: QueryKind,
-    pub(super) preview: Preview,
     matches: Vec<usize>,
     selected: usize,
     scroll: Option<usize>,
@@ -64,7 +65,6 @@ impl Picker {
             matches: Self::matching_indices(&items, &Filter::default()),
             items,
             kind: QueryKind::Plain,
-            preview: Preview::Closed,
             selected: 0,
             scroll: None,
         }
@@ -80,10 +80,6 @@ impl Picker {
 
     pub(super) fn selection(&self) -> Option<usize> {
         self.matches.get(self.selected).copied()
-    }
-
-    pub(super) fn selected_item(&self) -> Option<&PickerItem> {
-        self.items.get(self.selection()?)
     }
 
     pub(super) fn filter(&mut self, text: &str) -> Result<(), CompileError> {
@@ -153,7 +149,7 @@ impl Picker {
         height: u16,
         scroll_lines: usize,
     ) -> Option<PromptEvent> {
-        if self.preview.active() || event.column >= width || event.row >= height.saturating_sub(1) {
+        if event.column >= width || event.row >= height.saturating_sub(1) {
             return None;
         }
         let layout = self.layout(width, height);
@@ -201,7 +197,7 @@ impl Picker {
                 self.selected + 1
             };
             let count = format!("{current}/{}", self.matches.len());
-            let mut hints = self.hints(bindings);
+            let mut hints = Self::hints(bindings);
             let first = hints.iter().find(|hint| hint.width() <= width);
             let summary_width = count.width() + first.map_or(0, |hint| hint.width() + 1);
             if summary_width <= width {
@@ -229,9 +225,39 @@ impl Picker {
             };
         }
     }
+
+    pub(super) fn scopes(identities: &IdentityRegistry) -> Vec<KeyScopeId> {
+        vec![
+            identities.intern_scope("global"),
+            identities.intern_scope("lsp-code-action-picker"),
+        ]
+    }
+
+    fn hints(bindings: &Bindings) -> Vec<String> {
+        let scopes = Self::scopes(bindings.keymap.identities());
+        let keys = bindings
+            .keymap
+            .effective_bindings_ids(&scopes, ModeId::PROMPT);
+        let context = CommandContext {
+            scopes: &scopes,
+            ..CommandContext::default()
+        };
+        let labels = [
+            ("help", "help"),
+            ("prompt.submit", "run"),
+            ("prompt.cancel", "exit"),
+        ];
+        labels
+            .iter()
+            .filter_map(|&(command, label)| {
+                let key = bindings.command_key(&keys, context, command)?;
+                Some(format!("{} {label}", KeyLabel(&sanitize(&key))))
+            })
+            .collect()
+    }
 }
 
-pub(super) fn fit_hints(hints: &[String], mut remaining: usize) -> String {
+fn fit_hints(hints: &[String], mut remaining: usize) -> String {
     let mut visible = Vec::new();
     for hint in hints {
         let cells = hint.width() + usize::from(!visible.is_empty());

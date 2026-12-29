@@ -67,7 +67,6 @@ impl crate::ServerMessage {
                 | Self::Snapshot { .. }
                 | Self::Delta { .. }
                 | Self::CommandResult { .. }
-                | Self::CodeActionPreview { .. }
                 | Self::FormattedStatusline { .. }
         )
     }

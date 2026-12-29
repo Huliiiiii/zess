@@ -1911,11 +1911,12 @@ impl Workbench {
             } => {
                 if matches!(event, PromptEvent::Submit)
                     && self.code_action_source_is_current(query, version, state)
+                    && let Some(index) = self.editor.picker_selection()
                 {
-                    let Some(action) = self.editor.picker_action(menu) else {
-                        return;
-                    };
-                    effects.push(Effect::Command(action));
+                    effects.push(Effect::Command(CommandAction::ApplyCodeAction {
+                        menu,
+                        index,
+                    }));
                 }
             }
             PromptTarget::Text(target, kind, _) => {

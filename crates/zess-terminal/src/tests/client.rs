@@ -575,6 +575,17 @@ fn invoked_commands(messages: &[ClientMessage]) -> Vec<&str> {
         .collect()
 }
 
+fn completed(id: u64, outcome: CommandOutcome) -> ServerMessage {
+    ServerMessage::CommandResult {
+        request_id: RequestId(id),
+        server_instance: ServerInstanceId("server".into()),
+        result: OperationResult::Completed {
+            outcome,
+            state_revision: 1,
+        },
+    }
+}
+
 fn document_snapshot(revision: u64) -> ServerMessage {
     snapshot(
         revision,
