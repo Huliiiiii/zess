@@ -30,12 +30,16 @@ fn read_terminal_output(mut master: File) -> Vec<u8> {
                     enhanced = false;
                 }
                 master.write_all(b"\x1b[?1;2c").unwrap();
-            } else if !sent_keys && bytes.ends_with(b"\x1b[>1u") {
+            } else if !sent_keys && bytes.ends_with(b"\x1b[>5u") {
                 master.write_all(b"\x1b[27u:\x1b[58;3u").unwrap();
                 sent_keys = true;
             } else if bytes.ends_with(b"\x1b]11;?\x1b\\") {
                 master
                     .write_all(b"\x1b]1\x1b]11;rgb:1/8A/ffff\x1b\\k")
+                    .unwrap();
+                // Ctrl+h, Ctrl+Shift+h with and without a shifted codepoint, Ctrl+Shift+=.
+                master
+                    .write_all(b"\x1b[104;5u\x1b[104;6u\x1b[104:72;6u\x1b[61:43;6u")
                     .unwrap();
             }
         }
@@ -102,6 +106,13 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
             terminal.poll_event(Duration::from_secs(2)).unwrap(),
             Some(Event::Key(KeyCode::Char('k').into()))
         );
+        for expected in ["C-h", "C-H", "C-H", "C-+"] {
+            let event = terminal.poll_event(Duration::from_secs(2)).unwrap();
+            let Some(Event::Key(key)) = event else {
+                panic!("expected a key event, got {event:?}");
+            };
+            assert_eq!(crate::encode_key(key).as_deref(), Some(expected));
+        }
         terminal.set_mouse_capture(true).unwrap();
         terminal.suspend().unwrap();
         assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
@@ -206,11 +217,11 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
     assert_eq!(output.matches("\x1b[?1004l").count(), 3);
     assert_eq!(output.matches("\x1b[?u").count(), 2);
     assert_eq!(output.matches("\x1b]11;?\x1b\\").count(), 1);
-    assert_eq!(output.matches("\x1b[>1u").count(), 2);
+    assert_eq!(output.matches("\x1b[>5u").count(), 2);
     assert_eq!(output.matches("\x1b[<1u").count(), 2);
     for screen in output.split("\x1b[?1049h").skip(1).take(2) {
         let (screen, _) = screen.split_once("\x1b[?1049l").unwrap();
-        let (_, after_push) = screen.split_once("\x1b[>1u").unwrap();
+        let (_, after_push) = screen.split_once("\x1b[>5u").unwrap();
         assert!(after_push.contains("\x1b[<1u"));
     }
 }

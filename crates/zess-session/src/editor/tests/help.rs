@@ -682,15 +682,11 @@ fn the_git_sidebar_and_diff_editor_use_the_global_window_keys() {
                 ("-", "resize-shorter"),
                 ("+", "resize-taller"),
             ] {
-                assert!(matches!(
-                    keymap.resolve(&scopes, mode, &["C-w".into(), key.into()]),
-                    KeyResolution::Command(actual) if actual == command
-                ));
-                let held = keymap.resolve(&scopes, mode, &["C-w".into(), format!("C-{key}")]);
-                if key.chars().all(|ch| ch.is_ascii_lowercase()) {
-                    assert!(matches!(held, KeyResolution::Command(actual) if actual == command));
-                } else {
-                    assert!(matches!(held, KeyResolution::Unbound));
+                for suffix in [key.to_owned(), format!("C-{key}")] {
+                    assert!(matches!(
+                        keymap.resolve(&scopes, mode, &["C-w".into(), suffix]),
+                        KeyResolution::Command(actual) if actual == command
+                    ));
                 }
             }
         }

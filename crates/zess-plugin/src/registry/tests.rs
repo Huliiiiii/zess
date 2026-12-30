@@ -5,7 +5,6 @@ fn confirmation_rejects_unreachable_keys_and_unsupported_actions() {
     for (keys, command, argument) in [
         (vec!["g", "g"], Some("prompt.submit"), None),
         (vec!["C-Enter"], Some("prompt.submit"), None),
-        (vec!["C-Y"], Some("prompt.submit"), None),
         (vec!["y"], Some("prompt.submit"), Some("yes")),
         (vec!["y"], Some("prompt.clear"), None),
         (vec!["Esc"], None, None),

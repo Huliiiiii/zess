@@ -82,50 +82,6 @@ fn expanding_choices_checks_the_total_number_of_combinations() {
 }
 
 #[test]
-fn protocol_37_catalogs_preserve_both_chords_across_client_versions() {
-    let old = serde_json::json!({
-        "scopes": {},
-        "mappings": [{
-            "scope": "global", "mode": "normal", "command": "focus-left",
-            "keys": ["C-w", "h"], "ctrl_alias": ["C-w", "C-h"]
-        }]
-    });
-    let definition: KeymapDefinition = serde_json::from_value(old).unwrap();
-    let keymap = Keymap::from_definition(&definition, IdentityRegistry::default());
-    assert_eq!(
-        keymap
-            .effective_bindings(&["global"], "normal")
-            .iter()
-            .map(|binding| binding.keys.join(" "))
-            .collect::<Vec<_>>(),
-        ["C-w C-h", "C-w h"]
-    );
-
-    #[derive(Deserialize)]
-    struct LegacyCatalog {
-        mappings: Vec<LegacyMapping>,
-    }
-    #[derive(Deserialize)]
-    struct LegacyMapping {
-        keys: Vec<String>,
-        command: String,
-    }
-    let output = serde_json::to_value(keymap.definition()).unwrap();
-    let legacy: LegacyCatalog = serde_json::from_value(output).unwrap();
-    assert_eq!(
-        legacy
-            .mappings
-            .iter()
-            .map(|mapping| (mapping.keys.join(" "), mapping.command.as_str()))
-            .collect::<Vec<_>>(),
-        [
-            ("C-w h".into(), "focus-left"),
-            ("C-w C-h".into(), "focus-left")
-        ]
-    );
-}
-
-#[test]
 fn successive_keys_follow_the_prefix_and_restart_after_a_command_or_miss() {
     let mut keymap = Keymap::default();
     keymap.map(

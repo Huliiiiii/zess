@@ -176,24 +176,44 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
     "C-o                  Go to an older jump"
   ],
   [
-    "C-w +",
-    "C-w +                Increase pane height"
+    "C-w +, C-w C-+",
+    "C-w +, C-w C-+       Increase pane height"
   ],
   [
-    "C-w -",
-    "C-w -                Decrease pane height"
+    "C-w -, C-w C--",
+    "C-w -, C-w C--       Decrease pane height"
   ],
   [
-    "C-w <",
-    "C-w <                Decrease pane width"
+    "C-w <, C-w C-<",
+    "C-w <, C-w C-<       Decrease pane width"
   ],
   [
-    "C-w =",
-    "C-w =                Equalize pane sizes"
+    "C-w =, C-w C-=",
+    "C-w =, C-w C-=       Equalize pane sizes"
   ],
   [
-    "C-w >",
-    "C-w >                Increase pane width"
+    "C-w >, C-w C->",
+    "C-w >, C-w C->       Increase pane width"
+  ],
+  [
+    "C-w C-H, C-w H",
+    "C-w C-H, C-w H       Swap with the pane on the left"
+  ],
+  [
+    "C-w C-J, C-w J",
+    "C-w C-J, C-w J       Swap with the pane below"
+  ],
+  [
+    "C-w C-K, C-w K",
+    "C-w C-K, C-w K       Swap with the pane above"
+  ],
+  [
+    "C-w C-L, C-w L",
+    "C-w C-L, C-w L       Swap with the pane on the right"
+  ],
+  [
+    "C-w C-U, C-w U",
+    "C-w C-U, C-w U       Redo the last stack edit"
   ],
   [
     "C-w C-h, C-w h",
@@ -238,26 +258,6 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   [
     "C-w C-z, C-w z",
     "C-w C-z, C-w z       Toggle pane zoom"
-  ],
-  [
-    "C-w H",
-    "C-w H                Swap with the pane on the left"
-  ],
-  [
-    "C-w J",
-    "C-w J                Swap with the pane below"
-  ],
-  [
-    "C-w K",
-    "C-w K                Swap with the pane above"
-  ],
-  [
-    "C-w L",
-    "C-w L                Swap with the pane on the right"
-  ],
-  [
-    "C-w U",
-    "C-w U                Redo the last stack edit"
   ],
   [
     "space /",

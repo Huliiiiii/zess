@@ -931,15 +931,13 @@ fn encode_key(event: KeyEvent) -> Option<String> {
         KeyCode::End => "End".to_owned(),
         KeyCode::PageUp => "PageUp".to_owned(),
         KeyCode::PageDown => "PageDown".to_owned(),
-        KeyCode::Char(character) => {
-            let character = if modifiers.contains(KeyModifiers::CONTROL) {
-                character.to_ascii_lowercase()
-            } else {
-                character
-            };
+        KeyCode::Char(mut character) => {
             let mut prefix = String::new();
             if modifiers.contains(KeyModifiers::CONTROL) {
                 prefix.push_str("C-");
+                if modifiers.contains(KeyModifiers::SHIFT) {
+                    character = character.to_ascii_uppercase();
+                }
             }
             if modifiers.contains(KeyModifiers::ALT) {
                 prefix.push_str("A-");

@@ -808,14 +808,25 @@ fn an_open_session_confirmation_uses_the_current_workbench_bindings() {
 
     let mut registry = session_menu_registry();
     registry.binding("confirmation", "prompt", &["Enter"], "prompt.cancel");
-    registry.binding("confirmation", "prompt", &["!"], "prompt.submit");
+    registry.binding("confirmation", "prompt", &["C-Y"], "prompt.submit");
     let mut catalog = registry.binding_catalog();
     let keymap = catalog.bind_keymap(&zess_plugin::IdentityRegistry::default());
     let keys = zess_plugin::ConfirmationKeys::resolve(&keymap, &catalog.commands).unwrap();
     let frame = manager.frame(80, 24, HashMap::default(), false, Some(&keys));
-    assert!(frame.status.contains("[!] Confirm"));
+    assert!(frame.status.contains("[C-Y] Confirm"));
+    let control_y = |modifiers| ReceivedInput::Key(KeyEvent::new(KeyCode::Char('y'), modifiers));
     manager
-        .event(press(KeyCode::Char('!')), 80, 24, 3, Some(&keys))
+        .event(control_y(KeyModifiers::CONTROL), 80, 24, 3, Some(&keys))
+        .unwrap();
+    assert!(responses.lock().unwrap().is_empty());
+    manager
+        .event(
+            control_y(KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            80,
+            24,
+            3,
+            Some(&keys),
+        )
         .unwrap();
     assert_eq!(
         *responses.lock().unwrap(),

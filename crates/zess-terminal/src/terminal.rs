@@ -111,9 +111,12 @@ impl ScreenState {
         if enhance_keyboard {
             execute!(
                 writer,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                )
             )
-            .context("enable unambiguous Escape key reporting")?;
+            .context("enable enhanced keyboard reporting")?;
             self.restore_keyboard = Some(PopKeyboardEnhancementFlags);
         }
         self.bracketed_paste = true;

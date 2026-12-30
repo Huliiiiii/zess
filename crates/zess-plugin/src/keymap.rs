@@ -178,35 +178,7 @@ struct NamedMapping {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct KeymapDefinition {
     scopes: BTreeMap<String, String>,
-    #[serde(deserialize_with = "deserialize_mappings")]
     mappings: Vec<NamedMapping>,
-}
-
-fn deserialize_mappings<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<NamedMapping>, D::Error> {
-    // Early protocol 37 catalogs embedded the second sequence in its primary.
-    #[derive(Deserialize)]
-    struct WireMapping {
-        #[serde(flatten)]
-        mapping: NamedMapping,
-        #[serde(default, rename = "ctrl_alias")]
-        legacy_alias: Option<Vec<String>>,
-    }
-
-    let incoming = Vec::<WireMapping>::deserialize(deserializer)?;
-    let mut mappings = Vec::with_capacity(incoming.len());
-    for wire in incoming {
-        let primary = BindingId(mappings.len());
-        mappings.push(wire.mapping);
-        if let Some(keys) = wire.legacy_alias {
-            let mut alias = mappings[primary.0].clone();
-            alias.binding.keys = keys;
-            alias.binding.alias_of = Some(primary);
-            mappings.push(alias);
-        }
-    }
-    Ok(mappings)
 }
 
 pub struct Keymap {

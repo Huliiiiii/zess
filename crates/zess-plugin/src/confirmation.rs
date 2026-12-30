@@ -97,14 +97,11 @@ fn is_confirmation_key(key: &str) -> bool {
         | "Down" | "Home" | "End" | "PageUp" | "PageDown" | "space" | "C-space" | "A-space"
         | "C-A-space" => true,
         _ => {
-            let control = key.strip_prefix("C-");
-            let character = control.unwrap_or(key);
+            let character = key.strip_prefix("C-").unwrap_or(key);
             let character = character.strip_prefix("A-").unwrap_or(character);
-            character.parse::<char>().is_ok_and(|ch| {
-                !ch.is_whitespace()
-                    && ch.width().is_some_and(|width| width > 0)
-                    && (control.is_none() || !ch.is_ascii_uppercase())
-            })
+            character
+                .parse::<char>()
+                .is_ok_and(|ch| !ch.is_whitespace() && ch.width().is_some_and(|width| width > 0))
         }
     }
 }
