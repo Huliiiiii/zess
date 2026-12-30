@@ -1215,6 +1215,92 @@ fn commit_diff(commit: &str, focus: bool) -> HostRequest {
 }
 
 #[test]
+fn jumping_between_a_commit_diff_and_its_source_restores_both_positions() {
+    let mut terminal = Terminal::document("source");
+    terminal.state = workspace().1;
+    terminal.width = 200;
+    terminal.bindings(&[
+        ("global", "normal", &["g", "space"], "diff.edit-source"),
+        ("global", "normal", &["C-o"], "jump-backward"),
+        ("global", "normal", &["C-i"], "jump-forward"),
+    ]);
+    let commit = "a".repeat(40);
+    open_history(&mut terminal);
+    publish_history(&mut terminal, &[&commit], vec![commit_diff(&commit, true)]);
+    let subscription = terminal.workbench.pages.subscription().unwrap();
+    let (column, row) = cell(&terminal.render(), "old_tail");
+    for kind in [zess_ui::MouseKind::Press, zess_ui::MouseKind::Release] {
+        terminal.mouse(kind, (column + 3, row));
+    }
+    terminal.key("g");
+    terminal.key("space");
+    let (event, input) = terminal.last_update(subscription);
+    let ResourceEvent::CommitSource {
+        commit: revision,
+        path,
+        line,
+        fullscreen,
+    } = event
+    else {
+        panic!("a historical diff should request the selected revision");
+    };
+    assert_eq!(revision, "b".repeat(40));
+    assert_eq!(path, "second");
+    assert_eq!(line, 20);
+
+    terminal.state.buffers[1].kind = BufferKind::Snapshot {
+        id: zess_plugin::SnapshotId {
+            repository: "/project".into(),
+            commit: revision,
+            path,
+            blob: "c".repeat(40),
+        },
+        title: None,
+    };
+    terminal
+        .workbench
+        .apply_resource(
+            ResourceUpdate {
+                subscription_id: subscription,
+                generation: input.generation,
+                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                kind: ResourceUpdateKind::SourceNavigation,
+                document: Some(PageDocument {
+                    buffer_id: 8,
+                    line,
+                    fullscreen,
+                }),
+                document_scoped: false,
+                metadata: None,
+                output: PluginOutput::default(),
+            },
+            &terminal.state,
+        )
+        .unwrap();
+    let DocumentEvent::Snapshot(mut document) = snapshot(8) else {
+        unreachable!()
+    };
+    document.text = format!("{}old_tail\nold_end", "line\n".repeat(20));
+    document.readonly = true;
+    terminal
+        .workbench
+        .apply_document(DocumentEvent::Snapshot(document), &terminal.state)
+        .unwrap();
+    assert_eq!(terminal.workbench.documents.position(8, 1), Some((20, 0)));
+
+    terminal.key("C-o");
+    publish_history(&mut terminal, &[&commit], vec![commit_diff(&commit, false)]);
+    assert_eq!(buffers(&terminal.workbench, 1), [7]);
+    assert_eq!(cell(&terminal.render(), "old_tail"), (column, row));
+    let (text, view) = terminal.workbench.pages.preview_text().unwrap();
+    assert_eq!(text.text(), "old_name\nold_tail\nold_end");
+    assert_eq!(text.view(view).cursor(), (1, 3));
+    terminal.key("C-i");
+    assert_eq!(terminal.workbench.active_pane().unwrap().buffer_id, 8);
+    assert_eq!(terminal.workbench.documents.position(8, 1), Some((20, 0)));
+}
+
+#[test]
 fn jumping_back_from_a_commit_diff_returns_to_commits_before_older_text_jumps() {
     let mut terminal = Terminal::document("source\nsecond");
     terminal.native("goto-file-end");

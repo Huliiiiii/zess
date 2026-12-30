@@ -2137,7 +2137,8 @@ impl Pages {
                 true
             }
             "diff.edit-source" | "preview.open-source" => {
-                self.open_preview_source(name == "diff.edit-source");
+                let fullscreen = name == "diff.edit-source" && !page.is_git();
+                self.open_preview_source(fullscreen);
                 true
             }
             _ => false,

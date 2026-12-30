@@ -2430,7 +2430,7 @@ impl Workbench {
             };
             if self
                 .pane_pages(previous.view_id)
-                .is_some_and(Pages::is_workspace_search)
+                .is_some_and(|pages| pages.is_workspace_search() || pages.is_git_history())
                 || sidebar
             {
                 self.visit_jump_document(previous.view_id, document.buffer_id)?;
