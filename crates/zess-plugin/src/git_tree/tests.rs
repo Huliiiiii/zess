@@ -1,5 +1,5 @@
 use zess_filter::{Case, QueryKind};
-use zess_git::{TrackedChange, WorktreeEntryStatus};
+use zess_git::{CommitFileStatus, TrackedChange, WorktreeEntryStatus};
 
 use super::*;
 
@@ -172,6 +172,39 @@ fn rename_filter_highlights_the_source_path_and_destination_name() {
     );
     assert_eq!(row.prefix[0].style, zess_ui::MATCH_STYLE);
     assert_eq!(row.prefix[1].style, zess_ui::MATCH_STYLE);
+}
+
+#[test]
+fn commit_tree_filters_and_highlights_the_status_letter_without_the_score() {
+    for (status, code) in [
+        (CommitFileStatus::Renamed { similarity: 100 }, "R"),
+        (CommitFileStatus::Copied { similarity: 82 }, "C"),
+    ] {
+        let files = [CommitFile {
+            path: "new".into(),
+            original_path: Some("old".into()),
+            status,
+            additions: Some(0),
+            deletions: Some(0),
+        }];
+        let filter = PathFilter::compile(
+            &Query {
+                kind: QueryKind::Plain,
+                text: format!("{code} old"),
+            },
+            Case::Sensitive,
+        )
+        .unwrap();
+        let mut tree = GitTree::default();
+        tree.update(TreeFiles::Commit(&files, LineCountState::Ready), 1, &filter);
+        let rows = tree.rows();
+        let [row] = rows.as_slice() else {
+            panic!("the status letter and source name should match the file");
+        };
+        assert_eq!(row.prefix[0].text, code);
+        assert_eq!(row.prefix[0].style, zess_ui::MATCH_STYLE);
+        assert_eq!(row.matches.as_slice(), std::slice::from_ref(&(0..3)));
+    }
 }
 
 #[test]

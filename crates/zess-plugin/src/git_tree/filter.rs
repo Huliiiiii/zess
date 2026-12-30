@@ -1,4 +1,4 @@
-use std::{fmt::Write, ops::Range};
+use std::ops::Range;
 
 use crate::PathFilter;
 
@@ -32,7 +32,7 @@ impl FileMatches {
             candidate.push_str(index);
             candidate.push_str(worktree);
         } else if let TreeFile::Committed(file) = file {
-            write!(candidate, "{}", file.status).expect("Git status should format into a String");
+            candidate.push_str(file.status.code());
         }
         candidate.push(' ');
         let status_end = candidate.len();

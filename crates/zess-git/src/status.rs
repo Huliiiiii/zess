@@ -275,27 +275,30 @@ impl CommitFileStatus {
         })
     }
 
-    pub(crate) const fn has_original_path(self) -> bool {
-        matches!(self, Self::Renamed { .. } | Self::Copied { .. })
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Added => "A",
+            Self::Deleted => "D",
+            Self::Modified { .. } => "M",
+            Self::TypeChanged => "T",
+            Self::Renamed { .. } => "R",
+            Self::Copied { .. } => "C",
+            Self::Unmerged => "U",
+            Self::Unknown => "X",
+        }
     }
 }
 
 impl fmt::Display for CommitFileStatus {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.code())?;
         match self {
-            Self::Added => formatter.write_str("A"),
-            Self::Deleted => formatter.write_str("D"),
-            Self::Modified {
-                dissimilarity: None,
-            } => formatter.write_str("M"),
             Self::Modified {
                 dissimilarity: Some(score),
-            } => write!(formatter, "M{score:03}"),
-            Self::TypeChanged => formatter.write_str("T"),
-            Self::Renamed { similarity } => write!(formatter, "R{similarity:03}"),
-            Self::Copied { similarity } => write!(formatter, "C{similarity:03}"),
-            Self::Unmerged => formatter.write_str("U"),
-            Self::Unknown => formatter.write_str("X"),
+            }
+            | Self::Renamed { similarity: score }
+            | Self::Copied { similarity: score } => write!(formatter, "{score:03}"),
+            _ => Ok(()),
         }
     }
 }

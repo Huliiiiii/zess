@@ -45,7 +45,7 @@ impl TreeFile<'_> {
             }
             Self::Committed(file) => vec![Span {
                 base_style: None,
-                text: file.status.to_string(),
+                text: file.status.code().into(),
                 style: self.style().into(),
             }],
         };
