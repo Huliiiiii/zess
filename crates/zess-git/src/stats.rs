@@ -154,45 +154,6 @@ impl NativeGitQueries {
         Ok(counts)
     }
 
-    pub(super) fn git_commit_counts(
-        &self,
-        root: &Path,
-        oid: &str,
-        cancellation: &dyn Execution,
-    ) -> Result<HashMap<String, Option<LineStats>>> {
-        cancellation.check()?;
-        let repository = self
-            .libgit2_repository(root)
-            .with_context(|| format!("open Git repository at {}", root.display()))?
-            .context("Git repository not found")?;
-        let commit = repository
-            .revparse_single(oid)?
-            .peel_to_commit()
-            .context("read commit for line counts")?;
-        let tree = commit.tree()?;
-        let parent = if commit.parent_count() == 0 {
-            None
-        } else {
-            Some(commit.parent(0)?.tree()?)
-        };
-        let prefix = self.git_workspace_prefix(root, &repository)?;
-        let mut options = diff_options(&prefix);
-        let mut diff = repository
-            .diff_tree_to_tree(parent.as_ref(), Some(&tree), Some(&mut options))
-            .context("compare commit with its first parent")?;
-        cancellation.check()?;
-        diff.find_similar(Some(DiffFindOptions::new().renames(true)))
-            .context("detect renamed files")?;
-        // Commit name-status paths are repository-relative.
-        diff_counts(
-            &diff,
-            Path::new(""),
-            root,
-            self.file_system.as_ref(),
-            cancellation,
-        )
-    }
-
     pub(super) fn git_workspace_prefix(
         &self,
         workspace: &Path,

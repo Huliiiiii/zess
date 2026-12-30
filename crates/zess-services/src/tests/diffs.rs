@@ -647,6 +647,59 @@ fn historical_previews_reject_binary_large_and_symbolic_link_objects() {
 }
 
 #[test]
+fn historical_textconv_only_affects_the_configured_rendering_of_binary_files() {
+    let fixture = Fixture::new();
+    git(&fixture.0, &["init", "--quiet"]);
+    git(&fixture.0, &["config", "diff.external", ""]);
+    git(&fixture.0, &["config", "diff.converted.binary", "true"]);
+    git(
+        &fixture.0,
+        &["config", "diff.converted.textconv", "sed s/raw/converted/g"],
+    );
+    git(&fixture.0, &["config", "pager.diff", "false"]);
+    fs::write(fixture.0.join(".gitattributes"), "*.dat diff=converted\n").unwrap();
+    fs::write(
+        fixture.0.join("old.dat"),
+        "raw-old\ncommon\ncommon\ncommon\n",
+    )
+    .unwrap();
+    git(&fixture.0, &["add", "."]);
+    git(&fixture.0, &["commit", "--quiet", "-m", "before"]);
+    fs::rename(fixture.0.join("old.dat"), fixture.0.join("new.dat")).unwrap();
+    fs::write(
+        fixture.0.join("new.dat"),
+        "raw-new\ncommon\ncommon\ncommon\n",
+    )
+    .unwrap();
+    git(&fixture.0, &["add", "--all"]);
+    git(&fixture.0, &["commit", "--quiet", "-m", "after"]);
+    let mut services = fixture.services();
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
+    let files = services.call("git.commit-files", &json!({"commit":oid}));
+    assert_eq!(
+        files["files"],
+        json!([
+            {"path":"new.dat","status":"A","original_path":null,"additions":null,"deletions":null},
+            {"path":"old.dat","status":"D","original_path":null,"additions":null,"deletions":null},
+        ])
+    );
+    let query = json!({
+        "source":{"kind":"commit", "commit":oid},
+        "files":[{"path":"new.dat", "original_path":null}],
+    });
+    let diff = services.call("git.diff-files", &query);
+    let file = &diff["diff"]["files"][0];
+    assert!(
+        file["raw"]
+            .as_str()
+            .unwrap()
+            .ends_with("Binary files /dev/null and b/new.dat differ\n")
+    );
+    let rendered = file["rendered"]["text"].as_str().unwrap();
+    assert!(rendered.contains("converted-new"), "{rendered:?}");
+}
+
+#[test]
 fn root_commit_files_distinguish_text_line_counts_from_binary_files() {
     let fixture = Fixture::new();
     git(&fixture.0, &["init", "--quiet"]);
@@ -668,13 +721,12 @@ fn root_commit_files_distinguish_text_line_counts_from_binary_files() {
 }
 
 #[test]
-fn commit_files_remain_available_when_line_counts_fail() {
+fn commit_files_include_line_counts_in_a_partial_clone_with_local_objects() {
     let fixture = Fixture::new();
     git(&fixture.0, &["init", "--quiet"]);
     fs::write(fixture.0.join("note.txt"), "historical\n").unwrap();
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "root"]);
-    // Git and gix can read the local objects. libgit2 rejects this repository extension.
     git(&fixture.0, &["config", "core.repositoryformatversion", "1"]);
     git(&fixture.0, &["config", "extensions.partialClone", "origin"]);
     let mut services = fixture.services();
@@ -682,14 +734,9 @@ fn commit_files_remain_available_when_line_counts_fail() {
     let files = services.call("git.commit-files", &json!({"commit":oid}));
     assert_eq!(files["files"][0]["path"], "note.txt", "{files}");
     assert_eq!(files["files"][0]["status"], "A");
-    assert!(files["files"][0]["additions"].is_null());
-    assert!(
-        files["line_count_error"]
-            .as_str()
-            .unwrap()
-            .contains("extensions.partialclone"),
-        "{files}"
-    );
+    assert_eq!(files["files"][0]["additions"], 1);
+    assert_eq!(files["files"][0]["deletions"], 0);
+    assert!(files.get("line_count_error").is_none(), "{files}");
     let blob = services.call("git.blob", &json!({"commit":oid, "path":"note.txt"}));
     assert_eq!(blob["snapshot"]["text"], "historical\n", "{blob}");
 }
@@ -779,12 +826,13 @@ fn renamed_commit_files_preserve_paths_and_line_counts() {
     );
     assert_eq!(files["files"][0]["additions"], 1);
     assert_eq!(files["files"][0]["deletions"], 1);
+    let requested = format!("./{path}");
     let commit_patch = services.call(
         "git.commit-diff",
-        &json!({"commit":oid, "path":path, "original_path":original}),
+        &json!({"commit":oid, "path":requested, "original_path":format!("./{original}")}),
     );
     let text = commit_patch["text"].as_str().unwrap();
-    assert_eq!(commit_patch["path"], path);
+    assert_eq!(commit_patch["path"], requested);
     assert_eq!(
         text.lines()
             .filter(|line| line.starts_with("rename "))
@@ -804,6 +852,38 @@ fn renamed_commit_files_preserve_paths_and_line_counts() {
             " keep2",
             " keep3"
         ]
+    );
+}
+
+#[test]
+fn commit_line_counts_follow_git_when_the_rename_limit_splits_moves_into_adds_and_deletes() {
+    let fixture = Fixture::new();
+    git(&fixture.0, &["init", "--quiet"]);
+    git(&fixture.0, &["config", "diff.renameLimit", "1"]);
+    for name in ["a", "b"] {
+        fs::write(fixture.0.join(name), format!("{name}\nkeep\nkeep\n")).unwrap();
+    }
+    git(&fixture.0, &["add", "."]);
+    git(&fixture.0, &["commit", "--quiet", "-m", "base"]);
+    for (old, new) in [("a", "c"), ("b", "d")] {
+        fs::remove_file(fixture.0.join(old)).unwrap();
+        fs::write(fixture.0.join(new), format!("{old}\nkeep\nkeep\nnew\n")).unwrap();
+    }
+    git(&fixture.0, &["add", "--all"]);
+    git(&fixture.0, &["commit", "--quiet", "-m", "moves"]);
+
+    let mut services = fixture.services();
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
+    let files = services.call("git.commit-files", &json!({"commit":oid}));
+    assert_eq!(
+        files["files"],
+        json!([
+            {"path":"a","status":"D","original_path":null,"additions":0,"deletions":3},
+            {"path":"b","status":"D","original_path":null,"additions":0,"deletions":3},
+            {"path":"c","status":"A","original_path":null,"additions":4,"deletions":0},
+            {"path":"d","status":"A","original_path":null,"additions":4,"deletions":0},
+        ]),
+        "{files}"
     );
 }
 

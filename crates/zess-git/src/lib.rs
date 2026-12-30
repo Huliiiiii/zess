@@ -93,6 +93,8 @@ impl ComparisonContent<String> {
     }
 }
 
+mod commit_files;
+pub use commit_files::CommitComparison;
 pub mod ignore;
 mod live_diff;
 mod staged_diff;
@@ -569,7 +571,7 @@ impl Repository {
         let renderer = options
             .map(|options| self.diff_renderer(options, cancellation))
             .transpose()?;
-        let commit = match source {
+        let mut commit = match source {
             DiffSource::Changes { .. } => None,
             DiffSource::Commit { .. } if files.is_empty() => None,
             DiffSource::Commit { commit } => {
@@ -580,7 +582,10 @@ impl Repository {
                         validate_relative(original)?;
                     }
                 }
-                Some((oid, self.commit_parent(oid, cancellation)?))
+                Some(
+                    self.queries
+                        .commit_comparison(&self.root, oid, cancellation)?,
+                )
             }
         };
         let mut diffs = Vec::with_capacity(files.len());
@@ -593,18 +598,10 @@ impl Repository {
                     Some(*side),
                     cancellation,
                 )?,
-                DiffSource::Commit { .. } => {
-                    let (oid, parent) = commit
-                        .as_ref()
-                        .expect("a commit source should have its validated first parent");
-                    self.commit_diff_from_parent(
-                        oid,
-                        parent.as_deref(),
-                        &target.path,
-                        target.original_path.as_deref(),
-                        cancellation,
-                    )?
-                }
+                DiffSource::Commit { .. } => commit
+                    .as_mut()
+                    .expect("a non-empty historical diff has a commit comparison")
+                    .patch(&target.path, target.original_path.as_deref())?,
             };
             let rendered = if let Some(renderer) = &renderer {
                 renderer.render(self, source, target, &raw, cancellation)?
@@ -620,7 +617,7 @@ impl Repository {
         cancellation.check()?;
         // Script queries supply a renderer and must keep the public result shape unchanged.
         let commit_parent = if renderer.is_none() {
-            commit.and_then(|(_, parent)| parent)
+            commit.and_then(|comparison| comparison.parent())
         } else {
             None
         };
@@ -718,85 +715,9 @@ impl Repository {
         cancellation: &impl Execution,
     ) -> Result<CommitFileList> {
         let oid = commit_oid(commit)?;
-        let parent = self.commit_parent(oid, cancellation)?;
-        let output = self.commit_diff_output(
-            oid,
-            parent.as_deref(),
-            "--name-status",
-            &["."],
-            cancellation,
-        )?;
-        let mut fields = output
-            .split(|byte| *byte == 0)
-            .filter(|field| !field.is_empty());
-        let prefix = self.git_checked(&["rev-parse", "--show-prefix"], cancellation)?;
-        let prefix = std::str::from_utf8(&prefix)?.trim_end_matches('\n');
-        let mut files = Vec::new();
-        let mut skipped = 0;
-        while let Some(status) = fields.next() {
-            cancellation.check()?;
-            let status = CommitFileStatus::from_name_status(status)?;
-            let first = fields.next().context("missing commit path")?;
-            let (path, original) = if status.has_original_path() {
-                (
-                    fields
-                        .next()
-                        .context("missing rename or copy destination")?,
-                    Some(first),
-                )
-            } else {
-                (first, None)
-            };
-            let Some(path) = path.strip_prefix(prefix.as_bytes()) else {
-                continue;
-            };
-            let original = original.and_then(|path| path.strip_prefix(prefix.as_bytes()));
-            let (Ok(path), Ok(original)) = (
-                std::str::from_utf8(path),
-                original.map(std::str::from_utf8).transpose(),
-            ) else {
-                skipped += 1;
-                continue;
-            };
-            files.push(CommitFile {
-                path: path.into(),
-                status,
-                original_path: original.map(str::to_owned),
-                additions: None,
-                deletions: None,
-            });
-        }
-        let stats = self
-            .queries
-            .commit_counts(&self.root, oid, cancellation)
-            .and_then(|mut counts| {
-                files
-                    .iter()
-                    .map(|file| {
-                        counts
-                            .remove(&format!("{prefix}{}", file.path))
-                            .with_context(|| {
-                                format!("missing commit line counts for {}", file.path)
-                            })
-                    })
-                    .collect::<Result<Vec<_>>>()
-            });
-        cancellation.check()?;
-        let line_count_error = match stats {
-            Ok(stats) => {
-                for (file, stats) in files.iter_mut().zip(stats) {
-                    file.additions = stats.map(|stats| stats.additions);
-                    file.deletions = stats.map(|stats| stats.deletions);
-                }
-                None
-            }
-            Err(error) => Some(error.context(format!("count changed lines in commit {commit}"))),
-        };
-        Ok(CommitFileList {
-            files,
-            path_warning: path_warning(skipped),
-            line_count_error,
-        })
+        self.queries
+            .commit_comparison(&self.root, oid, cancellation)?
+            .file_list(cancellation)
     }
 
     pub fn commit_files(
@@ -821,31 +742,15 @@ impl Repository {
     ) -> Result<String> {
         let oid = commit_oid(commit)?;
         validate_relative(path)?;
-        let mut paths = vec![path];
         if let Some(original) = original_path {
             validate_relative(original)?;
-            paths.push(original);
         }
-        let parent = self.commit_parent(oid, cancellation)?;
-        let output =
-            self.commit_diff_output(oid, parent.as_deref(), "--patch", &paths, cancellation)?;
-        Ok(String::from_utf8_lossy(&output).into_owned())
-    }
-
-    fn commit_diff_from_parent(
-        &self,
-        oid: &str,
-        parent: Option<&str>,
-        path: &str,
-        original_path: Option<&str>,
-        cancellation: &impl Execution,
-    ) -> Result<String> {
-        let mut paths = vec![path];
-        if let Some(original) = original_path {
-            paths.push(original);
-        }
-        let output = self.commit_diff_output(oid, parent, "--patch", &paths, cancellation)?;
-        Ok(String::from_utf8_lossy(&output).into_owned())
+        let mut comparison = self
+            .queries
+            .commit_comparison(&self.root, oid, cancellation)?;
+        let patch = comparison.patch(path, original_path)?;
+        cancellation.check()?;
+        Ok(patch)
     }
 
     pub fn blob(
@@ -870,38 +775,6 @@ impl Repository {
             );
         }
         Ok(output.stdout)
-    }
-
-    fn commit_parent(&self, oid: &str, cancellation: &impl Execution) -> Result<Option<String>> {
-        self.queries.commit_parent(&self.root, oid, cancellation)
-    }
-
-    fn commit_diff_output(
-        &self,
-        oid: &str,
-        parent: Option<&str>,
-        format: &str,
-        paths: &[&str],
-        cancellation: &impl Execution,
-    ) -> Result<Vec<u8>> {
-        let mut args = vec!["--literal-pathspecs"];
-        if let Some(parent) = parent {
-            args.extend(["diff", parent, oid]);
-        } else {
-            args.extend(["diff-tree", "--root", "--no-commit-id", "-r", oid]);
-        }
-        args.extend([
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-relative",
-            "-M",
-            "-z",
-            format,
-            "--",
-        ]);
-        args.extend_from_slice(paths);
-        self.git_checked(&args, cancellation)
     }
 
     fn path(&self, relative: &str) -> Result<PathBuf> {

@@ -7,6 +7,7 @@ use std::{
 use anyhow::{Context, Result};
 use zess_platform::FileSystem;
 
+use crate::commit_files::{Changes, CommitComparison};
 use crate::ignore::IgnoreFiles;
 use crate::{Blob, BlobRead, Execution, GitWorktreeSnapshot, LineStats, WorktreeDirectories};
 
@@ -40,12 +41,6 @@ pub trait GitQueries: Send + Sync {
         snapshot: &GitWorktreeSnapshot,
         execution: &dyn Execution,
     ) -> Result<HashMap<String, Option<LineStats>>>;
-    fn commit_counts(
-        &self,
-        root: &Path,
-        commit: &str,
-        execution: &dyn Execution,
-    ) -> Result<HashMap<String, Option<LineStats>>>;
     fn blob(
         &self,
         root: &Path,
@@ -53,12 +48,12 @@ pub trait GitQueries: Send + Sync {
         path: &str,
         execution: &dyn Execution,
     ) -> Result<BlobRead>;
-    fn commit_parent(
+    fn commit_comparison(
         &self,
         root: &Path,
         commit: &str,
         execution: &dyn Execution,
-    ) -> Result<Option<String>>;
+    ) -> Result<CommitComparison>;
 }
 
 impl WorktreeDirectories {
@@ -124,11 +119,15 @@ fn find_gitfile(root: &Path, filesystem: &dyn FileSystem) -> Result<Option<Workt
 /// Uses native libgit2/gix repository IO; `FileSystem` supplies path and size checks.
 pub struct NativeGitQueries {
     pub(crate) file_system: Arc<dyn FileSystem>,
+    pub(super) history: Mutex<Option<Arc<Changes>>>,
 }
 
 impl NativeGitQueries {
     pub fn new(file_system: Arc<dyn FileSystem>) -> Self {
-        Self { file_system }
+        Self {
+            file_system,
+            history: Mutex::default(),
+        }
     }
 
     pub(super) fn libgit2_repository(&self, root: &Path) -> Result<Option<git2::Repository>> {
@@ -230,15 +229,6 @@ impl GitQueries for NativeGitQueries {
         self.git_worktree_counts(snapshot, execution)
     }
 
-    fn commit_counts(
-        &self,
-        root: &Path,
-        commit: &str,
-        execution: &dyn Execution,
-    ) -> Result<HashMap<String, Option<LineStats>>> {
-        self.git_commit_counts(root, commit, execution)
-    }
-
     fn blob(
         &self,
         root: &Path,
@@ -251,19 +241,26 @@ impl GitQueries for NativeGitQueries {
             .file_system
             .canonicalize(&worktree.context("Git repository has no working directory")?)?;
         let prefix = root.strip_prefix(&repository_root)?;
-        let tree = repository
-            .find_object(gix::ObjectId::from_hex(oid.as_bytes())?)?
-            .peel_to_tree()?;
-        let Some(entry) = tree.lookup_entry_by_path(prefix.join(path))? else {
-            return Ok(BlobRead::Missing);
+        let id = gix::ObjectId::from_hex(oid.as_bytes())?;
+        let known = self
+            .history
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|changes| changes.root == root && changes.git_dir == repository.git_dir())
+            .and_then(|changes| changes.entry(id, path));
+        let (mode, blob) = if let Some(entry) = known {
+            (entry.mode, entry.id)
+        } else {
+            let tree = repository.find_object(id)?.peel_to_tree()?;
+            let Some(entry) = tree.lookup_entry_by_path(prefix.join(path))? else {
+                return Ok(BlobRead::Missing);
+            };
+            (entry.mode(), entry.object_id())
         };
-        if !matches!(
-            entry.mode().kind(),
-            gix::objs::tree::EntryKind::Blob | gix::objs::tree::EntryKind::BlobExecutable
-        ) {
+        if !mode.is_blob() {
             return Ok(BlobRead::UnsupportedObject);
         }
-        let blob = entry.object_id();
         let repository_root = repository_root
             .to_str()
             .context("Git repository path is not UTF-8")?
@@ -298,19 +295,12 @@ impl GitQueries for NativeGitQueries {
         }))
     }
 
-    fn commit_parent(
+    fn commit_comparison(
         &self,
         root: &Path,
         oid: &str,
         cancellation: &dyn Execution,
-    ) -> Result<Option<String>> {
-        cancellation.check()?;
-        let (repository, _) = gix_repository(root, self.file_system.as_ref())?;
-        let commit = repository
-            .find_object(gix::ObjectId::from_hex(oid.as_bytes())?)?
-            .peel_to_commit()?;
-        let parent = commit.parent_ids().next().map(|oid| oid.to_string());
-        cancellation.check()?;
-        Ok(parent)
+    ) -> Result<CommitComparison> {
+        CommitComparison::open(self, root, oid, cancellation)
     }
 }

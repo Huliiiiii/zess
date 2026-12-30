@@ -46,26 +46,17 @@ impl GitQueries for Queries {
         )]))
     }
 
-    fn commit_counts(
-        &self,
-        _: &Path,
-        _: &str,
-        _: &dyn Execution,
-    ) -> anyhow::Result<HashMap<String, Option<LineStats>>> {
-        anyhow::bail!("no commit query in this scenario")
-    }
-
     fn blob(&self, _: &Path, _: &str, _: &str, _: &dyn Execution) -> anyhow::Result<BlobRead> {
         anyhow::bail!("no blob query in this scenario")
     }
 
-    fn commit_parent(
+    fn commit_comparison(
         &self,
         _: &Path,
         _: &str,
         _: &dyn Execution,
-    ) -> anyhow::Result<Option<String>> {
-        anyhow::bail!("no parent query in this scenario")
+    ) -> anyhow::Result<zess_git::CommitComparison> {
+        anyhow::bail!("no commit comparison in this scenario")
     }
 }
 

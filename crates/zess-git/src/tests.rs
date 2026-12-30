@@ -315,6 +315,110 @@ fn git_queries_and_patch_staging_preserve_path_whitespace() {
     assert_eq!(blob.bytes.as_slice(), b"old\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn historical_type_changes_compare_each_side_with_an_empty_file() {
+    let repo = Repository::new();
+    repo.commit("source\ntext\n");
+    fs::remove_file(repo.0.join("file")).unwrap();
+    std::os::unix::fs::symlink("target", repo.0.join("file")).unwrap();
+    repo.git(&["add", "file"]);
+    repo.git(&["commit", "--quiet", "-m", "link"]);
+    let oid = repo.git(&["rev-parse", "HEAD"]);
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let files = repository.commit_files(oid.trim(), &Execute).unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(matches!(
+        files[0].status,
+        crate::CommitFileStatus::TypeChanged
+    ));
+    assert_eq!(files[0].additions, Some(1));
+    assert_eq!(files[0].deletions, Some(2));
+    let patch = repository
+        .commit_diff(oid.trim(), "file", None, &Execute)
+        .unwrap();
+    assert!(patch.contains("deleted file mode 100644\n"));
+    assert!(patch.contains("new file mode 120000\n"));
+    assert!(patch.ends_with("@@ -0,0 +1 @@\n+target\n\\ No newline at end of file\n"));
+}
+
+#[test]
+fn historical_rename_patches_and_sources_use_the_objects_from_the_file_list() {
+    let repo = Repository::new();
+    repo.commit("old\nkeep\nkeep\nkeep\n");
+    repo.git(&["mv", "file", "renamed"]);
+    fs::write(repo.0.join("renamed"), "new\nkeep\nkeep\nkeep\n").unwrap();
+    repo.git(&["commit", "--quiet", "-am", "rename"]);
+    let oid = repo.git(&["rev-parse", "HEAD"]);
+    let parent = repo.git(&["rev-parse", "HEAD^"]);
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let files = repository.commit_files(oid.trim(), &Execute).unwrap();
+    let [file] = files.as_slice() else {
+        panic!("the edited rename should produce a single comparison");
+    };
+    assert_eq!(file.original_path.as_deref(), Some("file"));
+    assert_eq!(file.path, "renamed");
+
+    // The repository can still supply the two blobs after losing the trees.
+    for revision in ["HEAD^{tree}", "HEAD^^{tree}"] {
+        let tree = repo.git(&["rev-parse", revision]);
+        let (directory, name) = tree.trim().split_at(2);
+        fs::remove_file(repo.0.join(".git/objects").join(directory).join(name)).unwrap();
+    }
+    let patch = repository
+        .commit_diff(
+            oid.trim(),
+            &file.path,
+            file.original_path.as_deref(),
+            &Execute,
+        )
+        .unwrap();
+    assert!(patch.contains("-old\n+new\n"));
+    for (commit, path, first_line) in [(parent, "file", "old"), (oid, "renamed", "new")] {
+        let crate::BlobRead::File(blob) = repository.blob(commit.trim(), path, &Execute).unwrap()
+        else {
+            panic!("the historical source should still be readable");
+        };
+        assert_eq!(
+            blob.bytes.as_slice(),
+            format!("{first_line}\nkeep\nkeep\nkeep\n").as_bytes()
+        );
+    }
+}
+
+#[test]
+fn missing_historical_blobs_leave_the_file_list_available_without_counts() {
+    let repo = Repository::new();
+    repo.commit("unavailable content\n");
+    let oid = repo.git(&["rev-parse", "HEAD"]);
+    let blob = repo.git(&["rev-parse", "HEAD:file"]);
+    let (directory, name) = blob.trim().split_at(2);
+    fs::remove_file(repo.0.join(".git/objects").join(directory).join(name)).unwrap();
+
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let list = repository.commit_file_list(oid.trim(), &Execute).unwrap();
+    assert!(list.line_count_error.is_some());
+    assert_eq!(list.files.len(), 1);
+    assert_eq!(list.files[0].path, "file");
+    assert_eq!(list.files[0].line_stats(), None);
+}
+
+#[test]
+fn historical_counts_and_patch_include_changes_to_the_final_newline() {
+    let repo = Repository::new();
+    repo.commit("same");
+    repo.commit("same\n");
+    let oid = repo.git(&["rev-parse", "HEAD"]);
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let files = repository.commit_files(oid.trim(), &Execute).unwrap();
+    assert_eq!(files[0].additions, Some(1));
+    assert_eq!(files[0].deletions, Some(1));
+    let patch = repository
+        .commit_diff(oid.trim(), "file", None, &Execute)
+        .unwrap();
+    assert!(patch.ends_with("@@ -1 +1 @@\n-same\n\\ No newline at end of file\n+same\n"));
+}
+
 #[test]
 fn git_queries_use_the_worktree_and_its_separate_metadata() {
     let fixture = Repository::new();
