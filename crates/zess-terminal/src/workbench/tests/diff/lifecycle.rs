@@ -127,21 +127,28 @@ fn a_diff_keeps_its_unsaved_worktree_while_waiting_for_the_first_snapshot() {
 fn open_combined_project_diff() -> (Workbench, SessionSnapshot, u64) {
     let mut state = SessionSnapshot::default();
     state.editor_options.mouse = true;
+    let (workbench, subscription, _) = open_combined_note(&state);
+    (workbench, state, subscription)
+}
+
+fn open_combined_note(state: &SessionSnapshot) -> (Workbench, u64, zess_git::GitWorktreeSnapshot) {
     let mut workbench = Workbench {
         panes: Some(DocumentPanes::new(1, 7)),
         ..Default::default()
     };
     text_bindings(&mut workbench);
-    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, state);
+    let files = ["note.txt"];
+    let before = git_worktree_snapshot(state, &files, &files, &files);
     publish_project_sidebar(
         &mut workbench,
-        &state,
+        state,
         subscription,
         generation,
-        git_worktree_snapshot(&state, &["note.txt"], &["note.txt"], &["note.txt"]),
+        before.clone(),
         &[],
     );
-    (workbench, state, subscription)
+    (workbench, subscription, before)
 }
 
 fn publish_staged_first_line(
@@ -497,6 +504,158 @@ fn an_exact_index_to_live_change_skips_unstage_and_stages_the_live_text() {
         zess_git::stage_changes(index, live, &request.changes).unwrap(),
         "working\ncontext\nlast\n"
     );
+}
+
+#[test]
+fn staging_selected_additions_advances_within_the_same_combined_and_unstaged_hunk() {
+    let state = SessionSnapshot {
+        workspace_root: "/repo".into(),
+        editor_options: zess_plugin::EditorOptions {
+            mouse: true,
+            ..Default::default()
+        },
+        buffers: vec![zess_protocol::BufferSummary {
+            id: 7,
+            kind: BufferKind::Text {
+                path: Some("/repo/note.txt".into()),
+            },
+            modified: false,
+            deleted: false,
+            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            diagnostics: None,
+        }],
+        ..Default::default()
+    };
+    let (mut workbench, _, before) = open_combined_note(&state);
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    let head = "old\ncontext\n";
+    let index = "indexed\ncontext\n";
+    let live = "indexed\n\npending\ncontext\n";
+    publish_project_file(&mut workbench, &state, &unstaged, 7, index, live);
+    workbench.render(&state, 100, 12).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_staged_first_line(&mut workbench, &state, &staged, head, index);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old");
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "indexed");
+    }
+    workbench.key("v", &state, 100).unwrap();
+    command(&mut workbench, &state, "select-lines");
+    assert!(command(&mut workbench, &state, "git.diff.stage-hunk").is_empty());
+    assert!(workbench.documents.requests().is_empty());
+    assert_eq!(workbench.documents.position(7, 1), Some((1, 0)));
+    assert!(!workbench.git_has_selection(&state));
+
+    command(&mut workbench, &state, "git.diff.show-unstaged");
+    for key in ["v", "space", "g", "a"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            request,
+            sequence,
+            version,
+            ..
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("the blank addition should produce one stage request");
+    };
+    let written = zess_git::stage_changes(index, live, &request.changes).unwrap();
+    assert_eq!(written, "indexed\n\ncontext\n");
+    let files = ["note.txt"];
+    let snapshot = index_snapshot("note.txt", "written", &written);
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id: 7,
+                sequence: *sequence,
+                version: *version,
+                snapshot: snapshot.clone(),
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &files, &files, &files),
+                    Some(&before),
+                )),
+            },
+            &state,
+        )
+        .unwrap();
+    let [refresh] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(refresh.2, DiffSide::Unstaged);
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &refresh,
+        7,
+        GitComparison::Unstaged {
+            target: refresh.3.clone(),
+            baseline: snapshot,
+        },
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while workbench.documents.position(7, 1) != Some((2, 0)) {
+        workbench.poll_git_comparison();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected the pending addition after the Index refresh, got {:?}",
+            workbench.documents.position(7, 1)
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn staging_an_indexed_line_advances_to_the_remaining_worktree_deletion() {
+    for (index, start) in [
+        ("indexed\nctx\nstaged-A\nB\nend\n", "indexed"),
+        ("indexed\nctx\nB\nend\n", "indexed"),
+        ("indexed\nctx\nB\nend\n", "A"),
+    ] {
+        let (mut workbench, state, _) = open_combined_project_diff();
+        let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+        let head = "old\nctx\nA\nB\nend\n";
+        let live = index.replace("B\n", "");
+        publish_project_file(&mut workbench, &state, &unstaged, 7, index, &live);
+        workbench.render(&state, 100, 12).unwrap();
+        let [staged] = comparison_reads(&workbench).try_into().unwrap();
+        publish_project_file(&mut workbench, &state, &staged, 9, head, index);
+        let frame = project_frame_with_deletion(&mut workbench, &state, "old");
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            mouse(&mut workbench, &state, &frame, kind, start);
+        }
+        workbench.key("v", &state, 100).unwrap();
+        assert!(command(&mut workbench, &state, "git.diff.stage-hunk").is_empty());
+        assert!(workbench.documents.requests().is_empty());
+        let (baseline, _) = workbench.active_git_baseline().unwrap();
+        assert_eq!(baseline.view(BASELINE_VIEW).cursor().0, 3);
+    }
+}
+
+#[test]
+fn staging_only_context_clears_the_selection_and_advances_without_writing() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "old\ncontext\ntail\n",
+        "new\ncontext\nadded\ntail\n",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, HunkMotion::Last.id());
+    workbench.key("k", &state, 100).unwrap();
+    workbench.key("v", &state, 100).unwrap();
+    assert!(workbench.git_has_selection(&state));
+    assert_eq!(workbench.documents.position(7, 1), Some((1, 0)));
+    let effects = command(&mut workbench, &state, "git.diff.stage-hunk");
+    assert!(effects.is_empty());
+    assert!(workbench.documents.requests().is_empty());
+    assert!(!workbench.git_has_selection(&state));
+    assert_eq!(workbench.documents.position(7, 1), Some((2, 0)));
 }
 
 #[test]

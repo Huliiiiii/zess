@@ -226,22 +226,8 @@ fn map_selected_lines(
                 continue;
             }
         }
-        let position =
-            split.partition_point(|item| side.comparison_ranges(&item.lines).0.end <= row);
-        let dest = if let Some((source, target)) = split
-            .get(position)
-            .map(|item| side.comparison_ranges(&item.lines))
-            && source.contains(&row)
-        {
-            if source.len() != target.len() {
-                continue;
-            }
-            target.start + (row - source.start)
-        } else if let Some(previous) = split[..position].last() {
-            let (source, target) = side.comparison_ranges(&previous.lines);
-            target.end + (row - source.end)
-        } else {
-            row
+        let Some(dest) = corresponding_row(split, side, row) else {
+            continue;
         };
         if let Some(last) = mapped.last_mut()
             && *last.end() + 1 == dest
@@ -252,6 +238,27 @@ fn map_selected_lines(
         }
     }
     SelectedLines::Ranges(mapped)
+}
+
+pub(super) fn corresponding_row(
+    split: &[AlignedChange],
+    side: SectionSource,
+    row: usize,
+) -> Option<usize> {
+    let position = split.partition_point(|item| side.comparison_ranges(&item.lines).0.end <= row);
+    if let Some((source, target)) = split
+        .get(position)
+        .map(|item| side.comparison_ranges(&item.lines))
+        && source.contains(&row)
+    {
+        return (source.len() == target.len()).then(|| target.start + (row - source.start));
+    }
+    if let Some(previous) = split[..position].last() {
+        let (source, target) = side.comparison_ranges(&previous.lines);
+        Some(target.end + (row - source.end))
+    } else {
+        Some(row)
+    }
 }
 
 // Compare both changes in live document coordinates. A deletion occupies

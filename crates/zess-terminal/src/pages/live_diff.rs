@@ -36,6 +36,7 @@ mod selection;
 mod words;
 pub(super) use patch::PatchProjection;
 pub(crate) use project::{CombinedSection, SectionSelection, SectionViewport};
+pub(crate) use project_hunks::StageTarget;
 pub(crate) use selection::ProjectHunks;
 use selection::{DiffSelection, SelectedLines};
 #[cfg(test)]

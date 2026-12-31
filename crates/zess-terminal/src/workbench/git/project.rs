@@ -19,7 +19,7 @@ use crate::{
     multi_buffer::{FileHeader, SectionLayout, SectionPosition, file_header},
     pages::live_diff::{
         CombinedSection, Layout, ProjectHunks, SectionSelection, SectionSource, SectionViewport,
-        SourcePosition, ViewportAnchor, hunk_source,
+        SourcePosition, StageTarget, ViewportAnchor, hunk_source,
     },
     statusline::{LOADING_DELAY, Statuslines, Target},
     workbench::presentation::add_rows,
@@ -174,6 +174,11 @@ impl HunkJumpKind {
     }
 }
 
+enum HunkDestination {
+    Motion(zess_git::LineChange),
+    Stage(StageTarget),
+}
+
 struct HunkJump {
     kind: HunkJumpKind,
     motion: HunkMotion,
@@ -181,7 +186,7 @@ struct HunkJump {
     baseline: bool,
     cursor: Option<(SectionSource, usize)>,
     remaining: usize,
-    destination: Option<(usize, zess_git::LineChange)>,
+    destination: Option<(usize, HunkDestination)>,
 }
 
 #[derive(Clone, Copy)]
@@ -423,16 +428,31 @@ impl HunkAction {
     }
 }
 
-#[derive(Default)]
+#[derive(PartialEq, Eq)]
+enum PatchOutcome {
+    KeepCursor,
+    Advance,
+}
+
 struct ProjectPatch<'a> {
     documents: Vec<(&'a DiffEditor, ProjectHunks)>,
     changes: Vec<ProjectChange>,
+    outcome: PatchOutcome,
 }
 
 impl<'a> ProjectPatch<'a> {
     fn selected(git: &'a GitWorkspace, action: HunkAction, documents: &Documents) -> Result<Self> {
         let project = git.project().expect("the Project Diff owns the comparison");
-        let mut patch = Self::default();
+        let mut patch = Self {
+            documents: Vec::new(),
+            changes: Vec::new(),
+            outcome: match action {
+                HunkAction::Stage => PatchOutcome::Advance,
+                HunkAction::Unstage | HunkAction::Toggle | HunkAction::Restore => {
+                    PatchOutcome::KeepCursor
+                }
+            },
+        };
         for file in project.patch_files() {
             let hunks = project.selected_hunks(file, documents)?;
             if hunks.is_empty() {
@@ -459,6 +479,9 @@ impl<'a> ProjectPatch<'a> {
                 patch.changes.push(hunks.unstage(editor, documents)?);
                 continue;
             }
+            if action == HunkAction::Toggle {
+                patch.outcome = PatchOutcome::Advance;
+            }
             if action != HunkAction::Restore && editor.is_worktree_deleted() {
                 let (file_path, index, selection) = hunks.deletion(editor)?;
                 patch.changes.push(ProjectChange::StageDeletion {
@@ -480,6 +503,12 @@ impl<'a> ProjectPatch<'a> {
             }
         }
 
+        if action == HunkAction::Toggle {
+            ensure!(
+                !patch.documents.is_empty() || !patch.changes.is_empty(),
+                "select a Git change"
+            );
+        }
         Ok(patch)
     }
 }
@@ -1020,6 +1049,15 @@ impl ProjectDiff {
         }
     }
 
+    fn index_comparisons(&self, file: usize) -> Option<(&DiffEditor, &DiffEditor)> {
+        self.combined_editor(file)?;
+        let entry = &self.files[file];
+        Some((
+            entry.editor(DiffSide::Staged, &self.editors)?,
+            entry.editor(DiffSide::Unstaged, &self.editors)?,
+        ))
+    }
+
     fn selected_hunks(&self, file: usize, documents: &Documents) -> Result<ProjectHunks> {
         ensure!(
             self.section_fresh(file),
@@ -1040,17 +1078,7 @@ impl ProjectDiff {
         } else {
             None
         };
-        let combined = if self.combined_editor(file).is_some() {
-            let source = |side| {
-                self.files[file]
-                    .editor(side, &self.editors)
-                    .context("wait for the Git comparison to finish")
-            };
-            Some((source(DiffSide::Staged)?, source(DiffSide::Unstaged)?))
-        } else {
-            None
-        };
-        editor.project_selection(documents, selection.as_ref(), combined)
+        editor.project_selection(documents, selection.as_ref(), self.index_comparisons(file))
     }
 
     pub(super) fn selection_side(&self, documents: &Documents) -> Option<DiffSide> {
@@ -2331,8 +2359,20 @@ impl ProjectDiff {
             editor
                 .section_source(documents, edge.source)
                 .map(|text| (edge.source, text.rope().char_to_line(edge.offset)))
-        } else {
+        } else if editor.in_select_mode(documents) {
             editor.patch_selection_end(documents)
+        } else {
+            editor
+                .cursor_source_line(documents)
+                .ok()
+                .map(|(source, line)| {
+                    let last = editor
+                        .project_hunks()
+                        .map(|change| source.comparison_ranges(change).0)
+                        .find(|rows| rows.contains(&line))
+                        .map_or(line, |rows| rows.end - 1);
+                    (source, last)
+                })
         };
         let mut jump = HunkJump {
             kind: HunkJumpKind::Stage { pending },
@@ -2371,19 +2411,22 @@ impl ProjectDiff {
                 return;
             }
             if let Some(editor) = self.editor(jump.file) {
-                let mut hunks = editor.project_hunks().filter(|change| {
-                    if stage && !editor.can_stage_hunk(change) {
-                        return false;
+                let combined = self.index_comparisons(jump.file);
+                let mut hunks = editor.project_hunks().filter_map(|change| {
+                    if stage {
+                        return editor
+                            .stage_target(change, jump.cursor, combined)
+                            .map(HunkDestination::Stage);
                     }
-                    let Some((source, line)) = jump.cursor else {
-                        return true;
-                    };
-                    let (rows, _) = source.comparison_ranges(change);
-                    if jump.motion.forward() {
-                        rows.start > line
-                    } else {
-                        rows.end <= line
-                    }
+                    let matches = jump.cursor.is_none_or(|(source, line)| {
+                        let (rows, _) = source.comparison_ranges(change);
+                        if jump.motion.forward() {
+                            rows.start > line
+                        } else {
+                            rows.end <= line
+                        }
+                    });
+                    matches.then(|| HunkDestination::Motion(change.clone()))
                 });
                 while jump.remaining > 0 {
                     let hunk = if jump.motion.forward() {
@@ -2394,7 +2437,7 @@ impl ProjectDiff {
                     let Some(hunk) = hunk else {
                         break;
                     };
-                    jump.destination = Some((jump.file, hunk.clone()));
+                    jump.destination = Some((jump.file, hunk));
                     jump.remaining -= 1;
                 }
             }
@@ -2445,25 +2488,24 @@ impl ProjectDiff {
         }
         let (file, hunk) = jump.destination?;
         let split = self.effective_layout() == Layout::Split;
-        let editor = self.editor_mut(file)?;
-        let (source, line) = if matches!(jump.kind, HunkJumpKind::Stage { .. }) {
-            // Staging can shift Index lines. A deletion keeps its empty range in the live document.
-            let change = editor
-                .project_hunks()
-                .find(|change| change.modified == hunk.modified && editor.can_stage_hunk(change))?;
-            let source = hunk_source(change, jump.baseline);
-            (source, source.comparison_ranges(change).0.start)
-        } else {
-            let source = hunk_source(&hunk, jump.baseline);
-            let (target, _) = source.comparison_ranges(&hunk);
-            if !editor
-                .project_hunks()
-                .any(|change| source.comparison_ranges(change).0 == target)
-            {
-                return None;
+        let editor = self.editor(file)?;
+        let (source, line) = match hunk {
+            HunkDestination::Stage(target) => {
+                editor.resolve_stage_target(target, self.index_comparisons(file))?
             }
-            (source, target.start)
+            HunkDestination::Motion(hunk) => {
+                let source = hunk_source(&hunk, jump.baseline);
+                let (target, _) = source.comparison_ranges(&hunk);
+                if !editor
+                    .project_hunks()
+                    .any(|change| source.comparison_ranges(change).0 == target)
+                {
+                    return None;
+                }
+                (source, target.start)
+            }
         };
+        let editor = self.editor_mut(file)?;
         let baseline = source == SectionSource::Baseline;
         if matches!(jump.kind, HunkJumpKind::Stage { .. }) {
             editor.goto_patch_hunk(documents, baseline, line);
@@ -3823,8 +3865,11 @@ impl Workbench {
         if let Some(selection) = &project.text_selection {
             project.ensure_selection_head_ready(selection)?;
         }
-        let ProjectPatch { documents, changes } =
-            ProjectPatch::selected(git, action, &self.documents)?;
+        let ProjectPatch {
+            documents,
+            changes,
+            outcome,
+        } = ProjectPatch::selected(git, action, &self.documents)?;
         if action == HunkAction::Restore {
             ensure!(!documents.is_empty(), "select unstaged changes to restore");
             for (editor, hunks) in documents {
@@ -3842,16 +3887,6 @@ impl Workbench {
             return Ok(true);
         }
 
-        let advance = !documents.is_empty()
-            || (action == HunkAction::Stage && !selected)
-            || changes
-                .iter()
-                .any(|change| matches!(change, ProjectChange::StageDeletion { .. }));
-        if documents.is_empty() && changes.is_empty() && !advance {
-            ensure!(action == HunkAction::Unstage, "select a Git change");
-            self.cancel_git_project_hunk_jump();
-            return Ok(true);
-        }
         let command = if changes.is_empty() {
             None
         } else {
@@ -3874,7 +3909,7 @@ impl Workbench {
         let project = git
             .project_mut()
             .expect("the Project Diff owns the patch selection");
-        if advance {
+        if outcome == PatchOutcome::Advance {
             let ready = pending.is_empty();
             project.prepare_patch_jump(&self.documents, pending);
             if selected || project.has_text_selection() {

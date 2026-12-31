@@ -1,4 +1,4 @@
-use super::selection::{DiffSelection, touching};
+use super::selection::{DiffSelection, corresponding_row, touching};
 use super::*;
 use zess_protocol::resource::ProjectChange;
 
@@ -119,13 +119,105 @@ fn covered_hunks<'a>(range: &LineChange, hunks: &'a [StagedHunk]) -> Option<&'a 
     Some(covered)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageTarget {
+    WorktreeLine { source: SectionSource, line: usize },
+    Deletion { boundary: usize, from_end: usize },
+}
+
 impl Editor {
-    pub(crate) fn can_stage_hunk(&self, change: &LineChange) -> bool {
-        if let Some(unstaged) = &self.published.unstaged_changes {
-            !touching(change, unstaged).is_empty()
-        } else {
-            !matches!(self.source, Source::Staged { .. })
+    fn stage_rows<'a>(
+        &'a self,
+        change: &'a LineChange,
+        combined: Option<(&'a Editor, &'a Editor)>,
+    ) -> impl Iterator<Item = (StageTarget, SourcePosition)> + 'a {
+        let changes = match combined {
+            Some((_, unstaged)) => unstaged.published.split_changes(),
+            None if self.published.unstaged_changes.is_some()
+                || matches!(self.source, Source::Staged { .. }) =>
+            {
+                &[]
+            }
+            None => self.published.split_changes(),
+        };
+        let current = changes[touching(change, changes)].iter().flat_map(|item| {
+            let rows = &item.lines.modified;
+            let first = rows.start.max(change.modified.start);
+            let end = rows.end.min(change.modified.end);
+            (first..end).map(|line| {
+                let source = SectionSource::Current;
+                (
+                    StageTarget::WorktreeLine { source, line },
+                    SourcePosition::line(source, line),
+                )
+            })
+        });
+        let baseline = change.original.clone().filter_map(move |row| {
+            let source = SectionSource::Baseline;
+            let index = if let Some((staged, _)) = combined {
+                corresponding_row(staged.published.split_changes(), source, row)?
+            } else {
+                row
+            };
+            let position = changes.partition_point(|item| item.lines.original.end <= index);
+            let edit = &changes.get(position)?.lines;
+            if !edit.original.contains(&index) {
+                return None;
+            }
+            let target = if edit.original.len() == edit.modified.len() {
+                StageTarget::WorktreeLine {
+                    source,
+                    line: edit.modified.start + (index - edit.original.start),
+                }
+            } else {
+                StageTarget::Deletion {
+                    boundary: edit.modified.start,
+                    from_end: edit.original.end - index,
+                }
+            };
+            Some((target, SourcePosition::line(source, row)))
+        });
+        current.chain(baseline)
+    }
+
+    pub(crate) fn stage_target(
+        &self,
+        change: &LineChange,
+        cursor: Option<(SectionSource, usize)>,
+        combined: Option<(&Editor, &Editor)>,
+    ) -> Option<StageTarget> {
+        if let Some((source, line)) = cursor {
+            let (range, _) = source.comparison_ranges(change);
+            if range.end <= line + 1 && range.start <= line {
+                return None;
+            }
+            if range.start <= line {
+                return self
+                    .stage_rows(change, combined)
+                    .find(|(_, point)| point.source == source && point.line > line)
+                    .map(|(target, _)| target);
+            }
         }
+        self.stage_rows(change, combined)
+            .next()
+            .map(|(target, _)| target)
+    }
+
+    pub(crate) fn resolve_stage_target(
+        &self,
+        target: StageTarget,
+        combined: Option<(&Editor, &Editor)>,
+    ) -> Option<(SectionSource, usize)> {
+        self.project_hunks()
+            .filter(|change| match target {
+                StageTarget::WorktreeLine { line, .. } => change.modified.contains(&line),
+                StageTarget::Deletion { boundary, .. } => {
+                    change.modified.start <= boundary && boundary <= change.modified.end
+                }
+            })
+            .flat_map(|change| self.stage_rows(change, combined))
+            .find(|(candidate, _)| *candidate == target)
+            .map(|(_, point)| (point.source, point.line))
     }
 
     pub(crate) fn project_selection(
