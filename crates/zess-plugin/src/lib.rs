@@ -26,7 +26,7 @@ pub use registry::{BufferBackend, ModeRegistration, Registry, merge_options};
 mod buffer;
 pub use buffer::{
     ItemFilterDomain, ItemNavigation, ItemSelection, ItemSelectionSource, ItemSourceRevision,
-    OperationCompletion, OperationResult, OutlineSymbol, PageCachePolicy, PluginContext,
+    OperationCompletion, OperationResult, OutlineSymbol, PageDataSource, PluginContext,
     PluginInput, PluginOutput, QueryChanges, QueryWatch, ResourceArgument, SelectionChange,
     SymbolSourceFingerprint, TextContext,
 };
@@ -114,18 +114,13 @@ use anyhow::Result;
 /// A buffer backend owns its model and view-local plugin state. The host owns
 /// selection, layout and rendering, for both native and scripted backends.
 pub trait BufferPlugin {
-    fn item_filter_domain(&self) -> ItemFilterDomain {
-        ItemFilterDomain::Text
-    }
-
-    /// Declares how the host can cache this buffer's rows across projections.
-    fn page_cache_policy(&self) -> PageCachePolicy {
-        PageCachePolicy::Rows
+    fn page_data_source(&self) -> PageDataSource {
+        PageDataSource::default()
     }
 
     /// A refresh rebuilds the page's cacheable rows and preview for the current input.
     fn rebuilds_page_projection(&self) -> bool {
-        self.page_cache_policy().uses_file_tree()
+        false
     }
 
     fn validate_view_options(&self, _options: &serde_json::Value) -> Result<()> {

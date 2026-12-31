@@ -1,8 +1,7 @@
 use zess_git::{FileStatus, StagingStatus};
 use zess_plugin::{
     CommandImplementation, FileBadges, FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing,
-    ItemFilterDomain, PageCachePolicy, PluginOutput, PluginRegistrar, Registry, WorkspaceFileEntry,
-    WorkspaceFileTree,
+    PageDataSource, PluginOutput, PluginRegistrar, Registry, WorkspaceFileEntry, WorkspaceFileTree,
 };
 use zess_protocol::{
     CommandAction, CommandTarget,
@@ -113,8 +112,7 @@ fn publish_tree(
                 document_scoped: false,
                 document: None,
                 metadata: Some(PageMetadata {
-                    item_filter_domain: ItemFilterDomain::default(),
-                    cache_policy: zess_plugin::PageCachePolicy::FileTree,
+                    data_source: zess_plugin::PageDataSource::DirectoryTree,
                     view_id: 2,
                     buffer_id: 8,
                     options: json!({}),
@@ -230,8 +228,7 @@ fn publish_workspace_tree(
                 document_scoped: false,
                 document: None,
                 metadata: Some(PageMetadata {
-                    item_filter_domain: ItemFilterDomain::WorkspacePath,
-                    cache_policy: PageCachePolicy::WorkspaceFiles,
+                    data_source: PageDataSource::WorkspaceFiles,
                     view_id: 2,
                     buffer_id: 8,
                     options: json!({}),
@@ -367,8 +364,7 @@ fn git_sidebar_stage_delta_repaints_the_files_badge_without_requesting_directori
                     document_scoped: false,
                     document: None,
                     metadata: Some(PageMetadata {
-                        item_filter_domain: ItemFilterDomain::WorkspacePath,
-                        cache_policy: PageCachePolicy::GitSidebar,
+                        data_source: PageDataSource::WorktreeChanges,
                         view_id: 3,
                         buffer_id: 9,
                         options: json!({}),

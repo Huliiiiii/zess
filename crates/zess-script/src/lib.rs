@@ -21,8 +21,7 @@ use zess_plugin::{
     KeySequence, Keymap, PluginRegistrar, Registry,
 };
 use zess_plugin::{
-    BufferId, EditorOptions, HostRequest, ItemFilterDomain, PageCachePolicy, PluginInput,
-    PluginOutput, ViewId,
+    BufferId, EditorOptions, HostRequest, PageDataSource, PluginInput, PluginOutput, ViewId,
 };
 pub use zess_plugin::{
     BufferKindId, IdentityRegistry, KeyResolution, KeyScopeId, KeyState, ModeId, ModeRegistration,
@@ -400,17 +399,10 @@ impl ScriptRuntime {
         )
     }
 
-    pub fn item_filter_domain(&self, kind: &str) -> ItemFilterDomain {
+    pub fn page_data_source(&self, kind: &str) -> PageDataSource {
         match self.registry.borrow().plugins.buffer_backend(kind) {
-            Some(BufferBackend::Native(backend)) => backend.borrow().item_filter_domain(),
-            _ => ItemFilterDomain::default(),
-        }
-    }
-
-    pub fn page_cache_policy(&self, kind: &str) -> PageCachePolicy {
-        match self.registry.borrow().plugins.buffer_backend(kind) {
-            Some(BufferBackend::Native(backend)) => backend.borrow().page_cache_policy(),
-            _ => PageCachePolicy::default(),
+            Some(BufferBackend::Native(backend)) => backend.borrow().page_data_source(),
+            _ => PageDataSource::default(),
         }
     }
 

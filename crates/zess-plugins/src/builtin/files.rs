@@ -4,9 +4,9 @@ use zess_plugin::PathFilter;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use zess_plugin::{
-    BufferId, FileEdit, FileTreeListing, HostRequest, ItemFilterDomain, ItemSelection, ModeId,
-    OperationCompletion, PageCachePolicy, PluginInput, PluginOutput, QueryWatch, ViewId,
-    WorkspaceFileEntry, WorkspaceFileTree, file_tree_parent,
+    BufferId, FileEdit, FileTreeListing, HostRequest, ItemSelection, ModeId, OperationCompletion,
+    PageDataSource, PluginInput, PluginOutput, QueryWatch, ViewId, WorkspaceFileEntry,
+    WorkspaceFileTree, file_tree_parent,
 };
 use zess_ui::{ColumnAlignment, Display, DisplayRow};
 
@@ -509,12 +509,12 @@ impl Files {
 }
 
 impl BufferPlugin for Files {
-    fn item_filter_domain(&self) -> ItemFilterDomain {
-        ItemFilterDomain::WorkspacePath
+    fn page_data_source(&self) -> PageDataSource {
+        PageDataSource::WorkspaceFiles
     }
 
-    fn page_cache_policy(&self) -> PageCachePolicy {
-        PageCachePolicy::WorkspaceFiles
+    fn rebuilds_page_projection(&self) -> bool {
+        true
     }
 
     fn validate_view_options(&self, options: &Value) -> Result<()> {

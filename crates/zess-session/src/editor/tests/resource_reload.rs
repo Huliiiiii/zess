@@ -136,17 +136,18 @@ fn review_refresh_follows_the_registered_instance_across_buffer_names() {
 }
 
 #[test]
-fn native_plugins_publish_directory_cache_entries_by_policy() {
+fn directory_cache_entries_follow_the_registered_data_source() {
     use std::{cell::RefCell, rc::Rc};
 
     use zess_plugin::{
-        BufferPlugin, FileTree, FileTreeListing, PageCachePolicy, PluginOutput, PluginRegistrar,
+        BufferPlugin, FileTree, FileTreeListing, ItemFilterDomain, PageDataSource, PluginOutput,
+        PluginRegistrar,
     };
 
-    struct DirectoryPlugin(PageCachePolicy);
+    struct DirectoryPlugin(PageDataSource);
 
     impl BufferPlugin for DirectoryPlugin {
-        fn page_cache_policy(&self) -> PageCachePolicy {
+        fn page_data_source(&self) -> PageDataSource {
             self.0
         }
 
@@ -176,21 +177,25 @@ fn native_plugins_publish_directory_cache_entries_by_policy() {
     let root = Fixture::new();
     let mut session = Session::new(root.0.clone(), &[], None).unwrap();
     session.handle_resource(ResourceRequest::CacheInterest { entries: vec![] });
-    for (sequence, kind, policy) in [
-        (1, "alternate-directory", PageCachePolicy::FileTree),
-        (2, "files", PageCachePolicy::Rows),
+    for (sequence, kind, source) in [
+        (1, "alternate-directory", PageDataSource::DirectoryTree),
+        (
+            2,
+            "files",
+            PageDataSource::Rows(ItemFilterDomain::WorkspacePath),
+        ),
     ] {
         session
             .scripts
             .as_mut()
             .unwrap()
-            .buffer(kind, Rc::new(RefCell::new(DirectoryPlugin(policy))));
+            .buffer(kind, Rc::new(RefCell::new(DirectoryPlugin(source))));
         let update = subscribe(&mut session, sequence, sequence, kind, page_input())
             .pop()
             .unwrap();
-        assert_eq!(update.metadata.unwrap().cache_policy, policy);
-        match policy {
-            PageCachePolicy::FileTree => {
+        assert_eq!(update.metadata.unwrap().data_source, source);
+        match source {
+            PageDataSource::DirectoryTree => {
                 let [directory] = update.cache.directories.as_slice() else {
                     panic!("a file-tree projection should publish a root directory");
                 };
@@ -200,13 +205,13 @@ fn native_plugins_publish_directory_cache_entries_by_policy() {
                 assert_eq!(row.row.id, "note.txt");
                 assert!(update.cache.rows.is_none());
             }
-            PageCachePolicy::Rows => {
+            PageDataSource::Rows(_) => {
                 assert!(update.cache.directories.is_empty());
                 let rows = update.cache.rows.unwrap().data.unwrap();
                 assert_eq!(rows[0].id, "note.txt");
             }
-            PageCachePolicy::WorkspaceFiles | PageCachePolicy::GitSidebar => {
-                unreachable!("only fixture-declared policies are tested")
+            PageDataSource::WorkspaceFiles | PageDataSource::WorktreeChanges => {
+                unreachable!("only fixture-declared sources are tested")
             }
         }
     }
@@ -227,7 +232,7 @@ fn workspace_files_lists_requested_directories_and_opens_the_captured_item() {
     assert!(initial.iter().any(|update| {
         update.output.workspace_files.is_some()
             && update.metadata.as_ref().is_some_and(|metadata| {
-                metadata.cache_policy == zess_plugin::PageCachePolicy::WorkspaceFiles
+                metadata.data_source == zess_plugin::PageDataSource::WorkspaceFiles
             })
     }));
     session.handle_resource(ResourceRequest::CacheInterest { entries: vec![] });

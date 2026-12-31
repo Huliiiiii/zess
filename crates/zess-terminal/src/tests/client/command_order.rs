@@ -961,8 +961,7 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
                 ..Default::default()
             },
             Some(PageMetadata {
-                item_filter_domain: zess_plugin::ItemFilterDomain::default(),
-                cache_policy: zess_plugin::PageCachePolicy::Rows,
+                data_source: zess_plugin::PageDataSource::default(),
                 view_id: 20,
                 buffer_id: 21,
                 options: serde_json::json!({}),
@@ -1258,8 +1257,7 @@ fn resume_after_staging(
                 },
                 document: None,
                 metadata: Some(PageMetadata {
-                    item_filter_domain: zess_plugin::ItemFilterDomain::WorkspacePath,
-                    cache_policy: zess_plugin::PageCachePolicy::GitSidebar,
+                    data_source: zess_plugin::PageDataSource::WorktreeChanges,
                     view_id: 20,
                     buffer_id: 21,
                     options: serde_json::json!({}),

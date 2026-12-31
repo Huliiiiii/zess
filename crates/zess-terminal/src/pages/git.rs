@@ -371,7 +371,7 @@ impl Page {
     }
 
     pub(super) fn prepare_git_files(&mut self) -> bool {
-        if self.cache_policy != PageCachePolicy::GitSidebar {
+        if self.data_source != PageDataSource::WorktreeChanges {
             return false;
         }
         if !self.has_local_git_files() {

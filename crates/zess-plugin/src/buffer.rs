@@ -147,28 +147,40 @@ pub struct OutlineSymbol {
 }
 
 /// Determines whether an item filter accepts a workspace-rooted path operand.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemFilterDomain {
-    #[default]
     Text,
     WorkspacePath,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PageCachePolicy {
-    #[default]
-    Rows,
-    /// The page can publish directory listings and can also publish plain rows, such as filter matches.
-    FileTree,
+pub enum PageDataSource {
+    Rows(ItemFilterDomain),
+    /// Directory listings can alternate with plain rows, such as filter matches.
+    DirectoryTree,
     WorkspaceFiles,
-    GitSidebar,
+    WorktreeChanges,
 }
 
-impl PageCachePolicy {
+impl Default for PageDataSource {
+    fn default() -> Self {
+        Self::Rows(ItemFilterDomain::Text)
+    }
+}
+
+impl PageDataSource {
     pub const fn uses_file_tree(self) -> bool {
-        matches!(self, Self::FileTree | Self::WorkspaceFiles)
+        matches!(self, Self::DirectoryTree | Self::WorkspaceFiles)
+    }
+
+    pub const fn item_filter_domain(self) -> ItemFilterDomain {
+        match self {
+            Self::Rows(domain) => domain,
+            Self::DirectoryTree => ItemFilterDomain::Text,
+            Self::WorkspaceFiles | Self::WorktreeChanges => ItemFilterDomain::WorkspacePath,
+        }
     }
 }
 

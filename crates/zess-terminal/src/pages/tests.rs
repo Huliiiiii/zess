@@ -9,13 +9,12 @@ use zess_ui::DisplayRow;
 
 mod preview_cache;
 
-fn sidebar_metadata() -> zess_protocol::resource::PageMetadata {
+fn page_metadata(data_source: PageDataSource) -> zess_protocol::resource::PageMetadata {
     zess_protocol::resource::PageMetadata {
         view_id: 12,
         buffer_id: 7,
         options: json!({}),
-        cache_policy: PageCachePolicy::GitSidebar,
-        item_filter_domain: ItemFilterDomain::WorkspacePath,
+        data_source,
     }
 }
 
@@ -316,8 +315,7 @@ fn git_recovery_does_not_make_a_document_scoped_outline_reusable_for_another_buf
         view_id: 10,
         buffer_id: 11,
         options: json!({}),
-        item_filter_domain: ItemFilterDomain::default(),
-        cache_policy: PageCachePolicy::Rows,
+        data_source: PageDataSource::default(),
     });
     pages.apply(initial);
 
@@ -351,7 +349,7 @@ fn git_recovery_does_not_make_a_document_scoped_outline_reusable_for_another_buf
 }
 
 #[test]
-fn a_split_keeps_revalidating_filtered_rows_until_the_provider_withdraws_its_file_tree_policy() {
+fn a_split_keeps_revalidating_filtered_rows_until_the_provider_switches_to_plain_rows() {
     use zess_protocol::resource::PageMetadata;
 
     let mut pages = Pages::default();
@@ -372,8 +370,7 @@ fn a_split_keeps_revalidating_filtered_rows_until_the_provider_withdraws_its_fil
         view_id: 2,
         buffer_id: 3,
         options: json!({}),
-        item_filter_domain: ItemFilterDomain::default(),
-        cache_policy: PageCachePolicy::FileTree,
+        data_source: PageDataSource::DirectoryTree,
     });
     pages.apply(filtered);
 
@@ -387,8 +384,7 @@ fn a_split_keeps_revalidating_filtered_rows_until_the_provider_withdraws_its_fil
         view_id: 4,
         buffer_id: 3,
         options: json!({}),
-        item_filter_domain: ItemFilterDomain::default(),
-        cache_policy: PageCachePolicy::Rows,
+        data_source: PageDataSource::default(),
     });
     split.apply(replacement);
     split.update(ResourceEvent::Refresh);
@@ -673,7 +669,7 @@ fn git_status_delays_queries_and_shows_writes_immediately() {
     update.output.git_worktree = Some(zess_git::GitWorktreeUpdate::Snapshot(snapshot.clone()));
     update.metadata = Some(PageMetadata {
         options: json!({"status-formats": {"loading": "GENERIC", "git-refreshing": "WAIT "}}),
-        ..sidebar_metadata()
+        ..page_metadata(PageDataSource::WorktreeChanges)
     });
     pages.apply(update);
     let loaded = render(&mut pages, now + delay);
@@ -750,8 +746,7 @@ fn page_statusline_reflects_local_selection_before_the_server_replies() {
     pages.command("files", 1);
     let mut update = rows(pages.subscription().unwrap(), 0, &["first", "second"]);
     update.metadata = Some(PageMetadata {
-        item_filter_domain: ItemFilterDomain::default(),
-        cache_policy: zess_plugin::PageCachePolicy::FileTree,
+        data_source: zess_plugin::PageDataSource::DirectoryTree,
         view_id: 12,
         buffer_id: 7,
         options: json!({"status-formats": {"items": "{selected} of {items}"}}),
@@ -795,8 +790,7 @@ fn browser_rows_and_status_share_the_right_inset_beside_a_preview() {
     pages.open("git-commit-files", json!({"commit": "abc"}));
     let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
     update.metadata = Some(PageMetadata {
-        item_filter_domain: ItemFilterDomain::default(),
-        cache_policy: zess_plugin::PageCachePolicy::Rows,
+        data_source: zess_plugin::PageDataSource::default(),
         view_id: 12,
         buffer_id: 7,
         options: Value::Null,
@@ -1065,6 +1059,34 @@ fn filterable_page(kind: &str, names: &[&str]) -> Pages {
     pages
 }
 
+#[test]
+fn workspace_paths_are_validated_before_the_first_local_projection() {
+    for source in [
+        PageDataSource::Rows(ItemFilterDomain::WorkspacePath),
+        PageDataSource::WorkspaceFiles,
+        PageDataSource::WorktreeChanges,
+    ] {
+        let mut pages = Pages::default();
+        pages.open("alternate-provider", Value::Null);
+        let mut update = rows(pages.subscription().unwrap(), 0, &[]);
+        update.metadata = Some(page_metadata(source));
+        pages.apply(update);
+        pages.take_requests();
+        pages.filter(Some(&PageFilter {
+            kind: FilterKind::Plain,
+            text: "./../outside".into(),
+        }));
+        assert!(matches!(
+            pages.take_effects().as_slice(),
+            [HostRequest::Error { .. }]
+        ));
+        assert!(pages.take_requests().is_empty());
+    }
+
+    let mut pages = filterable_page("git-sidebar", &["message"]);
+    request_filter(&mut pages, Some("./../outside"));
+}
+
 fn request_filter(pages: &mut Pages, text: Option<&str>) -> u64 {
     let filter = text.map(|text| PageFilter {
         kind: FilterKind::Plain,
@@ -1326,8 +1348,7 @@ fn settled_empty_find_rows_clear_the_preview_after_a_superseded_clear() {
         view_id: 12,
         buffer_id: 7,
         options: json!({}),
-        item_filter_domain: ItemFilterDomain::default(),
-        cache_policy: PageCachePolicy::FileTree,
+        data_source: PageDataSource::DirectoryTree,
     });
     loading.output.display.as_mut().unwrap().loading = true;
     pages.apply(loading);
@@ -1434,8 +1455,7 @@ fn passive_file_previews_wrap_at_the_pane_edge_without_a_gutter() {
         pages.command("files", 1);
         let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
         update.metadata = Some(PageMetadata {
-            item_filter_domain: ItemFilterDomain::default(),
-            cache_policy: zess_plugin::PageCachePolicy::FileTree,
+            data_source: zess_plugin::PageDataSource::DirectoryTree,
             view_id: 12,
             buffer_id: 7,
             options,
@@ -1791,7 +1811,7 @@ fn a_sibling_git_publication_discards_source_navigation_for_the_removed_item() {
         })
     };
     let mut initial = rows(sidebar, 0, &["file:a", "file:b"]);
-    initial.metadata = Some(sidebar_metadata());
+    initial.metadata = Some(page_metadata(PageDataSource::WorktreeChanges));
     initial.output.git_worktree = Some(snapshot(&["a", "b"]));
     initial.output.requests.push(HostRequest::Preview {
         path: "a".into(),
@@ -1863,10 +1883,7 @@ fn a_plugin_named_git_keeps_its_rows_when_the_worktree_replica_is_loaded() {
     pages.set_workspace("/repo".into());
     pages.open("git", Value::Null);
     let mut update = rows(pages.subscription().unwrap(), 0, &["custom-row"]);
-    let mut metadata = sidebar_metadata();
-    metadata.cache_policy = PageCachePolicy::Rows;
-    metadata.item_filter_domain = ItemFilterDomain::Text;
-    update.metadata = Some(metadata);
+    update.metadata = Some(page_metadata(PageDataSource::default()));
     update.output.git_worktree = Some(GitWorktreeUpdate::Snapshot(GitWorktreeSnapshot {
         worktree: "/repo".into(),
         workspace: "/repo".into(),

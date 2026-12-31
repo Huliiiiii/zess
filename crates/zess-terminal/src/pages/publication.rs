@@ -12,19 +12,19 @@ impl Page {
         let Some(metadata) = &update.metadata else {
             return false;
         };
-        self.item_filter_domain = metadata.item_filter_domain;
-        let policy_changed = metadata.cache_policy != self.cache_policy;
+        let source_changed = metadata.data_source != self.data_source;
         let options_changed = metadata.options != self.options;
-        if policy_changed || options_changed {
+        if source_changed || options_changed {
             self.forget_cached_projections(&mut transport.render_cache.borrow_mut());
         }
-        if policy_changed || (self.cache_policy == PageCachePolicy::FileTree && options_changed) {
+        if source_changed || (self.data_source == PageDataSource::DirectoryTree && options_changed)
+        {
             transport
                 .file_cache
                 .borrow_mut()
                 .forget_page(self.position.page_id);
-            if policy_changed {
-                self.cache_policy = metadata.cache_policy;
+            if source_changed {
+                self.data_source = metadata.data_source;
                 self.rows = PageRows::default();
             }
             if update.output.display.is_none() {
@@ -64,7 +64,7 @@ impl Page {
         let had_local_git_files = self.has_local_git_files();
         let local_git_files =
             transport.git_worktree.borrow().is_loaded() && self.prepare_git_files();
-        let workspace_search = if self.cache_policy == PageCachePolicy::Rows {
+        let workspace_search = if matches!(self.data_source, PageDataSource::Rows(_)) {
             update.output.workspace_search.take()
         } else {
             None
@@ -110,7 +110,7 @@ impl Page {
             FileRowsUpdate::Selection(navigation) => deferred_selection = Some(navigation),
             FileRowsUpdate::Directories(paths) => file_directories = Some(paths),
         }
-        let settled_empty_file_rows = self.cache_policy.uses_file_tree()
+        let settled_empty_file_rows = self.data_source.uses_file_tree()
             && !retry_rows
             && update
                 .output
@@ -182,10 +182,10 @@ impl Page {
             self.display.loading = display.loading;
             self.display.status = std::mem::take(&mut display.status);
         } else {
-            let sidebar_rows_changed = !rows_unchanged
+            let worktree_rows_changed = !rows_unchanged
                 && output.display.is_some()
-                && self.cache_policy == PageCachePolicy::GitSidebar;
-            let previous_sidebar_row = if sidebar_rows_changed
+                && self.data_source == PageDataSource::WorktreeChanges;
+            let previous_worktree_row = if worktree_rows_changed
                 && let Some(id) = self.position.selection.primary.as_ref()
             {
                 self.display.rows.iter().position(|row| &row.id == id)
@@ -229,7 +229,7 @@ impl Page {
                     if self.is_git() {
                         self.preview_selection_pending();
                     }
-                    if self.position.source.kind.as_str() != "git-sidebar" {
+                    if self.data_source != PageDataSource::WorktreeChanges {
                         self.subscription
                             .as_mut()
                             .unwrap()
@@ -244,13 +244,13 @@ impl Page {
                         self.preview_focus = PreviewFocus::Local(update.generation);
                     }
                 }
-                if (moved || sidebar_rows_changed)
+                if (moved || worktree_rows_changed)
                     && let Some(row) = self
                         .display
                         .rows
                         .iter()
                         .position(|r| Some(&r.id) == self.position.selection.primary.as_ref())
-                    && (moved || previous_sidebar_row != Some(row))
+                    && (moved || previous_worktree_row != Some(row))
                 {
                     self.position.scroll = zess_ui::scroll_with_margin(
                         self.position.scroll,
@@ -347,15 +347,15 @@ impl PageTransport {
         &self,
         workspace: &str,
         update: &mut ResourceUpdate,
-        cache_policy: PageCachePolicy,
+        data_source: PageDataSource,
     ) -> GitWorktreeChanges {
         let mut git_worktree_changes = GitWorktreeChanges::default();
         if let Some(inventory) = update.output.git_worktree.take() {
-            let policy = update
+            let source = update
                 .metadata
                 .as_ref()
-                .map_or(cache_policy, |metadata| metadata.cache_policy);
-            let git_rows = policy == PageCachePolicy::GitSidebar;
+                .map_or(data_source, |metadata| metadata.data_source);
+            let git_rows = source == PageDataSource::WorktreeChanges;
             let mut worktree = self.git_worktree.borrow_mut();
             if matches!(inventory, zess_git::GitWorktreeUpdate::Snapshot(_)) {
                 worktree.release_recovery(update.subscription_id);
@@ -543,7 +543,7 @@ impl Pages {
         }
         let git_worktree_changes =
             self.transport
-                .apply_git_worktree(&self.workspace, &mut update, page.cache_policy);
+                .apply_git_worktree(&self.workspace, &mut update, page.data_source);
         let current_projection = matches!(reply, PageReply::Projection);
         let ListPublication {
             show_preview,
@@ -566,7 +566,7 @@ impl Pages {
             if self
                 .stack
                 .last()
-                .is_some_and(|page| page.cache_policy == PageCachePolicy::GitSidebar)
+                .is_some_and(|page| page.data_source == PageDataSource::WorktreeChanges)
             {
                 self.refresh_git_files();
             }

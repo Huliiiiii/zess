@@ -7,7 +7,7 @@ use zess_filter::Case;
 use zess_git::GitStatusRevision;
 use zess_plugin::{
     BindingCatalog, BindingCommand, FileBadges, FileEdit, FileTree, FileTreeDirectory, FileTreeKey,
-    FileTreeListing, HostRequest, ItemNavigation, ItemSelection, ModeId, PageCachePolicy,
+    FileTreeListing, HostRequest, ItemNavigation, ItemSelection, ModeId, PageDataSource,
     PathFilter, WorkspaceFileTree, file_tree_parent, set_file_tree_expanded, workspace_file_row,
     write_workspace_file_row,
 };
@@ -403,7 +403,7 @@ impl Page {
             self.display.loading = true;
             return;
         }
-        if self.cache_policy == PageCachePolicy::FileTree
+        if self.data_source == PageDataSource::DirectoryTree
             && (!matches!(self.rows, PageRows::Plugin(FileRows::Untracked))
                 || !self.display.rows.is_empty())
         {
@@ -461,7 +461,7 @@ impl Page {
         update: &mut ResourceUpdate,
         cache: &mut DirectoryCache,
     ) -> FileRowsUpdate {
-        if self.cache_policy == PageCachePolicy::WorkspaceFiles {
+        if self.data_source == PageDataSource::WorkspaceFiles {
             if let Some(source) = update.output.workspace_files.take() {
                 return self.receive_workspace_files(source, update, cache);
             }
@@ -473,7 +473,7 @@ impl Page {
             }
             return FileRowsUpdate::None;
         }
-        if self.cache_policy != PageCachePolicy::FileTree {
+        if self.data_source != PageDataSource::DirectoryTree {
             return FileRowsUpdate::None;
         }
         let Some(display) = update.output.display.as_mut() else {

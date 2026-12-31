@@ -227,8 +227,7 @@ fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_on
                 },
                 document: None,
                 metadata: Some(PageMetadata {
-                    item_filter_domain: zess_plugin::ItemFilterDomain::default(),
-                    cache_policy: zess_plugin::PageCachePolicy::FileTree,
+                    data_source: zess_plugin::PageDataSource::DirectoryTree,
                     view_id: 20,
                     buffer_id: 21,
                     options: serde_json::json!({}),

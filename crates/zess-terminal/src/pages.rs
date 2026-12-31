@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use zess_git::DiffSide;
 use zess_plugin::{
     BindingCatalog, HostRequest, IdentityRegistry, ItemFilterDomain, ItemNavigation, ItemSelection,
-    ItemSourceRevision, KeyScopeId, ModeId, Navigation, PageCachePolicy, PageNavigationSource,
+    ItemSourceRevision, KeyScopeId, ModeId, Navigation, PageDataSource, PageNavigationSource,
     StatusConfig,
 };
 use zess_protocol::{
@@ -179,8 +179,7 @@ struct Page {
     position: PagePosition<ModeId>,
     transport: Rc<PageTransport>,
     display: Display,
-    item_filter_domain: ItemFilterDomain,
-    cache_policy: PageCachePolicy,
+    data_source: PageDataSource,
     rows: PageRows,
     columns: RowColumns,
     item_count: usize,
@@ -234,8 +233,7 @@ impl Page {
             },
             transport,
             display,
-            item_filter_domain: ItemFilterDomain::default(),
-            cache_policy: PageCachePolicy::default(),
+            data_source: PageDataSource::default(),
             rows: PageRows::default(),
             columns: RowColumns::default(),
             item_count: 0,
@@ -1379,7 +1377,7 @@ impl Pages {
     pub(crate) fn allow_preview_focus(&mut self, kind: &str, event: &str) {
         if let Some(page) = self.stack.last_mut()
             && page.position.source.kind.as_str() == kind
-            && page.cache_policy.uses_file_tree()
+            && page.data_source.uses_file_tree()
             && matches!(event, "find" | "toggle_ignored")
         {
             page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
@@ -1582,8 +1580,7 @@ impl Pages {
             display: source.display.clone(),
             columns: source.columns.clone(),
             item_count: source.item_count,
-            item_filter_domain: source.item_filter_domain,
-            cache_policy: source.cache_policy,
+            data_source: source.data_source,
             rows: source.rows.split(),
             options: source.options.clone(),
             previews: source.previews.split()?,
@@ -1797,7 +1794,7 @@ impl Pages {
     fn update(&mut self, event: ResourceEvent) {
         if matches!(event, ResourceEvent::Refresh)
             && let Some(page) = self.stack.last_mut()
-            && page.cache_policy.uses_file_tree()
+            && page.data_source.uses_file_tree()
         {
             self.transport.file_cache.borrow_mut().clear();
             page.revalidate_file_rows();

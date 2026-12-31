@@ -120,7 +120,7 @@ impl RenderCache {
             }
             display.rows = data;
         } else if page.visible_rows.as_ref() == Some(&rows.entry) {
-            if !page.cache_policy.uses_file_tree() {
+            if !page.data_source.uses_file_tree() {
                 return RowsProjection::Unchanged;
             }
             display.rows.clone_from(&page.display.rows);

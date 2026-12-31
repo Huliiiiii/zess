@@ -741,14 +741,13 @@ fn publish_sidebar(
 }
 
 fn git_sidebar_metadata() -> zess_protocol::resource::PageMetadata {
-    use zess_plugin::{ItemFilterDomain, PageCachePolicy};
+    use zess_plugin::PageDataSource;
 
     zess_protocol::resource::PageMetadata {
         view_id: 1,
         buffer_id: 1,
         options: json!({}),
-        cache_policy: PageCachePolicy::GitSidebar,
-        item_filter_domain: ItemFilterDomain::WorkspacePath,
+        data_source: PageDataSource::WorktreeChanges,
     }
 }
 
@@ -1157,7 +1156,6 @@ fn project_diff_with_collapsed_sidebar_directory() -> (Workbench, SessionSnapsho
     };
     let (subscription_id, generation) = open_git_sidebar(&mut workbench, &state);
     let metadata = zess_protocol::resource::PageMetadata {
-        item_filter_domain: zess_plugin::ItemFilterDomain::default(),
         ..git_sidebar_metadata()
     };
     workbench

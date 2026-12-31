@@ -6,7 +6,7 @@ use std::{
 
 use serde::Serialize;
 use zess_plugin::{
-    FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing, HostRequest, PageCachePolicy,
+    FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing, HostRequest, PageDataSource,
     PreviewContent, PreviewLayout, PreviewPane, QueryWatch, WorkspaceFileTree,
 };
 use zess_protocol::resource::{
@@ -363,7 +363,7 @@ impl CachePublications {
         let file_tree_cache = update
             .metadata
             .as_ref()
-            .is_some_and(|metadata| metadata.cache_policy == PageCachePolicy::FileTree);
+            .is_some_and(|metadata| metadata.data_source == PageDataSource::DirectoryTree);
         if file_tree_cache
             && self.cache_file_tree_rows(
                 page,

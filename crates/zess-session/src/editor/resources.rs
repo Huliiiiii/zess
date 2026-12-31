@@ -1,5 +1,5 @@
 use super::*;
-use zess_plugin::{BufferPluginHandle, PageCachePolicy, PluginOutput, SymbolSourceFingerprint};
+use zess_plugin::{BufferPluginHandle, PageDataSource, PluginOutput, SymbolSourceFingerprint};
 use zess_protocol::resource::{
     FilterKind, PageCacheEntry, PageCommandInput, PageDocument, PageId, PageInput, PageMetadata,
     PageSource, PageSplit, ResourceCacheInvalidation, ResourceEvent, ResourceRequest,
@@ -186,7 +186,12 @@ impl Subscription {
         )
     }
 
-    fn reconcile_output_selection(&mut self, input: &PluginInput, output: &mut PluginOutput) {
+    fn reconcile_output_selection(
+        &mut self,
+        input: &PluginInput,
+        output: &mut PluginOutput,
+        data_source: PageDataSource,
+    ) {
         let waiting_for_rows = output.workspace_files.is_none()
             && output
                 .display
@@ -208,7 +213,7 @@ impl Subscription {
             output.selection = None;
         }
         if self.input.selection.primary != input.view_selection().primary
-            && self.source.kind.as_str() != "git-sidebar"
+            && data_source != PageDataSource::WorktreeChanges
         {
             self.source_navigation
                 .take_if(|pending| matches!(pending, SourceNavigation::Reading(_)));
@@ -220,8 +225,7 @@ impl Subscription {
             view_id: self.view,
             buffer_id: self.buffer,
             options,
-            item_filter_domain: runtime.item_filter_domain(self.source.kind.as_str()),
-            cache_policy: runtime.page_cache_policy(self.source.kind.as_str()),
+            data_source: runtime.page_data_source(self.source.kind.as_str()),
         }
     }
 }
@@ -832,7 +836,6 @@ impl Session {
             page.git_worktree = Some(snapshot.position());
         }
         let document_scoped = page.text_source.is_some();
-        page.reconcile_output_selection(&input, &mut output);
         if let Some(watches) = output.watches.take() {
             Self::observe_queries(&mut self.services.borrow_mut(), &mut page.watches, watches)?;
         }
@@ -850,8 +853,9 @@ impl Session {
                 _ => requests.push(request),
             }
         }
-        let metadata = page.metadata(runtime, input.options);
-        if metadata.cache_policy == PageCachePolicy::WorkspaceFiles {
+        let metadata = page.metadata(runtime, std::mem::take(&mut input.options));
+        page.reconcile_output_selection(&input, &mut output, metadata.data_source);
+        if metadata.data_source == PageDataSource::WorkspaceFiles {
             page.files_git.get_or_insert_default();
         } else {
             page.files_git = None;
@@ -1258,7 +1262,7 @@ impl Session {
             && self
                 .scripts
                 .as_ref()
-                .is_some_and(|runtime| runtime.page_cache_policy(kind).uses_file_tree())
+                .is_some_and(|runtime| runtime.page_data_source(kind).uses_file_tree())
         {
             let page = self
                 .client_state
@@ -1305,11 +1309,13 @@ impl Session {
             _ => ComparisonRequest::Navigation,
         };
         let discarded_symbol = if event.supersedes_source_navigation()
-            && (page.source.kind.as_str() != "git-sidebar"
-                || matches!(
-                    event,
-                    ResourceEvent::OpenGitComparison { .. } | ResourceEvent::OpenGitSymbol { .. }
-                )) {
+            && (matches!(
+                event,
+                ResourceEvent::OpenGitComparison { .. } | ResourceEvent::OpenGitSymbol { .. }
+            ) || self.scripts.as_ref().is_none_or(|runtime| {
+                runtime.page_data_source(page.source.kind.as_str())
+                    != PageDataSource::WorktreeChanges
+            })) {
             page.source_navigation
                 .take()
                 .and_then(SourceNavigation::temporary_document)

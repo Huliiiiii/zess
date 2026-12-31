@@ -123,8 +123,7 @@ fn publish_page(
                 generation: 0,
                 document_scoped: false,
                 metadata: Some(PageMetadata {
-                    item_filter_domain: zess_plugin::ItemFilterDomain::default(),
-                    cache_policy: zess_plugin::PageCachePolicy::Rows,
+                    data_source: zess_plugin::PageDataSource::default(),
                     view_id: 1000 + subscription_id,
                     buffer_id: 2000 + subscription_id,
                     options: Value::Null,

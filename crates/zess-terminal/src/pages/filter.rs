@@ -89,20 +89,19 @@ impl Page {
     }
 
     fn compile_item_filter(&self, query: &Query) -> Result<LocalFilter> {
-        match &self.rows {
-            PageRows::Git(_) | PageRows::WorkspaceFiles(_) => Ok(LocalFilter::Path(
-                PathFilter::compile(query, Case::Sensitive)?,
-            )),
-            PageRows::ClientOutline(_) if self.multi_buffer().is_some() => Ok(LocalFilter::Text(
-                Filter::compile(query, Case::Insensitive)?,
-            )),
-            PageRows::Plugin(_) if self.item_filter_domain == ItemFilterDomain::WorkspacePath => {
-                Ok(LocalFilter::Path(PathFilter::compile(
-                    query,
-                    Case::Sensitive,
-                )?))
+        match self.data_source.item_filter_domain() {
+            ItemFilterDomain::WorkspacePath => Ok(LocalFilter::Path(PathFilter::compile(
+                query,
+                Case::Sensitive,
+            )?)),
+            ItemFilterDomain::Text => {
+                let case = if self.multi_buffer().is_some() {
+                    Case::Insensitive
+                } else {
+                    Case::Sensitive
+                };
+                Ok(LocalFilter::Text(Filter::compile(query, case)?))
             }
-            _ => Ok(LocalFilter::Text(Filter::compile(query, Case::Sensitive)?)),
         }
     }
 

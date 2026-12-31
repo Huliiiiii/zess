@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zess_plugin::{
-    BufferKindName, FileTreeDirectory, FileTreeKey, ItemFilterDomain, ItemNavigation,
-    ItemSelection, ItemSourceRevision, PageCachePolicy, PluginOutput, PreviewLayout, PreviewPane,
+    BufferKindName, FileTreeDirectory, FileTreeKey, ItemNavigation, ItemSelection,
+    ItemSourceRevision, PageDataSource, PluginOutput, PreviewLayout, PreviewPane,
 };
 use zess_ui::DisplayRow;
 
@@ -363,10 +363,7 @@ pub struct PageMetadata {
     pub view_id: u64,
     pub buffer_id: u64,
     pub options: serde_json::Value,
-    #[serde(default)]
-    pub item_filter_domain: ItemFilterDomain,
-    #[serde(default)]
-    pub cache_policy: PageCachePolicy,
+    pub data_source: PageDataSource,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

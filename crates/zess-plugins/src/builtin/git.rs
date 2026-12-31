@@ -11,9 +11,9 @@ use zess_git::{
     GitWorktreeSnapshot, GitWorktreeUpdate, LineStats,
 };
 use zess_plugin::{
-    BufferId, HostRequest, ItemFilterDomain, ItemSourceRevision, ModeId, OperationCompletion,
-    OperationResult, PageCachePolicy, PathFilter, PluginInput, PluginOutput, QueryWatch,
-    SnapshotPresentation, ViewId,
+    BufferId, HostRequest, ItemSourceRevision, ModeId, OperationCompletion, OperationResult,
+    PageDataSource, PathFilter, PluginInput, PluginOutput, QueryWatch, SnapshotPresentation,
+    ViewId,
 };
 use zess_services::{QueryRequest, QueryResult};
 use zess_ui::{ColumnAlignment, Display, DisplayRow};
@@ -845,17 +845,10 @@ impl Git {
 }
 
 impl BufferPlugin for Git {
-    fn page_cache_policy(&self) -> PageCachePolicy {
+    fn page_data_source(&self) -> PageDataSource {
         match self.page {
-            Page::Sidebar => PageCachePolicy::GitSidebar,
-            Page::History | Page::CommitFiles => PageCachePolicy::Rows,
-        }
-    }
-
-    fn item_filter_domain(&self) -> ItemFilterDomain {
-        match self.page {
-            Page::Sidebar => ItemFilterDomain::WorkspacePath,
-            Page::History | Page::CommitFiles => ItemFilterDomain::Text,
+            Page::Sidebar => PageDataSource::WorktreeChanges,
+            Page::History | Page::CommitFiles => PageDataSource::default(),
         }
     }
 

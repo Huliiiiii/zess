@@ -171,8 +171,7 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
     publish(&mut pages, id, 0, &a, diff("abc", "a", "A-CONTENT"), false);
     let mut initial = rows(id, 0, &["file:a", "file:b", "file:c"]);
     initial.metadata = Some(PageMetadata {
-        item_filter_domain: zess_plugin::ItemFilterDomain::default(),
-        cache_policy: zess_plugin::PageCachePolicy::Rows,
+        data_source: zess_plugin::PageDataSource::default(),
         view_id: 12,
         buffer_id: 7,
         options: json!({}),

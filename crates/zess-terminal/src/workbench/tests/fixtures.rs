@@ -274,8 +274,7 @@ impl Terminal {
                     document_scoped: false,
                     document: None,
                     metadata: Some(PageMetadata {
-                        item_filter_domain: zess_plugin::ItemFilterDomain::default(),
-                        cache_policy: zess_plugin::PageCachePolicy::FileTree,
+                        data_source: zess_plugin::PageDataSource::DirectoryTree,
                         view_id: 2,
                         buffer_id: 8,
                         options,
