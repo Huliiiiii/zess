@@ -365,6 +365,12 @@ impl BuiltinPlugins {
         for (key, id, description, argument) in [
             ("c", "git.commit", "Commit", "commit"),
             ("A", "git.amend", "Amend last commit", "commit --amend"),
+            (
+                "X",
+                "git.amend-no-edit",
+                "Amend without editing",
+                "commit --amend --no-edit",
+            ),
             ("f", "git.fetch", "Fetch", "fetch"),
             ("p", "git.pull", "Pull", "pull"),
             ("P", "git.push", "Push", "push"),

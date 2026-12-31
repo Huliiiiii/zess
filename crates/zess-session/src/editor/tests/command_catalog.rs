@@ -111,6 +111,7 @@ fn git_repository_keys_and_hints_are_local_to_the_sidebar_and_project_diff() {
             for (key, label, argument) in [
                 ("c", "Commit", "commit"),
                 ("A", "Amend last commit", "commit --amend"),
+                ("X", "Amend without editing", "commit --amend --no-edit"),
                 ("f", "Fetch", "fetch"),
                 ("p", "Pull", "pull"),
                 ("P", "Push", "push"),
