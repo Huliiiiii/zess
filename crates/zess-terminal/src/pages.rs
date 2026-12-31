@@ -470,7 +470,7 @@ impl Page {
 
     fn items(&mut self, height: usize) -> Items<'_> {
         Items {
-            rows: Rows::Page(&self.display.rows),
+            rows: Rows::Page(&self.display.rows, self.data_source),
             selection: &mut self.position.selection,
             jump: &mut self.jump,
             selecting: self.position.mode == ModeId::SELECT,
@@ -882,8 +882,12 @@ impl Pages {
     ) {
         if let Some(page) = self.stack.last().filter(|page| page.ready()) {
             let rows = page.item_rows(height);
-            position.scroll =
-                Rows::Page(&page.display.rows).scroll(position.scroll, rows.len(), kind, lines);
+            position.scroll = Rows::Page(&page.display.rows, page.data_source).scroll(
+                position.scroll,
+                rows.len(),
+                kind,
+                lines,
+            );
         }
     }
 

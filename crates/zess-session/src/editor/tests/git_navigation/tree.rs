@@ -51,6 +51,50 @@ fn directory_navigation_keeps_tree_selection() {
 }
 
 #[test]
+fn tree_motions_skip_open_subtrees_and_extend_the_selection_in_both_git_file_views() {
+    let fixture = nested_files();
+    git(&fixture, &["add", "."]);
+    git(&fixture, &["commit", "--quiet", "-m", "nested files"]);
+    git(&fixture, &["rm", "--quiet", "-r", "src", "root.txt"]);
+    let mut session = fixture.session(&[]);
+    open_git_sidebar(&mut session);
+    settle(&mut session);
+    let source = session.client_state.focus;
+
+    for open_commit in [false, true] {
+        if open_commit {
+            open_commit_files(&mut session);
+        }
+        session.input("2");
+        session.input("A-o");
+        assert_eq!(selected_row(&session, source).id, "directory:src");
+        session.input("2");
+        session.input("A-i");
+        assert_eq!(selected_row(&session, source).id, "file:src/nested/b.rs");
+        session.input("A-o");
+        session.input("v");
+        session.input("A-n");
+        assert_eq!(selected_row(&session, source).id, "file:src/a.rs");
+        assert_eq!(
+            session.client_state.views[&source]
+                .location
+                .selection
+                .selected,
+            [
+                "directory:src/nested",
+                "file:src/nested/b.rs",
+                "file:src/a.rs"
+            ]
+        );
+        session.input("A-n");
+        assert_eq!(selected_row(&session, source).id, "file:src/a.rs");
+        session.input("A-p");
+        assert_eq!(selected_row(&session, source).id, "directory:src/nested");
+        session.input("Esc");
+    }
+}
+
+#[test]
 fn split_views_keep_independent_tree_expansion_after_refresh_and_reload() {
     let fixture = nested_files();
     let mut session = fixture.session(&[]);

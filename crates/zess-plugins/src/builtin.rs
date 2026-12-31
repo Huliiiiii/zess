@@ -18,6 +18,8 @@ mod search;
 
 type Services = Rc<RefCell<NativeServices>>;
 
+pub const FILE_TREE_SCOPES: &[&str] = &["files", "git-sidebar", "git-commit-files"];
+
 pub const GIT_PUSH: ConfirmableAction = ConfirmableAction {
     id: "git.push",
     default_confirm: true,
@@ -295,6 +297,18 @@ impl BuiltinPlugins {
             browser::register_preview(registry, kind);
         }
         browser::bind_preview_scroll(registry, "git-sidebar");
+        for &kind in FILE_TREE_SCOPES {
+            for (key, command) in [
+                ("A-o", "data.goto-parent"),
+                ("A-i", "data.goto-first-child"),
+                ("A-p", "data.goto-prev-sibling"),
+                ("A-n", "data.goto-next-sibling"),
+            ] {
+                for mode in ["normal", "select"] {
+                    registry.binding(kind, mode, &[key], command);
+                }
+            }
+        }
         for kind in ["files", "git-sidebar"] {
             browser::register_file_actions(registry, kind, "Open source file", "Edit file");
         }

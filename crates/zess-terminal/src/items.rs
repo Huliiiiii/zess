@@ -1,4 +1,4 @@
-use zess_plugin::{DataCommand, ItemNavigation, ItemSelection};
+use zess_plugin::{DataCommand, ItemNavigation, ItemSelection, PageDataSource};
 use zess_protocol::workspace_view::Layer;
 use zess_ui::{
     DisplayRow, HalfPageScroll, ItemJump, JumpInput, MouseKind, RowStyle, ScrollDirection, Span,
@@ -6,28 +6,28 @@ use zess_ui::{
 };
 
 pub(crate) enum Rows<'a> {
-    Page(&'a [DisplayRow]),
+    Page(&'a [DisplayRow], PageDataSource),
     Stack(&'a [Layer]),
 }
 
 impl Rows<'_> {
     const fn len(&self) -> usize {
         match self {
-            Self::Page(rows) => rows.len(),
+            Self::Page(rows, _) => rows.len(),
             Self::Stack(layers) => layers.len(),
         }
     }
 
     const fn selectable(&self, index: usize) -> bool {
         match self {
-            Self::Page(rows) => !rows[index].id.is_empty(),
+            Self::Page(rows, _) => !rows[index].id.is_empty(),
             Self::Stack(_) => true,
         }
     }
 
     fn get(&self, index: usize) -> Option<String> {
         match self {
-            Self::Page(rows) => Some(rows.get(index)?.id.clone()),
+            Self::Page(rows, _) => Some(rows.get(index)?.id.clone()),
             Self::Stack(layers) => Some(layers.iter().rev().nth(index)?.id.to_string()),
         }
     }
@@ -35,7 +35,7 @@ impl Rows<'_> {
     pub(crate) fn position(&self, id: Option<&str>) -> Option<usize> {
         let id = id?;
         match self {
-            Self::Page(rows) => rows.iter().position(|row| row.id == id),
+            Self::Page(rows, _) => rows.iter().position(|row| row.id == id),
             Self::Stack(layers) => {
                 let id = id.parse::<u64>().ok()?;
                 layers.iter().rev().position(|layer| layer.id == id)
@@ -45,7 +45,7 @@ impl Rows<'_> {
 
     fn jump(&self, scroll: usize, height: usize) -> Option<ItemJump> {
         match self {
-            Self::Page(rows) => ItemJump::new(
+            Self::Page(rows, _) => ItemJump::new(
                 rows.iter()
                     .skip(scroll)
                     .take(height)
@@ -247,6 +247,15 @@ impl Items<'_> {
             }
             DataCommand::MoveDown | DataCommand::ExtendLines => step(true, count),
             DataCommand::MoveUp => step(false, count),
+            DataCommand::Tree(motion) => {
+                let Rows::Page(display, source) = rows else {
+                    return None;
+                };
+                let Some(target) = motion.target(display, *source, current, count) else {
+                    return Some(ItemChange::Unchanged);
+                };
+                target
+            }
             DataCommand::GotoFirst | DataCommand::GotoLast if count > 1 => (0..rows.len())
                 .filter(|&row| rows.selectable(row))
                 .take(count)

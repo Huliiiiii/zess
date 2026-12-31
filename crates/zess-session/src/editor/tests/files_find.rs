@@ -756,6 +756,37 @@ fn find_uses_configured_bindings_and_appears_in_help() {
 }
 
 #[test]
+fn tree_motions_do_not_cross_hidden_parent_directories_after_filtering() {
+    let fixture = Fixture::new();
+    for dir in ["a", "b"] {
+        fs::create_dir(fixture.0.join(dir)).unwrap();
+        fs::write(fixture.0.join(dir).join("match"), "content\n").unwrap();
+    }
+    let mut session = fixture.session(&[]);
+    session.command("files").unwrap();
+    settle(&mut session);
+    let view = session.client_state.focus;
+    session.input("l");
+    settle(&mut session);
+    session.input("A-n");
+    assert_eq!(selected_row(&session, view).id, "b");
+    session.input("l");
+    settle(&mut session);
+    session.input("A-i");
+    assert_eq!(selected_row(&session, view).id, "b/match");
+
+    session.input("/");
+    type_text(&mut session, "match");
+    session.input("Enter");
+    assert_eq!(
+        session.client_state.views[&view].item_ids(),
+        ["a/match", "b/match"]
+    );
+    session.input("A-p");
+    assert_eq!(selected_row(&session, view).id, "b/match");
+}
+
+#[test]
 fn filtering_shows_the_query_once_and_cancel_restores_the_applied_filter() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("needle.txt"), "content\n").unwrap();

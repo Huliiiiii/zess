@@ -1,3 +1,4 @@
+use zess_plugin::PageDataSource;
 use zess_plugin::command_menu::filter_help_rows;
 
 use super::*;
@@ -79,7 +80,11 @@ impl View {
         true
     }
 
-    fn apply_item_selection(&mut self, command: DataCommand) -> Option<SelectionChange> {
+    fn apply_item_selection(
+        &mut self,
+        command: DataCommand,
+        source: PageDataSource,
+    ) -> Option<SelectionChange> {
         self.jump = None;
         self.location.scroll_mode = ScrollMode::FollowSelection;
         let count = std::mem::take(&mut self.count).value();
@@ -128,12 +133,13 @@ impl View {
             DataCommand::SelectAll => self.location.selection.selected = ids,
             DataCommand::MoveDown
             | DataCommand::MoveUp
+            | DataCommand::Tree(_)
             | DataCommand::GotoFirst
             | DataCommand::GotoLast
             | DataCommand::PageHalfDown
             | DataCommand::PageHalfUp
             | DataCommand::ExtendLines => {
-                self.move_item_selection(command, &ids, current, count);
+                self.move_item_selection(command, &ids, current, count, source)?;
             }
             DataCommand::SelectRegister
             | DataCommand::GotoWord
@@ -153,6 +159,7 @@ impl View {
             DataCommand::CopySelectionDown => Some(ItemNavigation::Step),
             DataCommand::GotoFirst
             | DataCommand::GotoLast
+            | DataCommand::Tree(_)
             | DataCommand::PageHalfDown
             | DataCommand::PageHalfUp => Some(ItemNavigation::Jump),
             _ => None,
@@ -166,7 +173,8 @@ impl View {
         ids: &[String],
         current: usize,
         count: Option<usize>,
-    ) {
+        source: PageDataSource,
+    ) -> Option<()> {
         let repeat = count.unwrap_or(1).max(1);
         let last = ids.len().saturating_sub(1);
         let page_scroll = match command {
@@ -187,6 +195,12 @@ impl View {
                 current.saturating_add(repeat).min(last)
             }
             DataCommand::MoveUp => current.saturating_sub(repeat),
+            DataCommand::Tree(motion) => {
+                let rows = &self.location.display.rows;
+                let primary = rows.iter().position(|row| row.id == ids[current])?;
+                let target = motion.target(rows, source, primary, repeat)?;
+                ids.iter().position(|id| id == &rows[target].id)?
+            }
             DataCommand::GotoFirst => count.map_or(0, |count| count.saturating_sub(1).min(last)),
             DataCommand::GotoLast => count.map_or(last, |count| count.saturating_sub(1).min(last)),
             DataCommand::PageHalfDown => current
@@ -218,6 +232,7 @@ impl View {
         } else {
             self.select_primary();
         }
+        Some(())
     }
 
     fn select_primary(&mut self) {
@@ -258,8 +273,16 @@ impl Session {
         if command == DataCommand::Refresh {
             return self.dispatch(id, "refresh", Value::Null);
         }
+        let source = if matches!(command, DataCommand::Tree(_))
+            && let Some(kind) = self.command_buffer_kind(id)
+            && let Some(runtime) = &self.scripts
+        {
+            runtime.page_data_source(kind)
+        } else {
+            PageDataSource::default()
+        };
         let view = self.client_state.views.get_mut(&id).unwrap();
-        let Some(change) = view.apply_item_selection(command) else {
+        let Some(change) = view.apply_item_selection(command, source) else {
             return Ok(());
         };
         self.dispatch(id, "select", serde_json::to_value(change)?)

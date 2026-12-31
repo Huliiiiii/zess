@@ -258,6 +258,33 @@ fn publish_workspace_tree(
 }
 
 #[test]
+fn file_tree_motions_skip_descendants_and_leave_closed_directories_closed() {
+    let mut terminal = Terminal::document("source\n");
+    install_files_commands(&mut terminal);
+    terminal.render();
+    let subscription = terminal.open_files(vec![item("A"), item("B")], vec![]);
+    publish_tree(&mut terminal, 0, Some("nested"), None);
+    terminal.updates(subscription);
+
+    terminal.native("data.goto-next-sibling");
+    assert_eq!(terminal.active_page().selection, single_selection("B"));
+    terminal.updates(subscription);
+    terminal.native("data.goto-first-child");
+    assert!(terminal.updates(subscription).is_empty());
+    assert_eq!(terminal.active_page().selection, single_selection("B"));
+    terminal.native("data.goto-prev-sibling");
+    assert_eq!(terminal.active_page().selection, single_selection("A"));
+    terminal.native("data.goto-first-child");
+    assert_eq!(
+        terminal.active_page().selection,
+        single_selection("A/nested")
+    );
+    terminal.native("data.goto-parent");
+    assert_eq!(terminal.active_page().selection, single_selection("A"));
+    assert!(shows(&mut terminal, "nested"));
+}
+
+#[test]
 fn warm_workspace_file_navigation_and_filter_keep_selection_local() {
     let mut terminal = Terminal::document("source\n");
     install_files_commands(&mut terminal);

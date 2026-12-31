@@ -377,6 +377,7 @@ fn native_scope(id: &str) -> CommandScope {
         NativeAction::Data(DataCommand::Refresh) => &["data", "workspace-search"],
         NativeAction::Data(DataCommand::Filter) => &[zess_protocol::FILTER_LIST_KEY_SCOPE],
         NativeAction::Data(DataCommand::MoveDown | DataCommand::MoveUp) => &["data", "files.find"],
+        NativeAction::Data(DataCommand::Tree(_)) => zess_plugins::builtin::FILE_TREE_SCOPES,
         NativeAction::Data(_) | NativeAction::Count(_) => &["data"],
         NativeAction::Preview(PreviewCommand::Focus) => &["text", "data"],
         NativeAction::Preview(PreviewCommand::Return) => {

@@ -74,7 +74,7 @@ pub use host::{
 };
 
 mod data;
-pub use data::DataCommand;
+pub use data::{DataCommand, TreeMotion};
 
 mod stack;
 pub use stack::{RowRange, StackCommand};
