@@ -1340,11 +1340,7 @@ fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
         .subscription()
         .unwrap();
     let purpose = "Discard file changes (restore from index): \"alpha.txt\"";
-    for (key, cancelled, token) in [
-        ("Esc", true, "client:1"),
-        ("n", true, "client:2"),
-        ("Enter", false, "client:3"),
-    ] {
+    for (key, cancelled, token) in [("Esc", true, "client:1"), ("Enter", false, "client:2")] {
         for key in ["space", "g"] {
             workbench.key(key, &state, 100).unwrap();
         }
@@ -1371,7 +1367,9 @@ fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
             }],
             None,
         );
-        assert!(workbench.key("y", &state, 100).unwrap().is_empty());
+        for unbound in ["y", "n"] {
+            assert!(workbench.key(unbound, &state, 100).unwrap().is_empty());
+        }
         let frame = workbench.render(&state, 100, 12).unwrap();
         assert_eq!(
             frame.status,
