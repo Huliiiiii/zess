@@ -898,6 +898,52 @@ fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
 }
 
 #[test]
+fn staging_the_right_side_of_a_shorter_replacement_advances_to_the_next_deleted_row() {
+    let files = ["note.txt"];
+    let (mut workbench, state, before) = open_unstaged_project(&files);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let index = "H1\nH2\nOLD_A\nOLD_B\nOLD_C\nT1\nT2\nOLD_Z\n";
+    let current = "H1\nH2\nADD_ONE\nT1\nT2\nnew-last\n";
+    publish_project_file(&mut workbench, &state, &read, 7, index, current);
+    command(&mut workbench, &state, "git.diff.layout.split");
+    let frame = project_frame_with_deletion(&mut workbench, &state, "OLD_B");
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "ADD_ONE");
+    }
+    workbench.key("v", &state, 100).unwrap();
+    let original = index_snapshot("note.txt", &"a".repeat(40), index);
+    let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 5..5, 2..3);
+    let written = index_snapshot("note.txt", "written", &index.replace("T1", "ADD_ONE\nT1"));
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id: 7,
+                sequence,
+                version: 1,
+                snapshot: written.clone(),
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &files, &files, &files),
+                    Some(&before),
+                )),
+            },
+            &state,
+        )
+        .unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_index_blob(&mut workbench, &state, &staged, 9, index, &written);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while workbench.git_selection_side(&state).is_none() {
+        workbench.poll_git_comparison();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(frame.cursor.unwrap().1, hit(&frame, "OLD_B").1);
+    let (baseline, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(baseline.view(BASELINE_VIEW).cursor().0, 3);
+}
+
+#[test]
 fn staging_an_insertion_in_the_unstaged_view_advances_to_the_shifted_deletion() {
     let files = ["note.txt"];
     let state = SessionSnapshot {

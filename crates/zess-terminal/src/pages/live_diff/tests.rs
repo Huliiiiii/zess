@@ -11,15 +11,30 @@ use zess_protocol::{
 use super::*;
 
 fn unstaged_diff_with_matching_context() -> (Editor, Documents) {
-    let pane = DocumentPane {
-        buffer_id: 7,
-        view_id: 1,
-    };
     let mut context = String::new();
     for line in 2..=41 {
         writeln!(context, "context {line:02}")
             .expect("writing a line number to a String should succeed");
     }
+    let (editor, mut documents) = unstaged_comparison(
+        format!("old opening\n{context}"),
+        format!("new opening\n{context}"),
+    );
+    let pane = editor.pane;
+    documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            text.goto_line(pane.view_id, 27);
+            Ok(TextEffect::default())
+        })
+        .unwrap();
+    (editor, documents)
+}
+
+fn unstaged_comparison(baseline: String, current: String) -> (Editor, Documents) {
+    let pane = DocumentPane {
+        buffer_id: 7,
+        view_id: 1,
+    };
     let mut editor = Editor::comparison(
         pane,
         GitComparison::Unstaged {
@@ -35,7 +50,7 @@ fn unstaged_diff_with_matching_context() -> (Editor, Documents) {
                     "entry": null,
                 }))
                 .unwrap(),
-                text: format!("old opening\n{context}"),
+                text: baseline,
             },
         },
     );
@@ -48,14 +63,11 @@ fn unstaged_diff_with_matching_context() -> (Editor, Documents) {
         readonly: false,
         language: None,
         path: None,
-        text: format!("new opening\n{context}"),
+        text: current,
         history: zess_protocol::document::DocumentHistory::default(),
     }));
     documents
-        .edit(pane.buffer_id, pane.view_id, |text| {
-            text.goto_line(pane.view_id, 27);
-            Ok(TextEffect::default())
-        })
+        .edit(pane.buffer_id, pane.view_id, |_| Ok(TextEffect::default()))
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while !editor.poll_comparison(&documents) {
@@ -773,7 +785,7 @@ fn single_file_jumps_center_visible_hunks_and_reveal_both_sides_after_staging() 
     for (layout, first_row, expected_row, last_old) in
         [(Layout::Split, 5, 4, 7), (Layout::Unified, 6, 7, 6)]
     {
-        let (mut editor, mut documents) = staged_comparison(&old, &new);
+        let (mut editor, mut documents) = unstaged_comparison(old.clone(), new.clone());
         editor.layout = layout;
         let area = PreviewArea {
             x: 0,
@@ -810,7 +822,7 @@ fn single_file_jumps_center_visible_hunks_and_reveal_both_sides_after_staging() 
         assert_eq!(row(&before, "new first"), first_row + 2);
         assert_eq!(row(&first, "new first"), first_row);
 
-        editor.prepare_stage_jump(&documents);
+        editor.stage_hunk(&mut documents).unwrap();
         editor.advance_stage();
         let next = render(&mut editor, &mut documents);
         assert_eq!(next.cursor.unwrap().1, expected_row);

@@ -645,6 +645,31 @@ fn an_exact_index_to_live_change_skips_unstage_and_stages_the_live_text() {
 }
 
 #[test]
+fn staging_a_backward_range_centers_the_next_line_inside_a_tall_hunk() {
+    let (mut workbench, state, _) = open_combined_project_diff();
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    let head = "old\ntail\n";
+    let index = format!("{}tail\n", numbered_lines("added", 1..=16));
+    let current = format!("{}tail\n", numbered_lines("added", 1..=48));
+    publish_project_file(&mut workbench, &state, &unstaged, 7, &index, &current);
+    workbench.render(&state, 100, 24).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &staged, 9, head, &index);
+    let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "old", 24);
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "added 16");
+    }
+    for key in ["v", "k", "space", "g", "a"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(workbench.documents.requests().is_empty());
+    let frame = workbench.render(&state, 100, 11).unwrap();
+    let row = frame.cursor.unwrap().1;
+    assert_eq!(row, hit(&frame, "added 17").1);
+    assert!(row.abs_diff(4) <= 1, "cursor on screen row {row}");
+}
+
+#[test]
 fn staging_selected_additions_advances_within_the_same_combined_and_unstaged_hunk() {
     let state = SessionSnapshot {
         workspace_root: "/repo".into(),

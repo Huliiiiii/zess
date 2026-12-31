@@ -868,8 +868,8 @@ impl SplitScroll {
 }
 
 enum HunkNavigation {
-    AwaitingStage(Range<usize>),
-    AppliedStage(Range<usize>),
+    AwaitingStage(StageTarget),
+    AppliedStage(StageTarget),
     Reveal(SectionSource, usize),
 }
 
@@ -1689,36 +1689,32 @@ impl Editor {
         Ok((SectionSource::Current, line))
     }
 
-    pub(crate) fn stage_hunk_at(
-        &self,
-        source: SectionSource,
-        line: usize,
-        documents: &mut Documents,
-    ) -> Result<()> {
-        let Source::Worktree(index) = &self.source else {
-            anyhow::bail!("open an unstaged comparison to stage a hunk");
+    pub(crate) fn stage_hunk(&mut self, documents: &mut Documents) -> Result<()> {
+        let selected = self.in_select_mode(documents);
+        let hunks = if selected {
+            self.selected_changes(documents)?
+        } else {
+            let (source, line) = self.cursor_source_line(documents)?;
+            let change = self
+                .comparison_lines
+                .worktree_hunk_at(self.pane, source, line, documents)
+                .map_err(anyhow::Error::msg)?;
+            ProjectHunks::for_side(vec![(*change).clone()], DiffSide::Unstaged)
         };
-        ensure!(
-            self.section_layout_ready(documents) && self.baseline_confirmed(),
-            "wait for the Git comparison to finish"
-        );
-        let change = self
-            .comparison_lines
-            .worktree_hunk_at(self.pane, source, line, documents)
-            .map_err(anyhow::Error::msg)?;
-        stage_worktree_changes(
-            self.pane,
-            self.worktree_path(),
-            index,
-            self.published.index.text(),
-            documents,
-            vec![(*change).clone()],
-        )
-    }
-
-    pub(crate) fn stage_hunk(&self, documents: &mut Documents) -> Result<()> {
-        let (source, line) = self.cursor_source_line(documents)?;
-        self.stage_hunk_at(source, line, documents)
+        let layout = if self.unified.is_some() {
+            Layout::Unified
+        } else {
+            Layout::Split
+        };
+        let target = self
+            .patch_selection_end(documents)
+            .and_then(|edge| self.stage_target(layout, edge, &hunks, None));
+        hunks.stage(self, documents)?;
+        self.navigation = target.map(HunkNavigation::AwaitingStage);
+        if selected {
+            self.clear_patch_selection(documents);
+        }
+        Ok(())
     }
 
     pub(crate) fn restore_hunk_at(
@@ -1888,6 +1884,15 @@ impl Editor {
         &self,
         documents: &Documents,
     ) -> Option<(SectionSource, usize)> {
+        if !self.in_select_mode(documents) {
+            let (source, line) = self.cursor_source_line(documents).ok()?;
+            let last = self
+                .project_hunks()
+                .map(|change| source.comparison_ranges(change).0)
+                .find(|rows| rows.contains(&line))
+                .map_or(line, |rows| rows.end - 1);
+            return Some((source, last));
+        }
         let (source, text, view) = if self.focus.is_baseline() {
             (
                 SectionSource::Baseline,
@@ -1904,14 +1909,16 @@ impl Editor {
         Some((source, selection_end(text, view)?))
     }
 
-    pub(crate) fn prepare_stage_jump(&mut self, documents: &Documents) {
-        let document = documents
-            .text(self.pane.buffer_id)
-            .expect("staging requires a loaded worktree document");
-        let edge = self.patch_selection_end(documents);
-        let last = document.line_count().saturating_sub(1);
-        self.navigation = next_stage_hunk(&self.published.changes, edge, last)
-            .map(|change| HunkNavigation::AwaitingStage(change.modified.clone()));
+    pub(crate) fn clear_patch_selection(&mut self, documents: &mut Documents) {
+        if let Some((source, offset)) = self.section_point(documents) {
+            self.set_section_selection(
+                documents,
+                source,
+                offset,
+                offset,
+                zess_text::TextMode::Normal,
+            );
+        }
     }
 
     pub(crate) fn cancel_hunk_navigation(&mut self) {
@@ -1921,23 +1928,19 @@ impl Editor {
     pub(crate) fn advance_stage(&mut self) {
         // The receipt precedes the Index refresh. A pure deletion's old
         // line number may change when the preceding edit is staged.
-        if let Some(HunkNavigation::AwaitingStage(target)) = &self.navigation {
-            self.navigation = Some(HunkNavigation::AppliedStage(target.clone()));
+        if let Some(HunkNavigation::AwaitingStage(target)) = self.navigation {
+            self.navigation = Some(HunkNavigation::AppliedStage(target));
         }
     }
 
-    fn jump_to_stage_target(&mut self, documents: &mut Documents, target: &Range<usize>) {
-        let index = self
-            .published
-            .changes
-            .partition_point(|change| change.lines.modified.start < target.start);
-        if let Some(change) = self.published.changes.get(index)
-            && &change.lines.modified == target
-        {
-            let source = hunk_source(&change.lines, false);
-            let line = source.comparison_ranges(&change.lines).0.start;
-            self.goto_patch_hunk(documents, source == SectionSource::Baseline, line);
-            self.reveal_destination(source, line, false);
+    fn jump_to_stage_target(&mut self, documents: &mut Documents, target: StageTarget) {
+        if let Some((source, line)) = self.resolve_stage_target(target, None) {
+            self.goto_patch_hunk(documents, source == SectionSource::Baseline, line, target);
+            if !target.within_hunk {
+                self.reveal_destination(source, line, false);
+            } else if self.unified.is_none() && source == SectionSource::Baseline {
+                self.follow_split_deletion();
+            }
         }
     }
 
@@ -1953,7 +1956,17 @@ impl Editor {
         documents: &mut Documents,
         baseline: bool,
         line: usize,
+        target: StageTarget,
     ) {
+        if target.within_hunk {
+            self.focus = DiffFocus::from_baseline(baseline);
+            if baseline {
+                self.published.index.jump_to_line(BASELINE_VIEW, line);
+            } else if let Some(current) = documents.text_for_view(self.pane) {
+                current.jump_to_line(self.pane.view_id, line);
+            }
+            return;
+        }
         if baseline {
             self.focus = DiffFocus::Baseline;
             select_hunk_line(&mut self.published.index, BASELINE_VIEW, line);
@@ -2014,7 +2027,11 @@ impl Editor {
         Ok(())
     }
 
-    fn take_hunk_reveal(&mut self, documents: &Documents, height: usize) -> Option<&AlignedChange> {
+    fn take_hunk_reveal(
+        &mut self,
+        documents: &Documents,
+        height: usize,
+    ) -> Option<(&AlignedChange, usize)> {
         if height == 0 {
             return None;
         }
@@ -2025,23 +2042,24 @@ impl Editor {
         if self.cursor_source_line(documents).ok()? != (source, line) {
             return None;
         }
-        let index = self
-            .published
-            .changes
-            .partition_point(|change| source.comparison_ranges(&change.lines).0.start < line);
-        let change = self.published.changes.get(index)?;
-        (source.comparison_ranges(&change.lines).0.start == line).then_some(change)
+        let changes = &self.published.changes;
+        let index = project::section_hunk_index(changes, source, line)?;
+        let change = &changes[index];
+        let before = line - source.comparison_ranges(&change.lines).0.start;
+        Some((change, before))
     }
 
     fn reveal_split_hunk(&mut self, documents: &mut Documents, height: usize) {
         let baseline = self.focus.is_baseline();
-        let Some(change) = self.take_hunk_reveal(documents, height) else {
+        let Some((change, before)) = self.take_hunk_reveal(documents, height) else {
             return;
         };
-        let offset = zess_ui::jump_cursor_offset(height, change.split.len(), 0);
+        let offset = zess_ui::jump_cursor_offset(height, change.split.len(), before);
+        let top =
+            |lines: &Range<usize>| (lines.start + before).saturating_sub(offset).min(lines.end);
         self.split_scroll = SplitScroll {
-            baseline: change.lines.original.start.saturating_sub(offset),
-            current: change.lines.modified.start.saturating_sub(offset),
+            baseline: top(&change.lines.original),
+            current: top(&change.lines.modified),
             aligned_on_hunk: true,
         };
         if baseline {
@@ -2097,7 +2115,7 @@ impl Editor {
         let height = area.height.saturating_sub(1);
         let reveal = self
             .take_hunk_reveal(documents, height)
-            .map(|change| change.display.clone());
+            .map(|(change, _)| change.display.clone());
         let geometry_available = self.has_comparison();
         let staged_marker = self.staged_marker();
         let comparison_ready = self
@@ -2420,13 +2438,12 @@ impl Editor {
             body.height -= 1;
         }
         self.clear_section_hit();
-        if let Some(HunkNavigation::AppliedStage(ref target)) = self.navigation
+        if let Some(HunkNavigation::AppliedStage(target)) = self.navigation
             && !self.awaiting_baseline
             && self.section_layout_ready(documents)
         {
-            let target = target.clone();
             self.navigation = None;
-            self.jump_to_stage_target(documents, &target);
+            self.jump_to_stage_target(documents, target);
         }
         if self.layout.at_width(body.width) == Layout::Unified {
             self.render_unified(frame, body, focused, documents, loading);

@@ -105,7 +105,7 @@ impl SectionRow {
     }
 }
 
-fn section_hunk_index(
+pub(super) fn section_hunk_index(
     hunks: &[AlignedChange],
     source: SectionSource,
     line: usize,
@@ -1228,9 +1228,12 @@ impl Editor {
             .map_or(0, |(_, line)| line)
     }
 
+    pub(super) fn source_row(&self, layout: Layout, line: usize, baseline: bool) -> usize {
+        section_source_row(self.section_changes(layout), layout, line, baseline)
+    }
+
     fn section_cursor_raw(&self, documents: &Documents, layout: Layout) -> usize {
-        section_source_row(
-            self.section_changes(layout),
+        self.source_row(
             layout,
             self.section_source_cursor(documents),
             self.focus.is_baseline(),
@@ -1259,10 +1262,9 @@ impl Editor {
 
         // Alignment can split a Git hunk into several edits. Project both
         // sources so leading deletions and trailing padding count as well.
-        let changes = self.section_changes(layout);
         let project = |lines: &Range<usize>, baseline| {
-            let first = section_source_row(changes, layout, lines.start, baseline);
-            let last = section_source_row(changes, layout, lines.end - 1, baseline);
+            let first = self.source_row(layout, lines.start, baseline);
+            let last = self.source_row(layout, lines.end - 1, baseline);
             first..last + 1
         };
         let baseline = source == SectionSource::Baseline;

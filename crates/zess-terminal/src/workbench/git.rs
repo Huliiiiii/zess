@@ -2051,14 +2051,7 @@ impl Workbench {
             "diff.apply-selection" | "git.diff.stage-hunk"
                 if comparison.target().0 == DiffSide::Unstaged =>
             {
-                if selection {
-                    comparison
-                        .selected_changes(&self.documents)?
-                        .stage(comparison, &mut self.documents)?;
-                } else {
-                    comparison.stage_hunk(&mut self.documents)?;
-                }
-                comparison.prepare_stage_jump(&self.documents);
+                comparison.stage_hunk(&mut self.documents)?;
             }
             "git.diff.restore-hunk" if comparison.is_worktree_deleted() => {
                 let (path, index) = comparison.deleted_file_hunk()?;

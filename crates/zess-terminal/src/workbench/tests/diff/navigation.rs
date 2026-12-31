@@ -2104,6 +2104,74 @@ fn single_file_unified_scroll_respects_a_centered_deletion_near_the_end() {
 }
 
 #[test]
+fn single_file_range_staging_centers_the_next_addition_in_the_same_hunk() {
+    let baseline = "head\nsecond\ncontext\ntail\nold first\n";
+    let live = format!(
+        "head\nsecond\n{}context\ntail\nnew last\n",
+        numbered_lines("added", 1..=40)
+    );
+    let (mut workbench, state, _) = open_file_diff(baseline, &live);
+    for _ in 0..2 {
+        command(&mut workbench, &state, "move-down");
+    }
+    command(&mut workbench, &state, "select-mode");
+    for _ in 0..14 {
+        command(&mut workbench, &state, "select-lines");
+    }
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    assert!(!workbench.git_has_selection(&state));
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id,
+            sequence,
+            version,
+            request,
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("expected a single stage request for the selected additions");
+    };
+    let written = format!(
+        "head\nsecond\n{}context\ntail\nold first\n",
+        numbered_lines("added", 1..=14)
+    );
+    assert_eq!(
+        zess_git::stage_changes(baseline, &live, &request.changes).unwrap(),
+        written
+    );
+    let files = ["note.txt"];
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id: *buffer_id,
+                sequence: *sequence,
+                version: *version,
+                snapshot: index_snapshot("note.txt", "written", &written),
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &files, &files, &files),
+                    None,
+                )),
+            },
+            &state,
+        )
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let frame = loop {
+        workbench.poll_git_comparison();
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        if workbench.documents.position(*buffer_id, 1) == Some((16, 0)) {
+            break frame;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    let row = frame.cursor.unwrap().1;
+    assert_eq!(row, hit(&frame, "added 15").1);
+    assert!(row.abs_diff(5) <= 1, "cursor on screen row {row}");
+}
+
+#[test]
 fn single_file_stage_advances_to_a_deletion_unless_the_user_navigated() {
     for interaction in [None, Some(MouseKind::Press), Some(MouseKind::ScrollDown)] {
         let context = "context\n".repeat(20);
