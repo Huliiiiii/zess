@@ -62,7 +62,7 @@ pub(super) fn worktree_snapshot(entries: Vec<GitEntry>) -> Arc<GitWorktreeSnapsh
 #[test]
 fn publishing_git_line_counts_updates_files_and_totals_under_the_same_selection_revision() {
     let services = services();
-    let mut git = Git::new(services.clone(), Page::Sidebar);
+    let mut git = GitSidebar::new(services.clone());
     let mut input = input();
     input.event = "render".into();
     let mut snapshot = Arc::unwrap_or_clone(worktree_snapshot(vec![GitEntry {
@@ -111,11 +111,14 @@ fn publishing_git_line_counts_updates_files_and_totals_under_the_same_selection_
 
 #[test]
 fn changing_filter_syntax_rebuilds_rows_for_the_same_query_text() {
-    let mut git = Git::new(services(), Page::Sidebar);
+    let mut git = GitSidebar::new(services());
     git.models.insert(
         1,
-        Model {
-            result: LoadResult::Ready,
+        SidebarModel {
+            list: GitList {
+                result: LoadResult::Ready,
+                ..GitList::default()
+            },
             worktree: Some(worktree_snapshot(
                 ["a.rs", "z.rs", "README"]
                     .map(|path| GitEntry {
@@ -129,7 +132,7 @@ fn changing_filter_syntax_rebuilds_rows_for_the_same_query_text() {
                     })
                     .into(),
             )),
-            ..Model::default()
+            ..SidebarModel::default()
         },
     );
     let mut input = input();
@@ -176,11 +179,14 @@ fn changing_filter_syntax_rebuilds_rows_for_the_same_query_text() {
 
 #[test]
 fn filtering_the_sidebar_preserves_the_complete_comparison_inventory() {
-    let mut git = Git::new(services(), Page::Sidebar);
+    let mut git = GitSidebar::new(services());
     git.models.insert(
         1,
-        Model {
-            result: LoadResult::Ready,
+        SidebarModel {
+            list: GitList {
+                result: LoadResult::Ready,
+                ..GitList::default()
+            },
             worktree: Some(worktree_snapshot(
                 [
                     ("a.txt", Added, Modified),
@@ -194,7 +200,7 @@ fn filtering_the_sidebar_preserves_the_complete_comparison_inventory() {
                 })
                 .into(),
             )),
-            ..Model::default()
+            ..SidebarModel::default()
         },
     );
     let mut input = input();
@@ -226,24 +232,29 @@ fn filtering_the_sidebar_preserves_the_complete_comparison_inventory() {
 #[test]
 fn filesystem_notifications_reuse_the_running_file_list_query() {
     let services = services();
-    let mut git = Git::new(services.clone(), Page::Sidebar);
+    let mut git = GitSidebar::new(services.clone());
     git.models.insert(
         1,
-        Model {
-            result: LoadResult::Ready,
-            ..Model::default()
+        SidebarModel {
+            list: GitList {
+                result: LoadResult::Ready,
+                ..GitList::default()
+            },
+            ..SidebarModel::default()
         },
     );
-    git.views.insert(
+    git.views.active.insert(
         (1, 1),
         GitView {
             load: Some(GitLoad {
-                epoch: 0,
+                progress: sidebar::StatusRefresh {
+                    epoch: 0,
+                    comparison_paths: None,
+                    comparison_scan: None,
+                },
                 task: Task::start(&services, QueryRequest::Status {}).unwrap(),
                 generation: LoadGeneration::default(),
                 published_revision: 0,
-                comparison_paths: None,
-                comparison_scan: None,
             }),
             ..GitView::default()
         },
@@ -257,19 +268,19 @@ fn filesystem_notifications_reuse_the_running_file_list_query() {
 
 #[test]
 fn a_failed_file_list_keeps_its_error_visible_across_navigation() {
-    let mut git = Git::new(services(), Page::CommitFiles);
+    let mut git = GitCommitFiles::new(services());
     let mut input = input();
     input.event = "init".into();
     input.argument = json!({"commit": "not-a-commit"});
     git.update(&input).unwrap();
     input.event = "tick".into();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !matches!(git.models[&1].result, LoadResult::Failed(_)) {
+    while !matches!(git.models[&1].list.result, LoadResult::Failed(_)) {
         assert!(Instant::now() < deadline, "commit query did not finish");
         git.update(&input).unwrap();
         std::thread::yield_now();
     }
-    let LoadResult::Failed(error) = &git.models[&1].result else {
+    let LoadResult::Failed(error) = &git.models[&1].list.result else {
         unreachable!();
     };
     let error = format!("{error:#}");

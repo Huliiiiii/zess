@@ -44,11 +44,11 @@ impl Workspace {
         );
         String::from_utf8(output.stdout).unwrap()
     }
-    fn plugin(&self) -> Git {
-        Git::new(
-            Rc::new(RefCell::new(NativeServices::new(&self.0).unwrap())),
-            Page::Sidebar,
-        )
+    fn services(&self) -> Services {
+        Rc::new(RefCell::new(NativeServices::new(&self.0).unwrap()))
+    }
+    fn plugin(&self) -> GitSidebar {
+        GitSidebar::new(self.services())
     }
 }
 impl Drop for Workspace {
@@ -56,13 +56,26 @@ impl Drop for Workspace {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
-fn ready(git: &mut Git, input: &mut PluginInput) -> PluginOutput {
+fn ready_files(git: &mut GitCommitFiles, input: &mut PluginInput) -> PluginOutput {
+    input.event = "tick".into();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = git.update(input).unwrap();
+        if git.views.active[&(1, 1)].load.is_none() {
+            return output;
+        }
+        assert!(Instant::now() < deadline, "Git operation did not complete");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn ready(git: &mut GitSidebar, input: &mut PluginInput) -> PluginOutput {
     input.event = "tick".into();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let output = git.update(input).unwrap();
         if matches!(git.models[&1].mutation, MutationState::Idle { .. })
-            && git.views[&(1, 1)].load.is_none()
+            && git.views.active[&(1, 1)].load.is_none()
         {
             return output;
         }
@@ -70,7 +83,7 @@ fn ready(git: &mut Git, input: &mut PluginInput) -> PluginOutput {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-fn initialize(git: &mut Git) -> PluginInput {
+fn initialize(git: &mut GitSidebar) -> PluginInput {
     let mut input = input();
     input.event = "init".into();
     git.update(&input).unwrap();
@@ -107,7 +120,7 @@ fn staging_in_the_sidebar_preserves_selection_and_refreshes_only_the_changed_com
             );
         }
         if matches!(git.models[&1].mutation, MutationState::Idle { .. })
-            && git.views[&(1, 1)].load.is_none()
+            && git.views.active[&(1, 1)].load.is_none()
         {
             break output;
         }
@@ -212,13 +225,13 @@ fn commit_files_with_non_utf8_paths_keep_other_files_and_counts() {
     workspace.git(&["add", "-A"]);
     workspace.git(&["commit", "--quiet", "-m", "modify and rename"]);
 
-    let mut git = Git::new(workspace.plugin().services, Page::CommitFiles);
+    let mut git = GitCommitFiles::new(workspace.services());
     let mut input = input();
     input.event = "init".into();
     let oid = workspace.git(&["rev-parse", "HEAD"]);
     input.argument = json!({"commit": oid.trim()});
     git.update(&input).unwrap();
-    let display = ready(&mut git, &mut input).display.unwrap();
+    let display = ready_files(&mut git, &mut input).display.unwrap();
     assert!(
         display
             .header
@@ -413,7 +426,7 @@ fn discard_warns_before_deleting_an_untracked_file() {
     );
 }
 
-fn stage_without_delivering_completion(git: &mut Git, input: &mut PluginInput) {
+fn stage_without_delivering_completion(git: &mut GitSidebar, input: &mut PluginInput) {
     input.selection = browser::single(Some("file:file".into()));
     input.event = "stage".into();
     git.update(input).unwrap();
@@ -509,7 +522,7 @@ fn an_older_commit_query_cannot_replace_the_newer_shared_result() {
     workspace.git(&["commit", "--quiet", "-m", "second"]);
     let second = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
     let services = Rc::new(RefCell::new(NativeServices::new(&workspace.0).unwrap()));
-    let mut git = Git::new(services, Page::CommitFiles);
+    let mut git = GitCommitFiles::new(services);
     let mut input = input();
     input.event = "init".into();
     input.argument = json!({"commit": first});
@@ -522,7 +535,7 @@ fn an_older_commit_query_cannot_replace_the_newer_shared_result() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let output = git.update(&input).unwrap();
-        if git.views[&(1, input.view_id)].load.is_none() {
+        if git.views.active[&(1, input.view_id)].load.is_none() {
             assert_eq!(
                 output
                     .display
@@ -541,7 +554,7 @@ fn an_older_commit_query_cannot_replace_the_newer_shared_result() {
     input.view_id = 1;
     loop {
         let output = git.update(&input).unwrap();
-        if git.views[&(1, input.view_id)].load.is_none() {
+        if git.views.active[&(1, input.view_id)].load.is_none() {
             assert_eq!(
                 output
                     .display
@@ -589,7 +602,10 @@ fn leaving_after_confirming_discard_preserves_the_started_write() {
     input.event = "tick".into();
     ready(&mut git, &mut input);
     assert!(!workspace.0.join("file").exists());
-    assert!(matches!(git.views[&(1, 1)].mutation, MutationIntent::Idle));
+    assert!(matches!(
+        git.views.active[&(1, 1)].state.mutation,
+        MutationIntent::Idle
+    ));
 }
 
 #[test]
@@ -610,7 +626,7 @@ fn concurrent_views_can_finish_their_initial_status_load() {
             input.view_id = view;
             git.update(&input).unwrap();
         }
-        if git.views.values().all(|view| view.load.is_none()) {
+        if git.views.active.values().all(|view| view.load.is_none()) {
             break;
         }
         assert!(
@@ -966,7 +982,7 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
     input.selection = browser::single(Some("file:a".into()));
     input.event = "tick".into();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while git.views[&(1, 1)].load.is_some() {
+    while git.views.active[&(1, 1)].load.is_some() {
         git.update(&input).unwrap();
         assert!(
             Instant::now() < deadline,
@@ -975,7 +991,7 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
         std::thread::yield_now();
     }
     assert!(matches!(
-        git.views[&(1, 1)].mutation,
+        git.views.active[&(1, 1)].state.mutation,
         MutationIntent::WaitingForStatus(_)
     ));
     gate.release();
@@ -997,8 +1013,11 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
             );
         }
         if matches!(git.models[&1].mutation, MutationState::Idle { .. })
-            && matches!(git.views[&(1, 1)].mutation, MutationIntent::Idle)
-            && git.views[&(1, 1)].load.is_none()
+            && matches!(
+                git.views.active[&(1, 1)].state.mutation,
+                MutationIntent::Idle
+            )
+            && git.views.active[&(1, 1)].load.is_none()
         {
             break;
         }
@@ -1042,7 +1061,14 @@ fn another_view_uses_the_confirmed_worktree_before_unstaging() {
     git.update(&input).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let load = git.views.get_mut(&(1, 2)).unwrap().load.as_mut().unwrap();
+        let load = git
+            .views
+            .active
+            .get_mut(&(1, 2))
+            .unwrap()
+            .load
+            .as_mut()
+            .unwrap();
         if let Some(progress) = load.task.status_progress().unwrap() {
             let entries = progress.entries;
             assert_eq!(entries.len(), 1);
@@ -1102,8 +1128,11 @@ fn another_view_uses_the_confirmed_worktree_before_unstaging() {
                 .any(|request| matches!(request, HostRequest::Error { .. }))
         );
         if matches!(git.models[&1].mutation, MutationState::Idle { .. })
-            && matches!(git.views[&(1, 2)].mutation, MutationIntent::Idle)
-            && git.views[&(1, 2)].load.is_none()
+            && matches!(
+                git.views.active[&(1, 2)].state.mutation,
+                MutationIntent::Idle
+            )
+            && git.views.active[&(1, 2)].load.is_none()
         {
             break;
         }
@@ -1247,13 +1276,12 @@ fn leaving_cancels_a_historical_file_waiting_for_its_contents() {
     workspace.git(&["commit", "--quiet", "-m", "baseline"]);
     let commit = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
     fs::write(workspace.0.join("a"), "worktree\n").unwrap();
-    let mut git = workspace.plugin();
-    git.page = Page::CommitFiles;
+    let mut git = GitCommitFiles::new(workspace.services());
     let mut input = input();
     input.event = "init".into();
     input.argument = json!({ "commit": commit });
     git.update(&input).unwrap();
-    ready(&mut git, &mut input);
+    ready_files(&mut git, &mut input);
     let _gate = QueryWorkerGate::occupy(&git.services);
     input.selection = browser::single(Some("file:a".into()));
     input.event = "edit".into();
@@ -1294,13 +1322,12 @@ fn opening_a_historical_file_reports_completion_with_the_loaded_snapshot() {
     workspace.git(&["add", "."]);
     workspace.git(&["commit", "--quiet", "-m", "baseline"]);
     let commit = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
-    let mut git = workspace.plugin();
-    git.page = Page::CommitFiles;
+    let mut git = GitCommitFiles::new(workspace.services());
     let mut input = input();
     input.event = "init".into();
     input.argument = json!({ "commit": commit });
     git.update(&input).unwrap();
-    ready(&mut git, &mut input);
+    ready_files(&mut git, &mut input);
     input.selection = browser::single(Some("file:a".into()));
     input.event = "edit".into();
     input.context.operation_id = Some("historical-file".into());
@@ -1402,13 +1429,12 @@ fn replacing_a_snapshot_keeps_the_cancelled_operation_separate_from_the_new_open
     workspace.git(&["commit", "--quiet", "-m", "baseline"]);
     let commit = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
     fs::write(workspace.0.join("a"), "worktree\n").unwrap();
-    let mut git = workspace.plugin();
-    git.page = Page::CommitFiles;
+    let mut git = GitCommitFiles::new(workspace.services());
     let mut input = input();
     input.event = "init".into();
     input.argument = json!({ "commit": commit });
     git.update(&input).unwrap();
-    ready(&mut git, &mut input);
+    ready_files(&mut git, &mut input);
     let gate = QueryWorkerGate::occupy(&git.services);
     input.selection = browser::single(Some("file:a".into()));
     input.event = "edit".into();

@@ -182,19 +182,10 @@ impl BuiltinPlugins {
         Self {
             review: Rc::default(),
             files: Rc::new(RefCell::new(files::Files::new(services.clone()))),
-            git_sidebar: Rc::new(RefCell::new(git::Git::new(
-                services.clone(),
-                git::Page::Sidebar,
-            ))),
+            git_sidebar: Rc::new(RefCell::new(git::GitSidebar::new(services.clone()))),
             git_gutter: Rc::new(RefCell::new(git::Gutter)),
-            history: Rc::new(RefCell::new(git::Git::new(
-                services.clone(),
-                git::Page::History,
-            ))),
-            commit_files: Rc::new(RefCell::new(git::Git::new(
-                services.clone(),
-                git::Page::CommitFiles,
-            ))),
+            history: Rc::new(RefCell::new(git::GitHistory::new(services.clone()))),
+            commit_files: Rc::new(RefCell::new(git::GitCommitFiles::new(services.clone()))),
             search: Rc::new(RefCell::new(search::Search::new(services))),
         }
     }
@@ -270,12 +261,12 @@ impl BuiltinPlugins {
             registry.scope(scope, label);
         }
         for (kind, backend) in [
-            ("files", &self.files),
-            ("git-sidebar", &self.git_sidebar),
-            ("git-history", &self.history),
-            ("git-commit-files", &self.commit_files),
+            ("files", self.files.clone()),
+            ("git-sidebar", self.git_sidebar.clone()),
+            ("git-history", self.history.clone()),
+            ("git-commit-files", self.commit_files.clone()),
         ] {
-            registry.buffer(kind, backend.clone());
+            registry.buffer(kind, backend);
             registry.mode_id(kind, ModeId::FILTER);
             browser::bind_event(registry, kind, "refresh", "Refresh browser", &["R"]);
         }
@@ -400,7 +391,7 @@ impl BuiltinPlugins {
             CommandScope::focused(&scopes),
             HostRequest::OpenBuffer {
                 focus: true,
-                kind: git::Page::History.kind().into(),
+                kind: "git-history".into(),
                 argument: serde_json::json!({}),
             },
         );
@@ -516,11 +507,10 @@ impl BuiltinPlugins {
     }
 
     fn register_git_pages(registry: &mut dyn PluginRegistrar) {
-        for (source, description) in [
-            (git::Page::History, "Browse commit files"),
-            (git::Page::CommitFiles, "Read historical diff"),
+        for (kind, description) in [
+            ("git-history", "Browse commit files"),
+            ("git-commit-files", "Read historical diff"),
         ] {
-            let kind = source.kind();
             browser::bind_event(registry, kind, "open", description, &["Enter"]);
         }
         for (event, description, key) in [

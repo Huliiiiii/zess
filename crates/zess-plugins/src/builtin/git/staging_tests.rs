@@ -104,11 +104,14 @@ fn the_sidebar_reveals_selected_files_in_collapsed_directories() {
     let services = std::rc::Rc::new(std::cell::RefCell::new(
         zess_services::NativeServices::new(&std::env::current_dir().unwrap()).unwrap(),
     ));
-    let mut git = Git::new(services, Page::Sidebar);
+    let mut git = GitSidebar::new(services);
     git.models.insert(
         1,
-        Model {
-            result: LoadResult::Ready,
+        SidebarModel {
+            list: GitList {
+                result: LoadResult::Ready,
+                ..GitList::default()
+            },
             worktree: Some(super::scheduling_tests::worktree_snapshot(
                 [
                     ("src/z.txt", tracked(Modified, Modified)),

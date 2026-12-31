@@ -13,8 +13,8 @@ use zess_plugin::{
 };
 
 use super::{
-    Event, GitView, ItemPath, LoadResult, Model, Services, cancelled_operation, complete_operation,
-    operation_failed,
+    Event, GitView, ItemPath, LoadResult, Services, SidebarModel, SidebarView, cancelled_operation,
+    complete_operation, operation_failed,
 };
 
 fn selected_paths(selection: &ItemSelection, files_only: bool) -> Result<Vec<SelectedPath>> {
@@ -288,7 +288,7 @@ impl MutationAction {
         }
     }
 
-    fn select(self, model: &Model, input: &PluginInput) -> Result<SelectedMutation> {
+    fn select(self, model: &SidebarModel, input: &PluginInput) -> Result<SelectedMutation> {
         if let ItemSelectionSource::PageCommand(revision) = input.item_selection_source {
             ensure!(
                 revision.is_some() && revision == model.item_source_revision(),
@@ -296,7 +296,7 @@ impl MutationAction {
             );
         }
         ensure!(
-            matches!(model.result, LoadResult::Ready | LoadResult::Partial),
+            matches!(model.list.result, LoadResult::Ready | LoadResult::Partial),
             "Cannot change files while Git status is unavailable"
         );
         let files_only = match self {
@@ -462,7 +462,7 @@ impl MutationIntent {
         &self,
         event: Event,
         input: &'a PluginInput,
-        model: &Model,
+        model: &SidebarModel,
     ) -> Option<MutationCommand<'a>> {
         if event == Event::LayerResult {
             return Some(MutationCommand::Confirm(&input.argument));
@@ -506,7 +506,12 @@ impl MutationIntent {
         }
     }
 
-    fn advance(&mut self, services: &Services, model: &mut Model, output: &mut PluginOutput) {
+    fn advance(
+        &mut self,
+        services: &Services,
+        model: &mut SidebarModel,
+        output: &mut PluginOutput,
+    ) {
         if !matches!(model.mutation, MutationState::Idle { .. }) {
             return;
         }
@@ -520,7 +525,7 @@ impl MutationIntent {
                 return;
             }
         };
-        if !matches!(model.result, LoadResult::Ready | LoadResult::Partial) {
+        if !matches!(model.list.result, LoadResult::Ready | LoadResult::Partial) {
             operation_failed(
                 operation_id,
                 zess_error::ErrorReport::message(
@@ -530,37 +535,10 @@ impl MutationIntent {
             );
             return;
         }
-        match selection {
-            SelectedMutation::Files(request) if request.operation == FileMutation::Discard => {
-                let pending =
-                    DiscardConfirmation::new(operation_id, model.mutation.epoch(), request);
-                output.requests.push(HostRequest::MiniBuffer {
-                    purpose: pending.purpose.clone(),
-                    text: String::new(),
-                    mode: zess_plugin::MiniBufferMode::Text,
-                    key_scope: None,
-                    confirmation: Some(pending.token.clone()),
-                });
-                *self = Self::ConfirmingDiscard(pending);
-            }
-            SelectedMutation::Files(request) => {
-                model
-                    .mutation
-                    .start_files(services, request, operation_id, output);
-            }
+        let request = match selection {
+            SelectedMutation::Files(request) => Ok(request),
             SelectedMutation::AfterWrite { operation, targets } => {
-                match files_after_write(operation, targets, model.entries()) {
-                    Ok(request) => {
-                        model
-                            .mutation
-                            .start_files(services, request, operation_id, output);
-                    }
-                    Err(error) => operation_failed(
-                        operation_id,
-                        zess_error::ErrorReport::capture(&error),
-                        output,
-                    ),
-                }
+                files_after_write(operation, targets, model.entries())
             }
             SelectedMutation::Ignore(request) => {
                 if let Err(error) = ensure_paths_available(&request.paths, model.entries()) {
@@ -575,7 +553,32 @@ impl MutationIntent {
                 model.mutation.start(operation, operation_id, output, || {
                     services.borrow().start_ignore(request)
                 });
+                return;
             }
+        };
+        match request {
+            Ok(request) if request.operation == FileMutation::Discard => {
+                let pending =
+                    DiscardConfirmation::new(operation_id, model.mutation.epoch(), request);
+                output.requests.push(HostRequest::MiniBuffer {
+                    purpose: pending.purpose.clone(),
+                    text: String::new(),
+                    mode: zess_plugin::MiniBufferMode::Text,
+                    key_scope: None,
+                    confirmation: Some(pending.token.clone()),
+                });
+                *self = Self::ConfirmingDiscard(pending);
+            }
+            Ok(request) => {
+                model
+                    .mutation
+                    .start_files(services, request, operation_id, output);
+            }
+            Err(error) => operation_failed(
+                operation_id,
+                zess_error::ErrorReport::capture(&error),
+                output,
+            ),
         }
     }
 
@@ -619,8 +622,8 @@ impl MutationIntent {
 }
 
 pub(super) fn finish_mutation_update(
-    view: &mut GitView,
-    model: &mut Model,
+    view: &mut GitView<SidebarView>,
+    model: &mut SidebarModel,
     command: Option<MutationCommand<'_>>,
     services: &Services,
     output: &mut PluginOutput,
@@ -631,10 +634,10 @@ pub(super) fn finish_mutation_update(
             selection,
             operation_id,
         }) => {
-            view.mutation.queue(selection, operation_id, output);
+            view.state.mutation.queue(selection, operation_id, output);
         }
         Some(MutationCommand::Confirm(response)) => {
-            completions.extend(view.mutation.submit_confirmation(
+            completions.extend(view.state.mutation.submit_confirmation(
                 services,
                 response,
                 &mut model.mutation,
@@ -644,7 +647,7 @@ pub(super) fn finish_mutation_update(
         None => {}
     }
     if view.load.is_none() {
-        view.mutation.advance(services, model, output);
+        view.state.mutation.advance(services, model, output);
     }
     Ok(())
 }

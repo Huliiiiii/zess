@@ -1,4 +1,7 @@
-use super::super::{Counts, Git, GitView, LoadResult, Model, Page};
+use super::super::{
+    Counts, GitCommitFiles, GitHistory, GitList, GitView, LoadResult,
+    log::{HistoryModel, HistoryView},
+};
 use super::*;
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc, time::Duration};
@@ -107,43 +110,49 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
     let services = services();
     let first = commit("1111111111111111111111111111111111111111");
     let second = commit("2222222222222222222222222222222222222222");
-    let mut history = Git::new(services.clone(), Page::History);
+    let mut history = GitHistory::new(services.clone());
     history.models.insert(
         1,
-        Model {
+        HistoryModel {
             commits: vec![commit(&first.oid), commit(&second.oid)],
-            result: LoadResult::Ready,
-            ..Model::default()
+            list: GitList {
+                result: LoadResult::Ready,
+                ..GitList::default()
+            },
+            ..HistoryModel::default()
         },
     );
-    history.views.insert(
+    history.views.active.insert(
         (1, 1),
         GitView {
-            history: HistoryPreview {
-                state: QueryState::Idle {
-                    query: Some(first.oid.clone()),
-                },
-                published: Some(HistorySummary {
-                    commit: first.oid.clone(),
-                    info: vec![],
-                    summary: vec![],
-                    files: Some(CommitFileList {
-                        files: vec![CommitFile {
-                            path: "one".into(),
-                            status: CommitFileStatus::Added,
-                            original_path: None,
-                            additions: None,
-                            deletions: None,
-                        }],
-                        path_warning: Some("Skipped 1 Git entry with a non-UTF-8 path".into()),
-                        line_count_error: Some(
-                            anyhow::Error::new(std::io::Error::other("storage offline"))
-                                .context("counts unavailable"),
-                        ),
+            state: HistoryView {
+                history: HistoryPreview {
+                    state: QueryState::Idle {
+                        query: Some(first.oid.clone()),
+                    },
+                    published: Some(HistorySummary {
+                        commit: first.oid.clone(),
+                        info: vec![],
+                        summary: vec![],
+                        files: Some(CommitFileList {
+                            files: vec![CommitFile {
+                                path: "one".into(),
+                                status: CommitFileStatus::Added,
+                                original_path: None,
+                                additions: None,
+                                deletions: None,
+                            }],
+                            path_warning: Some("Skipped 1 Git entry with a non-UTF-8 path".into()),
+                            line_count_error: Some(
+                                anyhow::Error::new(std::io::Error::other("storage offline"))
+                                    .context("counts unavailable"),
+                            ),
+                        }),
+                        totals: ChangeTotals::Unavailable,
                     }),
-                    totals: ChangeTotals::Unavailable,
-                }),
-                ..HistoryPreview::default()
+                    ..HistoryPreview::default()
+                },
+                ..HistoryView::default()
             },
             ..GitView::default()
         },
@@ -162,7 +171,7 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
             _ => None,
         })
         .unwrap();
-    let mut files = Git::new(services, Page::CommitFiles);
+    let mut files = GitCommitFiles::new(services);
     input.event = "view_entered".into();
     input.argument = first_argument;
     input.selection = ItemSelection::default();
@@ -200,36 +209,42 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
 fn history_omits_the_previous_commits_totals_while_the_selected_commit_loads() {
     let first = commit("1111111111111111111111111111111111111111");
     let second = commit("2222222222222222222222222222222222222222");
-    let mut history = Git::new(services(), Page::History);
+    let mut history = GitHistory::new(services());
     let mut input = input();
     input.selection = browser::single(Some(first.oid.clone()));
     history.models.insert(
         input.buffer_id,
-        Model {
+        HistoryModel {
             commits: vec![commit(&first.oid), commit(&second.oid)],
-            result: LoadResult::Ready,
-            ..Model::default()
+            list: GitList {
+                result: LoadResult::Ready,
+                ..GitList::default()
+            },
+            ..HistoryModel::default()
         },
     );
-    history.views.insert(
+    history.views.active.insert(
         (input.buffer_id, input.view_id),
         GitView {
-            history: HistoryPreview {
-                state: QueryState::Idle {
-                    query: Some(first.oid.clone()),
-                },
-                published: Some(HistorySummary {
-                    commit: first.oid,
-                    info: Vec::new(),
-                    summary: Vec::new(),
-                    files: None,
-                    totals: ChangeTotals::Ready(Counts {
-                        additions: 23,
-                        deletions: 7,
-                        unknown_files: 0,
+            state: HistoryView {
+                history: HistoryPreview {
+                    state: QueryState::Idle {
+                        query: Some(first.oid.clone()),
+                    },
+                    published: Some(HistorySummary {
+                        commit: first.oid,
+                        info: Vec::new(),
+                        summary: Vec::new(),
+                        files: None,
+                        totals: ChangeTotals::Ready(Counts {
+                            additions: 23,
+                            deletions: 7,
+                            unknown_files: 0,
+                        }),
                     }),
-                }),
-                ..HistoryPreview::default()
+                    ..HistoryPreview::default()
+                },
+                ..HistoryView::default()
             },
             ..GitView::default()
         },

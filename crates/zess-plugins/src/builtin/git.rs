@@ -21,19 +21,20 @@ use zess_ui::{ColumnAlignment, Display, DisplayRow};
 use super::{
     Event, Services, ViewOptions,
     browser::{self, Browser, Task},
-    file_actions::{Source, Target, TargetKind, Yanks},
+    file_actions::{Source, Yanks},
 };
 use zess_plugin::BufferPlugin;
 
+mod commit_files;
 mod history;
+mod log;
 mod mutation;
-mod preview;
+mod sidebar;
 mod snapshot;
 mod tree;
 
 use history::HistoryPreview;
 use mutation::{MutationIntent, MutationState, RunningMutation, finish_mutation_update};
-use preview::PreviewUpdate;
 use snapshot::{PendingSnapshot, SnapshotUpdate, SourceEdit};
 
 use tree::{GitTree, ItemPath, LineCountState, TreeFiles};
@@ -45,52 +46,10 @@ mod scheduling_tests;
 #[cfg(test)]
 mod staging_tests;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Page {
-    Sidebar,
-    History,
-    CommitFiles,
-}
-
-impl Page {
-    pub(super) const fn kind(self) -> &'static str {
-        match self {
-            Self::Sidebar => "git-sidebar",
-            Self::History => "git-history",
-            Self::CommitFiles => "git-commit-files",
-        }
-    }
-
-    fn reconcile_selection(self, event: Event, input: &PluginInput, output: &mut PluginOutput) {
-        let rows = &output.display.as_ref().unwrap().rows;
-        let selection = if self == Self::Sidebar {
-            output
-                .selection
-                .as_ref()
-                .unwrap_or_else(|| input.view_selection())
-        } else {
-            input.view_selection()
-        };
-        let first_file = if self != Self::History
-            && selection
-                .primary
-                .as_ref()
-                .is_none_or(|id| !rows.iter().any(|row| &row.id == id))
-        {
-            rows.iter()
-                .find(|row| matches!(ItemPath::parse(&row.id), Some(ItemPath::File(_))))
-                .map(|row| row.id.clone())
-        } else {
-            None
-        };
-        if self == Self::History && event == Event::FilterChanged {
-            output.selection = Some(browser::single(rows.first().map(|row| row.id.clone())));
-        } else if let Some(id) = first_file {
-            output.selection = Some(browser::single(Some(id)));
-        }
-        browser::reconcile(input, output);
-    }
-}
+pub(super) use commit_files::GitCommitFiles;
+pub(super) use log::GitHistory;
+pub(super) use sidebar::GitSidebar;
+use sidebar::{SidebarModel, SidebarView};
 
 struct GitOptions {
     column_alignment: ColumnAlignment,
@@ -207,33 +166,6 @@ enum LoadResult {
     Failed(anyhow::Error),
 }
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum CommitLineCountError {
-    Report(ErrorReport),
-    Message(String),
-}
-
-#[derive(serde::Deserialize)]
-struct CommitFilesArgument {
-    files: Vec<CommitFile>,
-    path_warning: Option<String>,
-    line_count_error: Option<CommitLineCountError>,
-}
-
-impl From<CommitFilesArgument> for CommitFileList {
-    fn from(argument: CommitFilesArgument) -> Self {
-        Self {
-            files: argument.files,
-            path_warning: argument.path_warning,
-            line_count_error: argument.line_count_error.map(|error| match error {
-                CommitLineCountError::Report(report) => report.into(),
-                CommitLineCountError::Message(message) => anyhow::Error::msg(message),
-            }),
-        }
-    }
-}
-
 fn complete_operation(
     operation_id: Option<String>,
     result: OperationResult,
@@ -266,147 +198,192 @@ fn operation_failed(
 struct LoadGeneration(u64);
 
 #[derive(Default)]
-struct Model {
-    worktree: Option<Arc<GitWorktreeSnapshot>>,
-    commits: Vec<Commit>,
-    files: Vec<CommitFile>,
-    commit: String,
-    path_warning: Option<String>,
+struct GitList {
     result: LoadResult,
     revision: u64,
     load_generation: LoadGeneration,
     published_generation: LoadGeneration,
     totals: ChangeTotals,
-    mutation: MutationState,
 }
 
-impl Model {
-    fn entries(&self) -> &[GitEntry] {
-        self.worktree
-            .as_ref()
-            .map_or(&[], |snapshot| snapshot.entries.as_slice())
-    }
-
-    fn item_source_revision(&self) -> Option<ItemSourceRevision> {
-        self.worktree
-            .as_ref()
-            .map(|snapshot| ItemSourceRevision(snapshot.scan.get()))
-    }
-
-    fn adopt_worktree(&mut self, services: &Services) -> bool {
-        let services = services.borrow();
-        let Some(snapshot) = services.git_worktree() else {
-            return false;
-        };
-        if self
-            .worktree
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, snapshot))
-        {
-            return false;
-        }
-        self.result = match snapshot.line_counts {
-            GitLineCountPhase::Pending => LoadResult::Partial,
-            GitLineCountPhase::Complete | GitLineCountPhase::Failed => LoadResult::Ready,
-        };
-        self.totals = match snapshot.line_counts {
-            GitLineCountPhase::Complete => ChangeTotals::from_files(
-                snapshot
-                    .entries
-                    .iter()
-                    .map(|entry| (entry.path.as_str(), entry.line_stats)),
-            ),
-            GitLineCountPhase::Pending | GitLineCountPhase::Failed => ChangeTotals::Unavailable,
-        };
-        self.worktree = Some(snapshot.clone());
-        self.revision += 1;
-        true
-    }
-
-    fn publish_commit_files(&mut self, list: CommitFileList) {
-        self.totals = match list.line_count_error {
-            Some(error) => ChangeTotals::Failed(error.context("git.commit-files")),
-            None => ChangeTotals::from_commit_files(&list.files),
-        };
-        self.files = list.files;
-        self.path_warning = list.path_warning;
-    }
-
-    fn load_request(
-        &mut self,
-        page: Page,
-        event: Event,
-        input: &PluginInput,
-    ) -> Result<(QueryRequest, bool)> {
-        let mut received_files = false;
-        let request = match page {
-            Page::Sidebar => QueryRequest::Status {},
-            Page::History => QueryRequest::Log {},
-            Page::CommitFiles => {
-                if let Some(commit) = input.argument["commit"].as_str() {
-                    self.commit = commit.into();
-                    if matches!(event, Event::Init | Event::ViewEntered)
-                        && input
-                            .argument
-                            .get("files")
-                            .is_some_and(|files| !files.is_null())
-                    {
-                        let argument = CommitFilesArgument::deserialize(&input.argument)?;
-                        self.publish_commit_files(argument.into());
-                        received_files = true;
-                        self.result = LoadResult::Ready;
-                        self.revision += 1;
-                    }
-                }
-                QueryRequest::CommitFiles {
-                    commit: self.commit.clone(),
-                }
-            }
-        };
-        Ok((request, received_files))
-    }
-
+impl GitList {
     fn load_failed(&mut self, generation: LoadGeneration, error: anyhow::Error) {
         self.published_generation = generation;
         self.result = LoadResult::Failed(error);
         self.totals = ChangeTotals::Unavailable;
-        self.mutation.status_settled();
         self.revision += 1;
     }
 }
 
-#[derive(Default)]
-struct GitView {
-    published_worktree: Option<Arc<GitWorktreeSnapshot>>,
+struct GitView<V: ViewState> {
     options: ViewOptions<GitOptions>,
     filter: PathFilter,
-    tree: GitTree,
-    load: Option<GitLoad>,
-    browser: Browser,
-    history: HistoryPreview,
-    snapshot: Option<PendingSnapshot>,
+    load: Option<GitLoad<V::Progress>>,
     yanks: Yanks,
-    mutation: MutationIntent,
+    state: V,
 }
 
-impl GitView {
+impl<V: ViewState> Default for GitView<V> {
+    fn default() -> Self {
+        Self {
+            options: ViewOptions::default(),
+            filter: PathFilter::default(),
+            load: None,
+            yanks: Yanks::default(),
+            state: V::default(),
+        }
+    }
+}
+
+trait ViewState: Default {
+    type Progress;
+
+    fn cloned(&self) -> Self;
+
+    fn leave(&mut self) -> Option<OperationCompletion>;
+}
+
+impl<V: ViewState> GitView<V> {
     fn cancel_operations(&mut self) -> impl Iterator<Item = OperationCompletion> {
-        self.yanks
-            .cancel()
-            .chain(std::mem::take(&mut self.mutation).cancel())
-            .chain(PendingSnapshot::cancel(&mut self.snapshot))
+        self.yanks.cancel().chain(self.state.leave())
+    }
+
+    fn leave(&mut self, completions: &mut Vec<OperationCompletion>) {
+        completions.extend(self.cancel_operations());
+        self.load = None;
+    }
+}
+
+struct Views<V: ViewState> {
+    active: BTreeMap<(BufferId, ViewId), GitView<V>>,
+    completions: Vec<OperationCompletion>,
+}
+
+impl<V: ViewState> Views<V> {
+    const fn new() -> Self {
+        Self {
+            active: BTreeMap::new(),
+            completions: Vec::new(),
+        }
+    }
+
+    fn enter(
+        &mut self,
+        event: Event,
+        input: &PluginInput,
+    ) -> (&mut GitView<V>, &mut Vec<OperationCompletion>) {
+        let key = (input.buffer_id, input.view_id);
+        if event == Event::ViewCloned
+            && let Some(source) = input.argument["source_view"].as_u64()
+            && let Some(old) = self.active.get(&(input.buffer_id, source))
+        {
+            self.active.insert(
+                key,
+                GitView {
+                    filter: old.filter.clone(),
+                    state: old.state.cloned(),
+                    ..GitView::default()
+                },
+            );
+        }
+        (self.active.entry(key).or_default(), &mut self.completions)
+    }
+
+    fn poll(&mut self, services: &Services) -> Vec<PluginOutput> {
+        let mut outputs = Vec::new();
+        outputs.extend(self.completions.drain(..).map(|completion| PluginOutput {
+            completed_operations: vec![completion],
+            ..PluginOutput::default()
+        }));
+        for view in self.active.values_mut() {
+            outputs.extend(view.yanks.poll(services));
+        }
+        outputs
+    }
+
+    fn remove_buffer_view(&mut self, buffer: BufferId, view: ViewId) {
+        if let Some(mut view) = self.active.remove(&(buffer, view)) {
+            self.completions.extend(view.cancel_operations());
+        }
+    }
+
+    fn remove_matching(&mut self, matches: impl Fn(BufferId, ViewId) -> bool) {
+        self.active.retain(|&(buffer, id), view| {
+            if matches(buffer, id) {
+                self.completions.extend(view.cancel_operations());
+                return false;
+            }
+            true
+        });
+    }
+}
+
+struct GitLoad<P> {
+    task: Task,
+    progress: P,
+    generation: LoadGeneration,
+    published_revision: u64,
+}
+
+impl<P> GitLoad<P> {
+    fn start(
+        services: &Services,
+        request: &QueryRequest,
+        model: &GitList,
+        progress: P,
+    ) -> Result<Self> {
+        Ok(Self {
+            task: Task::start(services, request.clone())?,
+            progress,
+            generation: model.load_generation,
+            published_revision: model.revision,
+        })
+    }
+
+    fn is_stale(&self, model: &GitList) -> bool {
+        self.generation < model.published_generation
+            || (self.generation == model.published_generation
+                && self.published_revision != model.revision)
+    }
+}
+
+impl<V: ViewState> GitView<V> {
+    fn should_reload(
+        &self,
+        request: &QueryRequest,
+        event: Event,
+        input: &PluginInput,
+        model: &GitList,
+        output: &mut PluginOutput,
+    ) -> bool {
+        let watch = request
+            .watch()
+            .expect("the Git page load has an observable source");
+
+        if event == Event::ViewLeaving {
+            output.watches = Some(Vec::new());
+            return false;
+        }
+        let refresh = matches!(
+            event,
+            Event::Refresh | Event::Init | Event::ViewEntered | Event::ViewCloned
+        ) || (self.load.is_none()
+            && (browser::changed(event, input, |changed| changed == &watch)
+                || matches!(model.result, LoadResult::Unloaded)));
+        output.watches = Some(vec![watch]);
+        refresh
     }
 
     fn start_load(
         &mut self,
-        model: &mut Model,
+        model: &mut GitList,
         services: &Services,
         request: &QueryRequest,
-        comparison_paths: Option<BTreeSet<String>>,
+        progress: V::Progress,
         output: &mut PluginOutput,
     ) {
         model.load_generation.0 += 1;
-        match GitLoad::start(services, request, model, comparison_paths) {
+        match GitLoad::start(services, request, model, progress) {
             Ok(load) => self.load = Some(load),
             Err(error) => {
                 self.load = None;
@@ -416,167 +393,15 @@ impl GitView {
         }
     }
 
-    fn poll_load(
-        &mut self,
-        model: &mut Model,
-        page: Page,
-        services: &Services,
-        request: &QueryRequest,
-        output: &mut PluginOutput,
-    ) -> Result<Option<HostRequest>> {
-        let mut comparison_refresh = None;
-        if let Some(load) = &mut self.load {
-            let result = load.task.poll();
-            match result {
-                Ok(Some(result)) => {
-                    match (page, result) {
-                        (
-                            Page::Sidebar,
-                            QueryResult::Status {
-                                snapshot,
-                                line_count_error,
-                            },
-                        ) => {
-                            model.adopt_worktree(services);
-                            if model
-                                .worktree
-                                .as_ref()
-                                .is_some_and(|current| current.scan == snapshot.scan)
-                            {
-                                if let Some(error) = line_count_error {
-                                    model.totals =
-                                        ChangeTotals::Failed(error.context(request.operation()));
-                                }
-                                comparison_refresh =
-                                    load.comparison_refresh(snapshot.scan, &model.mutation);
-                            }
-                        }
-                        (Page::History, QueryResult::Log { commits }) => {
-                            model.commits = commits;
-                            model.totals = ChangeTotals::default();
-                        }
-                        (Page::CommitFiles, QueryResult::CommitFiles(list)) => {
-                            model.publish_commit_files(list);
-                        }
-                        _ => bail!("Git query returned another kind of result"),
-                    }
-                    model.published_generation = load.generation;
-                    self.load = None;
-                    if page != Page::Sidebar {
-                        model.result = LoadResult::Ready;
-                    }
-                    model.mutation.status_settled();
-                    model.revision += 1;
-                    output.changed = true;
-                }
-                Ok(None) => {
-                    if page == Page::Sidebar
-                        && let Some(progress) = load.task.status_progress()?
-                    {
-                        model.adopt_worktree(services);
-                        if model
-                            .worktree
-                            .as_ref()
-                            .is_some_and(|current| current.scan == progress.scan)
-                        {
-                            comparison_refresh =
-                                load.comparison_refresh(progress.scan, &model.mutation);
-                        }
-                        model.published_generation = load.generation;
-                        load.published_revision = model.revision;
-                        output.changed = true;
-                    }
-                }
-                Err(error) => {
-                    let generation = load.generation;
-                    self.load = None;
-                    model.load_failed(generation, error.context(request.operation()));
-                    output.changed = true;
-                }
-            }
-        }
-        Ok(comparison_refresh)
-    }
-
-    fn project_items(
-        &mut self,
-        model: &Model,
-        page: Page,
-        event: Event,
-        input: &PluginInput,
-        output: &mut PluginOutput,
-    ) -> Vec<DisplayRow> {
-        if page == Page::History {
-            model
-                .commits
-                .iter()
-                .filter_map(|commit| {
-                    let text = format!(
-                        "{} {}",
-                        &commit.oid[..8.min(commit.oid.len())],
-                        commit.message.lines().next().unwrap_or("")
-                    );
-                    self.filter.is_match(&text).then(|| DisplayRow {
-                        id: commit.oid.clone(),
-                        matches: self.filter.match_ranges(&text),
-                        text,
-                        ..DisplayRow::default()
-                    })
-                })
-                .collect()
-        } else {
-            let files = match page {
-                Page::Sidebar => TreeFiles::Sidebar(model.entries()),
-                Page::CommitFiles => {
-                    let counts = if matches!(model.totals, ChangeTotals::Failed(_))
-                        || matches!(model.result, LoadResult::Failed(_))
-                    {
-                        LineCountState::Failed
-                    } else {
-                        LineCountState::Ready
-                    };
-                    TreeFiles::Commit(&model.files, counts)
-                }
-                Page::History => unreachable!(),
-            };
-            self.tree.update(files, model.revision, &self.filter);
-            let primary = input.view_selection().primary.as_deref();
-            if page == Page::Sidebar
-                && let Some(primary) = primary
-            {
-                if event == Event::Select {
-                    self.tree.reveal(primary);
-                }
-                if event != Event::FilterChanged
-                    && self.tree.item_path(primary).is_none()
-                    && let Some(ItemPath::File(path)) = ItemPath::parse(primary)
-                    && let Some(id) = self.tree.sidebar_file_near(path)
-                {
-                    self.tree.reveal(&id);
-                    output.selection = Some(browser::single(Some(id)));
-                }
-            }
-            if output.selection.is_none() {
-                output.selection =
-                    tree::navigate(&mut self.tree, event, input.selection.primary.as_deref());
-            }
-            self.tree.rows()
-        }
-    }
-
     fn display(
         &self,
-        model: &Model,
-        page: Page,
-        options: &GitOptions,
+        model: &GitList,
         input: &PluginInput,
-        rows: Vec<DisplayRow>,
+        mut display: Display,
+        path_warning: Option<&str>,
         received_files: bool,
     ) -> Display {
-        let mut header = match page {
-            Page::Sidebar | Page::History => String::new(),
-            Page::CommitFiles => format!("Commit › {}", &model.commit[..8.min(model.commit.len())]),
-        };
+        let header = &mut display.header;
         if !self.filter.is_empty() && input.mode != ModeId::FILTER {
             header.push_str("  /");
             header.push_str(self.filter.source());
@@ -587,175 +412,73 @@ impl GitView {
             }
             _ => None,
         };
-        let path_warning = model
-            .worktree
-            .as_ref()
-            .and_then(|snapshot| snapshot.path_warning.as_ref())
-            .or(model.path_warning.as_ref());
-        for diagnostic in [error.as_ref(), path_warning].into_iter().flatten() {
-            if header.is_empty() {
-                header = diagnostic.clone();
-            } else {
+        for diagnostic in [error.as_deref(), path_warning].into_iter().flatten() {
+            if !header.is_empty() {
                 header.push_str("  ");
-                header.push_str(diagnostic);
             }
+            header.push_str(diagnostic);
         }
-        let loading = self.load.is_some()
-            || model
-                .worktree
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.line_counts == GitLineCountPhase::Pending);
-        let mut status = model.totals.status(loading && !received_files);
+
+        display.loading |= self.load.is_some();
+        let mut status = model.totals.status(display.loading && !received_files);
         if let Some(error) = error {
             status["error"] = error.into();
         }
-        Display {
-            title: "Git".into(),
-            header,
-            rows,
-            rows_revision: (page == Page::CommitFiles).then_some(self.tree.rows_revision()),
-            column_alignment: if page == Page::History {
-                ColumnAlignment::All
-            } else {
-                options.column_alignment
-            },
-            right_inset: usize::from(page == Page::CommitFiles),
-            status,
-            loading,
-            ..Display::default()
-        }
+
+        display.status = status;
+        display.title = "Git".into();
+        display
     }
 
-    fn publish_worktree(&mut self, model: &Model, services: &Services, output: &mut PluginOutput) {
-        if let Some(snapshot) = &model.worktree {
-            let previous = self.published_worktree.as_ref();
-            if previous.is_none_or(|base| !Arc::ptr_eq(snapshot, base)) {
-                output.git_worktree = Some(
-                    previous
-                        .and_then(|base| services.borrow().git_worktree_delta(snapshot, base))
-                        .map_or_else(
-                            || GitWorktreeUpdate::Snapshot((**snapshot).clone()),
-                            GitWorktreeUpdate::Delta,
-                        ),
-                );
-                self.published_worktree = Some(snapshot.clone());
-                output.changed = true;
-            }
+    fn finish(&mut self, services: &Services, event: Event, output: &mut PluginOutput) {
+        self.yanks.advance(services, event, output);
+        let display = output.display.as_mut().unwrap();
+        if let Some(load) = &self.load {
+            display.status["git"]["query_id"] = load.generation.0.into();
+            output.requests.push(HostRequest::Schedule { after_ms: 50 });
         }
     }
+}
 
-    fn queue_yank(
+impl<V: ViewState<Progress = ()>> GitView<V> {
+    fn load_list(
         &mut self,
-        model: &Model,
-        page: Page,
-        event: Event,
-        input: &PluginInput,
-        services: &Services,
-        output: &mut PluginOutput,
-    ) -> Result<()> {
-        if !matches!(
-            event,
-            Event::YankPath
-                | Event::YankAbsolutePath
-                | Event::YankName
-                | Event::YankContent
-                | Event::YankDiff
-        ) {
-            return Ok(());
-        }
-        let targets = input
-            .selection
-            .selected
-            .iter()
-            .map(|id| {
-                let item = self
-                    .tree
-                    .item_path(id)
-                    .with_context(|| format!("Selected path is unavailable: {id}"))?;
-                let (path, kind) = match item {
-                    ItemPath::Directory(path) => (path, TargetKind::Directory),
-                    ItemPath::File(path) => (
-                        path,
-                        TargetKind::File {
-                            source: match page {
-                                Page::Sidebar => Source::Worktree,
-                                Page::CommitFiles => Source::Commit(model.commit.clone()),
-                                Page::History => unreachable!(),
-                            },
-                            original_path: self.tree.original_path(id).map(str::to_owned),
-                        },
-                    ),
-                };
-                Ok(Target {
-                    path: path.into(),
-                    name: std::path::Path::new(path)
-                        .file_name()
-                        .context("Selected path has no file name")?
-                        .to_string_lossy()
-                        .into_owned(),
-                    kind,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.yanks.queue(services, event, input, targets, output)?;
-        Ok(())
-    }
-}
-
-struct GitLoad {
-    task: Task,
-    epoch: u64,
-    generation: LoadGeneration,
-    published_revision: u64,
-    comparison_paths: Option<BTreeSet<String>>,
-    comparison_scan: Option<GitStatusRevision>,
-}
-
-impl GitLoad {
-    fn start(
+        model: &mut GitList,
         services: &Services,
         request: &QueryRequest,
-        model: &Model,
-        comparison_paths: Option<BTreeSet<String>>,
-    ) -> Result<Self> {
-        Ok(Self {
-            task: Task::start(services, request.clone())?,
-            epoch: model.mutation.epoch(),
-            generation: model.load_generation,
-            published_revision: model.revision,
-            comparison_paths,
-            comparison_scan: None,
-        })
-    }
-
-    fn is_stale(&self, model: &Model) -> bool {
-        self.epoch != model.mutation.epoch()
-            || self.generation < model.published_generation
-            || (self.generation == model.published_generation
-                && self.published_revision != model.revision)
-    }
-
-    fn comparison_refresh(
-        &mut self,
-        scan: GitStatusRevision,
-        mutation: &MutationState,
-    ) -> Option<HostRequest> {
-        if self.comparison_scan.replace(scan) == Some(scan) {
-            return None;
+        input: &PluginInput,
+        output: &mut PluginOutput,
+    ) -> Result<Option<QueryResult>> {
+        let event = Event::parse(&input.event);
+        if event == Event::FilterChanged {
+            let query = input.query.as_ref().context("Filter query is required")?;
+            self.filter = PathFilter::unscoped(Filter::compile(query, Case::Sensitive)?);
         }
-        let mut paths = self.comparison_paths.clone();
-        if let MutationState::RefreshingStatus {
-            paths: Some(mutation_paths),
-            ..
-        } = mutation
-        {
-            paths
-                .get_or_insert_default()
-                .extend(mutation_paths.iter().cloned());
+        if self.load.as_ref().is_some_and(|load| load.is_stale(model)) {
+            self.load = None;
         }
-        Some(HostRequest::RefreshGitComparisons {
-            paths: paths.map(|paths| paths.into_iter().collect()),
-        })
+        if self.should_reload(request, event, input, model, output) {
+            self.start_load(model, services, request, (), output);
+        }
+        let Some(load) = &mut self.load else {
+            return Ok(None);
+        };
+        let result = match load.task.poll() {
+            Ok(None) => return Ok(None),
+            Ok(Some(result)) => {
+                model.published_generation = load.generation;
+                model.result = LoadResult::Ready;
+                model.revision += 1;
+                Some(result)
+            }
+            Err(error) => {
+                model.load_failed(load.generation, error.context(request.operation()));
+                None
+            }
+        };
+        self.load = None;
+        output.changed = true;
+        Ok(result)
     }
 }
 
@@ -766,366 +489,48 @@ const fn cancelled_operation(operation_id: String) -> OperationCompletion {
     }
 }
 
-fn finish_output(model: &Model, view: &GitView, output: &mut PluginOutput) {
-    let display = output.display.as_mut().unwrap();
-    if let Some(load) = &view.load {
-        display.status["git"]["query_id"] = load.generation.0.into();
-    }
-    if let MutationState::Writing { epoch, mutation } = &model.mutation {
-        display.loading = true;
-        display.status["git"]["write_epoch"] = (*epoch).into();
-        if let Some(command) = mutation.task.command() {
-            display.status["git"]["write_command"] = command.into();
-        }
-    }
-    if view.load.is_some()
-        || matches!(model.mutation, MutationState::Writing { .. })
-        || model
-            .worktree
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.line_counts == GitLineCountPhase::Pending)
+fn command_primary<'a>(
+    event: Event,
+    input: &'a PluginInput,
+    output: &mut PluginOutput,
+    available: impl FnOnce(&str) -> bool,
+) -> Option<&'a str> {
+    let command_primary = input.selection.primary.as_deref();
+    if matches!(
+        event,
+        Event::Open
+            | Event::Preview
+            | Event::Edit
+            | Event::EditLayer
+            | Event::ShowCommitDiff
+            | Event::YankCommit
+    ) && let Some(id) = command_primary
+        && !available(id)
     {
-        output.requests.push(HostRequest::Schedule { after_ms: 50 });
-    }
-}
-
-pub(super) struct Git {
-    services: Services,
-    page: Page,
-    models: BTreeMap<BufferId, Model>,
-    views: BTreeMap<(BufferId, ViewId), GitView>,
-    detached_mutations: Vec<RunningMutation>,
-    completed_mutations: Vec<PluginOutput>,
-    operation_completions: Vec<OperationCompletion>,
-}
-
-impl Git {
-    pub(super) const fn new(services: Services, page: Page) -> Self {
-        Self {
-            services,
-            page,
-            models: BTreeMap::new(),
-            views: BTreeMap::new(),
-            detached_mutations: Vec::new(),
-            completed_mutations: Vec::new(),
-            operation_completions: Vec::new(),
-        }
-    }
-}
-
-impl Git {
-    pub(super) fn poll_operations(&mut self) -> Vec<PluginOutput> {
-        let mut outputs = std::mem::take(&mut self.completed_mutations);
-        outputs.extend(
-            self.models
-                .values_mut()
-                .filter_map(|model| model.mutation.poll(&self.services)),
+        operation_failed(
+            input.context.operation_id.clone(),
+            zess_error::ErrorReport::message(format!("Selected item is unavailable: {id}")),
+            output,
         );
-        self.detached_mutations.retain_mut(|mutation| {
-            if let Some((output, _)) = mutation.poll(&self.services) {
-                outputs.push(output);
-                false
-            } else {
-                true
-            }
-        });
-        outputs.extend(
-            self.operation_completions
-                .drain(..)
-                .map(|completion| PluginOutput {
-                    completed_operations: vec![completion],
-                    ..PluginOutput::default()
-                }),
-        );
-        for view in self.views.values_mut() {
-            outputs.extend(view.yanks.poll(&self.services));
-        }
-        outputs
+        return None;
     }
+    command_primary
 }
 
-impl BufferPlugin for Git {
-    fn page_data_source(&self) -> PageDataSource {
-        match self.page {
-            Page::Sidebar => PageDataSource::WorktreeChanges,
-            Page::History | Page::CommitFiles => PageDataSource::default(),
+fn preview_target<'a>(
+    event: Event,
+    view_primary: Option<&'a str>,
+    command_primary: Option<&'a str>,
+) -> (Option<&'a str>, Event) {
+    let primary = match event {
+        Event::Open | Event::Preview | Event::ShowCommitDiff => command_primary.or(view_primary),
+        _ => view_primary,
+    };
+    let preview_event = match event {
+        Event::Open | Event::Preview | Event::ShowCommitDiff if command_primary.is_none() => {
+            Event::Unknown
         }
-    }
-
-    fn rebuilds_page_projection(&self) -> bool {
-        match self.page {
-            Page::History | Page::CommitFiles => true,
-            Page::Sidebar => false,
-        }
-    }
-
-    fn validate_view_options(&self, options: &Value) -> Result<()> {
-        GitOptions::parse(options).map(|_| ())
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The update records completed writes and captures mutation targets before refreshing the model, then projects the current selection for display."
-    )]
-    fn update(&mut self, input: &PluginInput) -> Result<PluginOutput> {
-        let event = Event::parse(&input.event);
-        let sidebar = self.page == Page::Sidebar;
-        let key = (input.buffer_id, input.view_id);
-        if event == Event::ViewCloned
-            && let Some(source) = input.argument["source_view"].as_u64()
-            && let Some(old) = self.views.get(&(input.buffer_id, source))
-        {
-            self.views.insert(
-                key,
-                GitView {
-                    filter: old.filter.clone(),
-                    tree: old.tree.cloned(),
-                    browser: Browser::cloned(),
-                    ..GitView::default()
-                },
-            );
-        }
-        let view = self.views.entry(key).or_default();
-        let options = view.options.resolve(&input.options, GitOptions::parse)?;
-        let model = self.models.entry(input.buffer_id).or_default();
-        let mut output = PluginOutput::default();
-        if let Some(completion) = model.mutation.poll(&self.services) {
-            // View requests can fail independently of the completed write.
-            self.completed_mutations.push(completion);
-            output.changed = true;
-        }
-        let mut comparison_refresh = None;
-        if sidebar {
-            output.changed |= model.adopt_worktree(&self.services);
-            if let MutationState::RefreshingStatus {
-                checkpoint: Some(_),
-                paths,
-                ..
-            } = &model.mutation
-            {
-                if paths.is_none() {
-                    comparison_refresh = Some(HostRequest::RefreshGitComparisons { paths: None });
-                }
-                model.mutation.status_settled();
-            }
-        }
-        // A later status publication can change which files a directory contains.
-        let mutation = if sidebar {
-            view.mutation.capture(event, input, model)
-        } else {
-            None
-        };
-        let (request, received_files) = model.load_request(self.page, event, input)?;
-        let watch = request
-            .watch()
-            .expect("the Git page load has an observable source");
-        if event == Event::FilterChanged {
-            let query = input.query.as_ref().context("Filter query is required")?;
-            view.filter = if sidebar {
-                PathFilter::compile(query, Case::Sensitive)?
-            } else {
-                PathFilter::unscoped(Filter::compile(query, Case::Sensitive)?)
-            };
-        }
-        if event == Event::ViewLeaving {
-            self.operation_completions.extend(view.cancel_operations());
-            view.load = None;
-            view.browser.leave();
-        } else {
-            let mut comparison_paths =
-                if view.load.as_ref().is_some_and(|load| load.is_stale(model)) {
-                    view.load.take().and_then(|load| load.comparison_paths)
-                } else {
-                    None
-                };
-            if matches!(
-                event,
-                Event::Refresh | Event::Init | Event::ViewEntered | Event::ViewCloned
-            ) || (view.load.is_none()
-                && browser::changed(event, input, |changed| changed == &watch))
-                || (matches!(model.result, LoadResult::Unloaded) && view.load.is_none())
-                || (matches!(model.mutation, MutationState::RefreshingStatus { .. })
-                    && view.load.is_none())
-            {
-                if sidebar && event == Event::Refresh {
-                    comparison_paths =
-                        serde_json::from_value::<Vec<String>>(input.argument.clone())
-                            .ok()
-                            .map(|paths| {
-                                let mut combined = view
-                                    .load
-                                    .take()
-                                    .and_then(|load| load.comparison_paths)
-                                    .or(comparison_paths)
-                                    .unwrap_or_default();
-                                combined.extend(paths);
-                                combined
-                            });
-                }
-                view.start_load(
-                    model,
-                    &self.services,
-                    &request,
-                    comparison_paths,
-                    &mut output,
-                );
-            }
-            comparison_refresh = view
-                .poll_load(model, self.page, &self.services, &request, &mut output)?
-                .or(comparison_refresh);
-        }
-        let rows = view.project_items(model, self.page, event, input, &mut output);
-        output.display =
-            Some(view.display(model, self.page, &options, input, rows, received_files));
-        output.item_source_revision = model.item_source_revision();
-        view.publish_worktree(model, &self.services, &mut output);
-        output.watches = Some(if event == Event::ViewLeaving {
-            Vec::new()
-        } else {
-            vec![watch]
-        });
-        self.page.reconcile_selection(event, input, &mut output);
-        if let Some(request) = comparison_refresh {
-            output.requests.push(request);
-        }
-        let primary_id = output
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.primary.clone());
-        if self.page != Page::History {
-            view.queue_yank(model, self.page, event, input, &self.services, &mut output)?;
-        }
-        let view_primary = primary_id.as_deref();
-        let mut command_primary = input.selection.primary.as_deref();
-        if matches!(
-            event,
-            Event::Open
-                | Event::Preview
-                | Event::Edit
-                | Event::EditLayer
-                | Event::ShowCommitDiff
-                | Event::YankCommit
-        ) && let Some(id) = command_primary
-        {
-            let available = match self.page {
-                Page::History => model.commits.iter().any(|commit| commit.oid == id),
-                Page::Sidebar | Page::CommitFiles => view.tree.item_path(id).is_some(),
-            };
-            if !available {
-                command_primary = None;
-                operation_failed(
-                    input.context.operation_id.clone(),
-                    zess_error::ErrorReport::message(format!("Selected item is unavailable: {id}")),
-                    &mut output,
-                );
-            }
-        }
-        if !sidebar {
-            PreviewUpdate {
-                services: &self.services,
-                input,
-                output: &mut output,
-                view,
-                model,
-                options: &options,
-                event,
-            }
-            .run(self.page, view_primary, command_primary)?;
-        }
-        let edit = if matches!(event, Event::Edit | Event::EditLayer) {
-            command_primary
-                .and_then(|id| view.tree.item_path(id))
-                .and_then(|item| match item {
-                    ItemPath::File(path) => Some(SourceEdit {
-                        path,
-                        presentation: if event == Event::EditLayer {
-                            SnapshotPresentation::Fullscreen
-                        } else {
-                            SnapshotPresentation::Editor
-                        },
-                    }),
-                    ItemPath::Directory(_) => None,
-                })
-        } else {
-            None
-        };
-        match self.page {
-            Page::Sidebar => {
-                if let Some(edit) = edit {
-                    output.requests.push(HostRequest::OpenWorktreeSource {
-                        path: edit.path.into(),
-                        line: 0,
-                        presentation: edit.presentation,
-                    });
-                }
-                finish_mutation_update(
-                    view,
-                    model,
-                    mutation,
-                    &self.services,
-                    &mut output,
-                    &mut self.operation_completions,
-                )?;
-            }
-            Page::CommitFiles => {
-                SnapshotUpdate {
-                    services: &self.services,
-                    input,
-                    output: &mut output,
-                    completions: &mut self.operation_completions,
-                    event,
-                }
-                .run(
-                    &mut view.snapshot,
-                    &model.commit,
-                    view_primary,
-                    edit.as_ref(),
-                );
-                output.requests.push(HostRequest::ConfigurePreview {
-                    header: String::new(),
-                    key_scope: Some("git-commit-preview".into()),
-                });
-            }
-            Page::History => {}
-        }
-        view.yanks.advance(&self.services, event, &mut output);
-        finish_output(model, view, &mut output);
-        Ok(output)
-    }
-
-    fn poll_operations(&mut self) -> Vec<PluginOutput> {
-        Git::poll_operations(self)
-    }
-
-    fn remove_buffer_view(&mut self, buffer: BufferId, view: ViewId) {
-        if let Some(mut view) = self.views.remove(&(buffer, view)) {
-            self.operation_completions.extend(view.cancel_operations());
-        }
-    }
-
-    fn remove_view(&mut self, id: ViewId) {
-        self.views.retain(|(_, view_id), view| {
-            if *view_id == id {
-                self.operation_completions.extend(view.cancel_operations());
-                false
-            } else {
-                true
-            }
-        });
-    }
-    fn remove_buffer(&mut self, id: BufferId) {
-        if let Some(model) = self.models.remove(&id)
-            && let MutationState::Writing { mutation, .. } = model.mutation
-        {
-            self.detached_mutations.push(mutation);
-        }
-        self.views.retain(|(buffer, _), view| {
-            if *buffer == id {
-                self.operation_completions.extend(view.cancel_operations());
-                false
-            } else {
-                true
-            }
-        });
-    }
+        _ => event,
+    };
+    (primary, preview_event)
 }
