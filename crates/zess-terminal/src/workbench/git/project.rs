@@ -79,7 +79,8 @@ type ComparisonKey = (DiffSide, DiffTarget);
 struct ProjectFile {
     path: String,
     staged: Option<DiffTarget>,
-    unstaged: Option<DiffTarget>,
+    worktree: Option<DiffTarget>,
+    has_unstaged_changes: bool,
     unsaved_worktree: Option<u64>,
 }
 
@@ -87,8 +88,12 @@ impl ProjectFile {
     const fn target(&self, side: DiffSide) -> Option<&DiffTarget> {
         match side {
             DiffSide::Staged => self.staged.as_ref(),
-            DiffSide::Unstaged => self.unstaged.as_ref(),
+            DiffSide::Unstaged => self.worktree.as_ref(),
         }
+    }
+
+    const fn combines_sources(&self) -> bool {
+        self.staged.is_some() && self.worktree.is_some()
     }
 
     fn editor<'a>(
@@ -271,11 +276,14 @@ impl GitChanges {
             .into_iter()
             .map(|target| (target.path.clone(), target))
             .collect();
-        let mut unstaged: HashMap<_, _> = items
+        let mut worktree: HashMap<_, _> = items
             .unstaged
             .into_iter()
-            .map(|target| (target.path.clone(), target))
+            .map(|target| (target.path.clone(), (target, true)))
             .collect();
+        for target in items.staged_worktree {
+            worktree.insert(target.path.clone(), (target, false));
+        }
         let mut targets = items.targets;
         let paths = targets
             .iter()
@@ -285,14 +293,14 @@ impl GitChanges {
         let mut retained = Vec::new();
         // Keep loaded editor changes when Git's disk status loses the unstaged side.
         for (position, file) in self.files.iter().enumerate() {
-            if !unstaged.contains_key(&file.path)
-                && let Some(target) = &file.unstaged
+            if !worktree.contains_key(&file.path)
+                && let Some(target) = &file.worktree
                 && let Some(section) = self.sections.get(&(DiffSide::Unstaged, target.clone()))
                 && let Ok(document) = &section.content
                 && documents.modified(document.buffer_id) == Some(true)
             {
                 unsaved.insert(file.path.clone(), document.buffer_id);
-                unstaged.insert(file.path.clone(), target.clone());
+                worktree.insert(file.path.clone(), (target.clone(), false));
                 if !paths.contains(file.path.as_str()) {
                     retained.push((position, target.clone()));
                 }
@@ -305,9 +313,14 @@ impl GitChanges {
             .into_iter()
             .map(|target| {
                 let path = target.path;
+                let (worktree, has_unstaged_changes) = match worktree.remove(&path) {
+                    Some((target, changed)) => (Some(target), changed),
+                    None => (None, false),
+                };
                 ProjectFile {
                     staged: staged.remove(&path),
-                    unstaged: unstaged.remove(&path),
+                    worktree,
+                    has_unstaged_changes,
                     unsaved_worktree: unsaved.remove(&path),
                     path,
                 }
@@ -767,10 +780,8 @@ impl ProjectDiff {
             editor.sync_section_fold_default(self.folds_open);
         }
         self.explicit_comparison = saved.explicit_comparison.clone().filter(|(path, _)| {
-            self.file(path).is_some_and(|index| {
-                let file = &self.files[index];
-                file.staged.is_some() && file.unstaged.is_some()
-            })
+            self.file(path)
+                .is_some_and(|index| self.files[index].combines_sources())
         });
         self.top_line = saved
             .top_line
@@ -885,7 +896,7 @@ impl ProjectDiff {
     fn key(&self, file: usize) -> Option<ComparisonKey> {
         let file = self.files.get(file)?;
         let side = self.explicit_side(file).unwrap_or_else(|| {
-            if file.unstaged.is_some() {
+            if file.worktree.is_some() {
                 DiffSide::Unstaged
             } else {
                 DiffSide::Staged
@@ -908,8 +919,7 @@ impl ProjectDiff {
     fn combined_path(&self, file: usize) -> Option<&str> {
         let file = self.files.get(file)?;
         (self.explicit_side(file).is_none()
-            && ((file.staged.is_some() && file.unstaged.is_some())
-                || self.combined.contains_key(&file.path)))
+            && (file.combines_sources() || self.combined.contains_key(&file.path)))
         .then_some(&file.path)
     }
 
@@ -936,18 +946,40 @@ impl ProjectDiff {
         Some(&self.combined.get(path)?.editor)
     }
 
+    fn unavailable(&self, key: &ComparisonKey) -> bool {
+        self.changes
+            .borrow()
+            .sections
+            .get(key)
+            .is_some_and(|cached| {
+                cached.revision == self.revision(&key.1.path) && cached.content.is_err()
+            })
+    }
+
+    fn visible_key(&self, file: usize) -> Option<ComparisonKey> {
+        if self.awaiting_combined_section(file)
+            && let Some(target) = self.files[file].staged.as_ref()
+        {
+            let key = (DiffSide::Staged, target.clone());
+            if self.unavailable(&key) {
+                return Some(key);
+            }
+        }
+        self.key(file)
+    }
+
     fn displayed_comparison_key(&self, file: usize) -> Option<ComparisonKey> {
         if self.retained(file) || self.combined_editor(file).is_some() {
             return None;
         }
-        self.key(file)
+        self.visible_key(file)
     }
 
     fn editor(&self, file: usize) -> Option<&DiffEditor> {
         self.retained
             .get(&self.files.get(file)?.path)
             .or_else(|| self.combined_editor(file))
-            .or_else(|| self.editors.get(&self.key(file)?))
+            .or_else(|| self.editors.get(&self.visible_key(file)?))
     }
 
     fn editor_mut(&mut self, file: usize) -> Option<&mut DiffEditor> {
@@ -959,7 +991,7 @@ impl ProjectDiff {
         {
             return Some(&mut combined.editor);
         }
-        self.editors.get_mut(&self.key(file)?)
+        self.editors.get_mut(&self.visible_key(file)?)
     }
 
     fn toggle_comparison(&mut self, side: DiffSide, documents: &mut Documents) -> Result<()> {
@@ -972,7 +1004,7 @@ impl ProjectDiff {
             .get(self.active)
             .context("no file in the Project Diff")?;
         anyhow::ensure!(
-            file.staged.is_some() && file.unstaged.is_some(),
+            file.combines_sources(),
             "the current file has only one Git comparison"
         );
         let explicit = if self.explicit_side(file) == Some(side) {
@@ -991,9 +1023,7 @@ impl ProjectDiff {
         } else if let Some(editor) = self.active_editor()
             && let Ok(mut line) = editor.source_line(documents)
         {
-            if let Some(target) = &file.unstaged
-                && let Some(unstaged) = self.editors.get(&(DiffSide::Unstaged, target.clone()))
-            {
+            if let Some(unstaged) = file.editor(DiffSide::Unstaged, &self.editors) {
                 if previous_side == Some(DiffSide::Staged) {
                     line = unstaged.map_section_line(SectionSource::Baseline, line, documents);
                 } else if next_side == Some(DiffSide::Staged) {
@@ -1052,6 +1082,9 @@ impl ProjectDiff {
     fn index_comparisons(&self, file: usize) -> Option<(&DiffEditor, &DiffEditor)> {
         self.combined_editor(file)?;
         let entry = &self.files[file];
+        if !self.combined.get(&entry.path)?.shares_patch_rows() {
+            return None;
+        }
         Some((
             entry.editor(DiffSide::Staged, &self.editors)?,
             entry.editor(DiffSide::Unstaged, &self.editors)?,
@@ -1066,6 +1099,12 @@ impl ProjectDiff {
         let editor = self
             .editor(file)
             .context("wait for the Git comparison to finish")?;
+        if let Some(section) = self.combined_editor(file) {
+            ensure!(
+                self.combined[section.worktree_path()].shares_patch_rows(),
+                "Git filters changed the line layout; select changes in the individual comparison"
+            );
+        }
         let selection = if self
             .text_selection
             .as_ref()
@@ -1242,7 +1281,7 @@ impl ProjectDiff {
             .sections
             .get(
                 &self
-                    .key(file)
+                    .visible_key(file)
                     .context("the selected file is no longer in the Project Diff")?,
             )
             .filter(|cache| cache.revision == self.revision(&target.path))
@@ -1537,7 +1576,7 @@ impl ProjectDiff {
     pub(super) fn awaiting_replacement(&self) -> bool {
         self.retained(self.active)
             || self.files.get(self.active).is_some_and(|file| {
-                file.unstaged.is_none() && self.combined.contains_key(&file.path)
+                file.worktree.is_none() && self.combined.contains_key(&file.path)
             })
     }
 
@@ -1574,15 +1613,8 @@ impl ProjectDiff {
     }
 
     pub(super) fn active_unavailable(&self) -> bool {
-        self.key(self.active).is_some_and(|key| {
-            self.fresh(&key)
-                && self
-                    .changes
-                    .borrow()
-                    .sections
-                    .get(&key)
-                    .is_some_and(|cached| cached.content.is_err())
-        })
+        self.visible_key(self.active)
+            .is_some_and(|key| self.unavailable(&key))
     }
 
     fn set_top(&mut self, top: SectionPosition) {
@@ -1643,8 +1675,7 @@ impl ProjectDiff {
     ) {
         self.jump(file);
         let entry = &self.files[file];
-        self.explicit_comparison = if combined || entry.staged.is_none() || entry.unstaged.is_none()
-        {
+        self.explicit_comparison = if combined || !entry.combines_sources() {
             None
         } else {
             Some((entry.path.clone(), side))
@@ -1705,18 +1736,14 @@ impl ProjectDiff {
             }
             // Once the explicit side closes, the hidden combined editor must
             // not replace the position of the comparison the user was reading.
-            if self.explicit_side(previous).is_some()
-                && (next.staged.is_none() || next.unstaged.is_none())
-            {
+            if self.explicit_side(previous).is_some() && !next.combines_sources() {
                 self.combined.remove(&previous.path);
             }
             let Some(key) = self.displayed_comparison_key(index) else {
                 continue;
             };
             let included = next.target(key.0) == Some(&key.1);
-            let combining = next.staged.is_some()
-                && next.unstaged.is_some()
-                && (previous.staged.is_none() || previous.unstaged.is_none());
+            let combining = next.combines_sources() && !previous.combines_sources();
             if (!included || combining)
                 && self
                     .editors
@@ -1787,9 +1814,8 @@ impl ProjectDiff {
             .or_else(|| self.file(previous_active.as_deref()?))
             .unwrap_or_else(|| self.active.min(self.files.len().saturating_sub(1)));
         if self.explicit_comparison.as_ref().is_some_and(|(path, _)| {
-            self.file(path).is_none_or(|index| {
-                self.files[index].staged.is_none() || self.files[index].unstaged.is_none()
-            })
+            self.file(path)
+                .is_none_or(|index| !self.files[index].combines_sources())
         }) {
             self.explicit_comparison = None;
         }
@@ -1857,7 +1883,7 @@ impl ProjectDiff {
                 .changes
                 .borrow()
                 .sections
-                .contains_key(&self.key(file)?)
+                .contains_key(&self.visible_key(file)?)
                 .then_some(2);
         };
         if !editor.has_comparison() {
@@ -2171,7 +2197,13 @@ impl ProjectDiff {
 
     fn enter(&mut self, documents: &mut Documents) -> Option<CursorNavigation> {
         let layout = self.effective_layout();
-        if self.retained(self.active) {
+        if self.retained(self.active)
+            || self.awaiting_combined_section(self.active)
+                && matches!(
+                    self.enter_row,
+                    Some(SectionEntry::FirstChange(_) | SectionEntry::Symbol(..))
+                )
+        {
             return None;
         }
         if matches!(self.enter_row, Some(SectionEntry::FirstChange(_))) {
@@ -2208,7 +2240,7 @@ impl ProjectDiff {
             // A retained section still displays the previous document while the
             // remaining side loads. Apply the source line to its replacement.
             if let Some(file) = self.files.get(self.active)
-                && (file.staged.is_none() || file.unstaged.is_none())
+                && !file.combines_sources()
                 && self.combined.contains_key(&file.path)
             {
                 return None;
@@ -2277,6 +2309,7 @@ impl ProjectDiff {
         if !self.fresh(&key) {
             return Some(key);
         }
+        self.editors.get(&key)?;
         let staged = (DiffSide::Staged, self.files[file].staged.clone()?);
         (self.combined_path(file).is_some() && !self.fresh(&staged)).then_some(staged)
     }
@@ -2404,13 +2437,17 @@ impl ProjectDiff {
     fn find_hunk(&self, jump: &mut HunkJump, documents: &Documents) {
         while jump.remaining > 0 {
             let stage = matches!(jump.kind, HunkJumpKind::Stage { .. });
-            let staged_only = self.files[jump.file].unstaged.is_none()
+            let file = &self.files[jump.file];
+            let skip = stage
+                && !file.has_unstaged_changes
                 && !self.retained(jump.file)
-                && self.combined_path(jump.file).is_none();
-            if (!stage || !staged_only) && self.hunk_pending(jump.file, documents) {
+                && !file
+                    .editor(DiffSide::Unstaged, &self.editors)
+                    .is_some_and(|editor| documents.modified(editor.pane.buffer_id) == Some(true));
+            if !skip && self.hunk_pending(jump.file, documents) {
                 return;
             }
-            if let Some(editor) = self.editor(jump.file) {
+            if !skip && let Some(editor) = self.editor(jump.file) {
                 let combined = self.index_comparisons(jump.file);
                 let mut hunks = editor.project_hunks().filter_map(|change| {
                     if stage {
@@ -2727,7 +2764,7 @@ impl ProjectDiff {
         let mut changed = false;
         for file in self.files.iter() {
             if !has_predictions
-                && (file.staged.is_none() || file.unstaged.is_none())
+                && !file.combines_sources()
                 && !self.combined.contains_key(&file.path)
             {
                 continue;
@@ -2945,9 +2982,9 @@ impl ProjectDiff {
             if !self.retained(file) {
                 return None;
             }
-            match (&target.staged, &target.unstaged) {
-                (Some(_), None) => Some(DiffSide::Staged),
-                (None, Some(_)) => Some(DiffSide::Unstaged),
+            match (&target.staged, target.has_unstaged_changes) {
+                (Some(_), false) => Some(DiffSide::Staged),
+                (None, true) => Some(DiffSide::Unstaged),
                 _ => None,
             }
         })
@@ -3017,7 +3054,7 @@ impl ProjectDiff {
                 layout,
                 file_side: self.pending_file_side(file, pages),
             };
-            let Some(key) = self.key(file) else {
+            let Some(key) = self.visible_key(file) else {
                 return;
             };
             let revision = self.revision(&key.1.path);
@@ -3815,7 +3852,7 @@ impl Workbench {
                 path.is_none_or(|path| {
                     files
                         .iter()
-                        .any(|file| file.path == path && file.unstaged.is_some())
+                        .any(|file| file.path == path && file.worktree.is_some())
                 })
             });
         }

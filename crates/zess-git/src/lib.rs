@@ -103,9 +103,9 @@ pub mod mutation;
 pub mod patch;
 mod renderer;
 pub use live_diff::{
-    DeletionSelection, FilteredIndexEntry, GitIndexVersion, INDEX_STAGING_PREFIX, IndexIdentity,
-    IndexSnapshot, LineChange, ProjectEdit, StagedLines, UnsupportedIndexEntry, compare_lines,
-    stage_changes,
+    DeletionSelection, FilteredHead, FilteredIndexEntry, GitIndexVersion, INDEX_STAGING_PREFIX,
+    IndexIdentity, IndexSnapshot, LineChange, ProjectEdit, StagedLines, UnsupportedIndexEntry,
+    compare_lines, stage_changes,
 };
 pub use renderer::{DiffRenderOptions, DiffRenderer, PagerCommand};
 mod queries;

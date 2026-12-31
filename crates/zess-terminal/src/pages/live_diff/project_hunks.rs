@@ -68,6 +68,7 @@ impl ProjectHunks {
         let Source::Staged {
             patch_revision,
             hunks,
+            ..
         } = &staged.source
         else {
             anyhow::bail!("open a staged comparison to unstage a hunk");
@@ -235,9 +236,7 @@ impl Editor {
             ensure!(
                 staged.section_layout_ready(documents)
                     && unstaged.section_layout_ready(documents)
-                    && documents
-                        .text(staged.pane.buffer_id)
-                        .is_some_and(|snapshot| snapshot.rope() == unstaged.published.index.rope()),
+                    && staged.shares_index(unstaged),
                 "wait for the Git comparison to finish"
             );
             return Ok(lines.on_index(

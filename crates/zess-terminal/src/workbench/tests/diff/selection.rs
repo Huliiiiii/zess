@@ -494,6 +494,8 @@ fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_r
     assert_ne!(replayed.0, selection.0);
     assert_eq!((&replayed.2, &replayed.3), (&selection.2, &selection.3));
     let selected_comparison = || GitComparison::Staged {
+        original_oid: "head".into(),
+        staged_oid: "a".repeat(40),
         target: selection.3.clone(),
         baseline: "second file\n".into(),
         patch_revision: None,

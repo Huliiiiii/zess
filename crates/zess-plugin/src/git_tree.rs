@@ -9,8 +9,8 @@ use zess_filter::Query;
 
 use crate::{ItemSelection, PathFilter};
 use zess_git::{
-    CommitFile, DiffSide, DiffTarget, GitEntry, GitPath, LineStats, WorktreeEntryStatus,
-    mutation::FileMutation,
+    CommitFile, DiffSide, DiffTarget, GitEntry, GitPath, LineStats, TrackedChange,
+    WorktreeEntryStatus, mutation::FileMutation,
 };
 use zess_ui::DisplayRow;
 
@@ -279,6 +279,7 @@ pub struct SidebarItems {
     pub targets: Vec<DiffTarget>,
     pub staged: Vec<DiffTarget>,
     pub unstaged: Vec<DiffTarget>,
+    pub staged_worktree: Vec<DiffTarget>,
 }
 
 impl SidebarItems {
@@ -299,12 +300,30 @@ impl SidebarItems {
                     path: entry.path.clone(),
                     original_path: entry.original_path.clone(),
                 })
-                .collect()
+                .collect::<Vec<_>>()
         };
         Self {
             targets: targets(None),
             staged: targets(Some(DiffSide::Staged)),
             unstaged: targets(Some(DiffSide::Unstaged)),
+            staged_worktree: order
+                .iter()
+                .filter(|index| index.untracked.is_none())
+                .map(|index| &entries[index.primary])
+                .filter(|entry| {
+                    matches!(
+                        entry.status,
+                        WorktreeEntryStatus::Tracked {
+                            index,
+                            worktree: TrackedChange::Unmodified,
+                        } if !matches!(index, TrackedChange::Deleted | TrackedChange::Unmodified)
+                    )
+                })
+                .map(|entry| DiffTarget {
+                    path: entry.path.clone(),
+                    original_path: None,
+                })
+                .collect(),
         }
     }
 }

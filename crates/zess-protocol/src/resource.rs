@@ -335,6 +335,8 @@ pub enum GitComparison {
     Staged {
         target: zess_git::DiffTarget,
         baseline: String,
+        original_oid: String,
+        staged_oid: String,
         patch_revision: Option<u64>,
         hunks: Vec<StagedHunk>,
     },

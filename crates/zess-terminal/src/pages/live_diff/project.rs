@@ -670,7 +670,10 @@ fn context_selection(
 }
 
 enum StagedComparison {
-    Published(Rc<[AlignedChange]>),
+    Published {
+        changes: Rc<[AlignedChange]>,
+        shared_rows: bool,
+    },
     Optimistic(u64),
     Confirmed,
 }
@@ -694,7 +697,8 @@ impl CombinedSection {
     }
 
     pub(crate) fn matches_sources(&self, staged: &Editor, unstaged: &Editor) -> bool {
-        matches!(&self.staged, StagedComparison::Published(changes) if Rc::ptr_eq(changes, &staged.published.changes))
+        matches!(&self.staged, StagedComparison::Published { changes, .. } if Rc::ptr_eq(changes, &staged.published.changes))
+            && staged.shares_index(unstaged)
             && self
                 .editor
                 .published
@@ -705,8 +709,18 @@ impl CombinedSection {
             && unstaged.optimistic_index().is_none()
     }
 
+    pub(crate) const fn shares_patch_rows(&self) -> bool {
+        matches!(
+            self.staged,
+            StagedComparison::Published {
+                shared_rows: true,
+                ..
+            }
+        )
+    }
+
     pub(crate) const fn is_optimistic(&self) -> bool {
-        !matches!(self.staged, StagedComparison::Published(_))
+        !matches!(self.staged, StagedComparison::Published { .. })
     }
 
     pub(crate) fn retain_worktree(unstaged: &mut Editor, documents: &Documents) -> Option<Self> {
@@ -728,6 +742,7 @@ impl CombinedSection {
             unstaged.published.changes.clone(),
         );
         replacement.comparison_lines = unstaged.comparison_lines.clone();
+        replacement.filtered_head = unstaged.filtered_head.take();
         replacement.section_folds = unstaged.section_folds.clone();
         replacement.published.section_diff = unstaged.published.section_diff.clone();
         let editor = std::mem::replace(unstaged, replacement);
@@ -770,7 +785,7 @@ impl CombinedSection {
         };
         let document = documents.text(unstaged.pane.buffer_id)?;
         let mut comparison = unstaged.head_comparison.borrow_mut();
-        let staged = if let Some((index, previous_lines)) = &unstaged.optimistic {
+        let prediction = if let Some((index, previous_lines)) = &unstaged.optimistic {
             let head = index.head.as_ref().unwrap_or(&index.baseline);
             if comparison
                 .as_ref()
@@ -785,29 +800,29 @@ impl CombinedSection {
                 };
                 *comparison = Some((head.clone(), lines));
             }
-            StagedComparison::Optimistic(index.sequence)
+            Some(index.sequence)
         } else {
             let staged = staged?;
-            // Only compose snapshots that share the exact same Index text.
-            if documents.text(staged.pane.buffer_id)?.rope() != unstaged.published.index.rope() {
+            if !staged.shares_index(unstaged) {
                 return None;
             }
-            if comparison
-                .as_ref()
-                .is_none_or(|(previous, _)| staged.published.index.rope() != previous.as_str())
-            {
-                *comparison = Some((
-                    Arc::new(staged.published.index.text()),
-                    ComparisonLines::default(),
-                ));
-            }
-            StagedComparison::Published(staged.published.changes.clone())
+            staged.prepare_head_comparison(unstaged, &mut comparison);
+            None
         };
         let (baseline, lines) = comparison.as_ref()?;
         let head = baseline.clone();
         lines.poll(document, move || (*head).clone());
         let changes = Rc::clone(&*lines.completed(document.version())?);
         let baseline = baseline.as_str();
+        let staged = if let Some(sequence) = prediction {
+            StagedComparison::Optimistic(sequence)
+        } else {
+            let staged = staged?;
+            StagedComparison::Published {
+                changes: staged.published.changes.clone(),
+                shared_rows: staged.shares_patch_rows(unstaged, documents)?,
+            }
+        };
 
         // The worktree may see a newer Index before the staged comparison arrives.
         // Keep the displayed editor and its cursor until both sources agree.
@@ -837,6 +852,69 @@ impl CombinedSection {
 }
 
 impl Editor {
+    fn prepare_head_comparison(
+        &self,
+        unstaged: &Self,
+        comparison: &mut Option<(Arc<String>, ComparisonLines)>,
+    ) {
+        if let Some(head) = &unstaged.filtered_head {
+            if comparison
+                .as_ref()
+                .is_none_or(|(previous, _)| **previous != head.text)
+            {
+                *comparison = Some((Arc::new(head.text.clone()), ComparisonLines::default()));
+            }
+        } else {
+            let baseline = if matches!(&self.source, Source::Staged { original_oid, staged_oid, .. } if original_oid == staged_oid)
+            {
+                &unstaged.published.index
+            } else {
+                &self.published.index
+            };
+            if comparison
+                .as_ref()
+                .is_none_or(|(previous, _)| baseline.rope() != previous.as_str())
+            {
+                *comparison = Some((Arc::new(baseline.text()), ComparisonLines::default()));
+            }
+        }
+    }
+
+    fn shares_patch_rows(&self, unstaged: &Self, documents: &Documents) -> Option<bool> {
+        let raw = documents.text(self.pane.buffer_id)?;
+        let index = &unstaged.published.index;
+        let head = &self.published.index;
+        let unchanged_head = unstaged.filtered_head.as_ref().is_none_or(|filtered| {
+            head.line_count() == filtered.text.matches('\n').count() + 1
+                && head.text().lines().eq(filtered.text.lines())
+        });
+        Some(
+            unchanged_head
+                && (raw.rope() == index.rope()
+                    || raw.line_count() == index.line_count()
+                        && raw.text().lines().eq(index.text().lines())),
+        )
+    }
+
+    pub(super) fn shares_index(&self, unstaged: &Self) -> bool {
+        let Source::Staged {
+            original_oid,
+            staged_oid,
+            ..
+        } = &self.source
+        else {
+            return false;
+        };
+        let (Source::Worktree(index) | Source::WorktreeDeletion(index)) = &unstaged.source else {
+            return false;
+        };
+        index.blob_oid().unwrap_or_default() == staged_oid.as_str()
+            && unstaged
+                .filtered_head
+                .as_ref()
+                .is_none_or(|head| &head.oid == original_oid)
+    }
+
     fn fold_anchor(&self, documents: &Documents) -> SectionSource {
         if self.comparison_matches_document(documents) {
             SectionSource::Current

@@ -910,22 +910,81 @@ fn publish_project_file(
     baseline: &str,
     current: &str,
 ) {
-    let (_, _, side, target, _) = read;
-    let comparison = match side {
-        DiffSide::Staged => GitComparison::Staged {
-            target: target.clone(),
+    if read.2 == DiffSide::Staged {
+        publish_index_blob(
+            workbench,
+            state,
+            read,
+            buffer_id,
+            baseline,
+            &index_snapshot(&read.3.path, &"a".repeat(40), current),
+        );
+    } else {
+        publish_comparison(
+            workbench,
+            state,
+            read,
+            buffer_id,
+            GitComparison::Unstaged {
+                target: read.3.clone(),
+                baseline: index_snapshot(&read.3.path, &"a".repeat(40), baseline),
+            },
+        );
+        workbench.documents.requests();
+        publish_project_snapshot(workbench, state, buffer_id, read.2, current);
+    }
+}
+
+fn publish_index_blob(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    read: &ComparisonRead,
+    buffer_id: u64,
+    baseline: &str,
+    index: &IndexSnapshot,
+) {
+    assert_eq!(read.2, DiffSide::Staged);
+    publish_comparison(
+        workbench,
+        state,
+        read,
+        buffer_id,
+        GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: index.index.blob_oid().unwrap_or_default().into(),
+            target: read.3.clone(),
             baseline: baseline.into(),
             patch_revision: None,
             hunks: Vec::new(),
         },
-        DiffSide::Unstaged => GitComparison::Unstaged {
-            target: target.clone(),
-            baseline: index_snapshot(&target.path, &"a".repeat(40), baseline),
-        },
-    };
-    publish_comparison(workbench, state, read, buffer_id, comparison);
+    );
     workbench.documents.requests();
-    publish_project_snapshot(workbench, state, buffer_id, *side, current);
+    publish_project_snapshot(workbench, state, buffer_id, read.2, &index.text);
+}
+
+fn publish_staged_worktree(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    read: &ComparisonRead,
+    buffer: u64,
+    index: &str,
+) -> ComparisonRead {
+    assert_eq!(read.2, DiffSide::Unstaged);
+    publish_project_file(workbench, state, read, buffer, index, index);
+    workbench.render(state, 100, 12).unwrap();
+    let [staged] = comparison_reads(workbench).try_into().unwrap();
+    assert_eq!(staged.2, DiffSide::Staged);
+    assert_eq!(staged.3.path, read.3.path);
+    staged
+}
+
+fn request_explicit_index(workbench: &mut Workbench, state: &SessionSnapshot) -> ComparisonRead {
+    let [live] = comparison_reads(workbench).try_into().unwrap();
+    assert_eq!(live.2, DiffSide::Unstaged);
+    command(workbench, state, "git.diff.show-staged");
+    let [staged] = comparison_reads(workbench).try_into().unwrap();
+    assert_eq!(staged.2, DiffSide::Staged);
+    staged
 }
 
 fn publish_project_snapshot(

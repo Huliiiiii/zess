@@ -54,6 +54,7 @@ fn sidebar_targets_classify_staged_and_unstaged_entries_including_both_sides() {
         ["src/nested/a.txt", "src/b.txt", "src/z.txt"]
     );
     assert_eq!(paths(items.staged), ["src/z.txt", "a.txt"]);
+    assert_eq!(paths(items.staged_worktree), ["a.txt"]);
 }
 
 #[test]
@@ -86,6 +87,7 @@ fn a_recreated_path_is_one_file_with_both_comparison_targets() {
     .unwrap();
     let check = |entries: &[GitEntry]| {
         let items = SidebarItems::from_entries(entries);
+        assert!(items.staged_worktree.is_empty());
         for targets in [items.targets, items.staged, items.unstaged] {
             assert_eq!(targets.as_slice(), std::slice::from_ref(&target));
         }
@@ -98,6 +100,11 @@ fn a_recreated_path_is_one_file_with_both_comparison_targets() {
         assert_eq!(file.prefix[0].text, "D");
         assert_eq!(file.prefix[1].text, "?");
     };
+    assert!(
+        SidebarItems::from_entries(&entries[..1])
+            .staged_worktree
+            .is_empty()
+    );
     check(&entries);
     entries.reverse();
     check(&entries);

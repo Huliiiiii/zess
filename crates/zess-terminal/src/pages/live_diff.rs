@@ -72,6 +72,8 @@ enum Source {
     Worktree(IndexIdentity),
     WorktreeDeletion(IndexIdentity),
     Staged {
+        original_oid: String,
+        staged_oid: String,
         patch_revision: Option<u64>,
         hunks: Vec<StagedHunk>,
     },
@@ -970,6 +972,7 @@ pub(crate) struct Editor {
     unified: Option<UnifiedViewport>,
     split_scroll: SplitScroll,
     navigation: Option<HunkNavigation>,
+    filtered_head: Option<Box<zess_git::FilteredHead>>,
     head_comparison: RefCell<Option<(Arc<String>, ComparisonLines)>>,
     section_folds: project::SectionFolds,
     comparison_lines: ComparisonLines,
@@ -1145,6 +1148,7 @@ impl Editor {
             unified: None,
             split_scroll: SplitScroll::default(),
             navigation: None,
+            filtered_head: None,
             head_comparison: RefCell::default(),
             section_folds: project::SectionFolds::default(),
             comparison_lines: ComparisonLines::default(),
@@ -1154,7 +1158,15 @@ impl Editor {
         }
     }
 
-    pub(crate) fn comparison(pane: DocumentPane, comparison: GitComparison) -> Self {
+    pub(crate) fn comparison(pane: DocumentPane, mut comparison: GitComparison) -> Self {
+        let filtered_head = match &mut comparison {
+            GitComparison::Unstaged { baseline, .. }
+            | GitComparison::UnstagedDeletion { baseline, .. } => baseline
+                .staged
+                .as_mut()
+                .and_then(|lines| lines.filtered_head.take()),
+            GitComparison::Staged { .. } => None,
+        };
         let (target, source, baseline) = match comparison {
             GitComparison::Unstaged { target, baseline } => {
                 (target, Source::Worktree(baseline.index), baseline.text)
@@ -1167,18 +1179,24 @@ impl Editor {
             GitComparison::Staged {
                 target,
                 baseline,
+                original_oid,
+                staged_oid,
                 patch_revision,
                 hunks,
             } => (
                 target,
                 Source::Staged {
+                    original_oid,
+                    staged_oid,
                     patch_revision,
                     hunks,
                 },
                 baseline,
             ),
         };
-        Self::new_comparison(pane, target, source, &baseline)
+        let mut editor = Self::new_comparison(pane, target, source, &baseline);
+        editor.filtered_head = filtered_head;
+        editor
     }
 
     pub(crate) const fn target(&self) -> (DiffSide, &DiffTarget) {
@@ -1204,6 +1222,8 @@ impl Editor {
             GitComparison::Staged {
                 target,
                 baseline,
+                original_oid,
+                staged_oid,
                 patch_revision,
                 hunks,
             } if self.pane == pane
@@ -1215,6 +1235,8 @@ impl Editor {
                     self.published.current = None;
                 }
                 self.source = Source::Staged {
+                    original_oid,
+                    staged_oid,
                     patch_revision,
                     hunks,
                 };
@@ -1498,6 +1520,7 @@ impl Editor {
         {
             self.pending_baseline = Some((Arc::new(baseline.text), ComparisonLines::default()));
         }
+        self.filtered_head = baseline.staged.and_then(|lines| lines.filtered_head);
         self.source = Source::Worktree(baseline.index);
     }
 
@@ -1753,6 +1776,7 @@ impl Editor {
         let Source::Staged {
             patch_revision,
             hunks,
+            ..
         } = &self.source
         else {
             return None;
@@ -1772,6 +1796,7 @@ impl Editor {
         let Source::Staged {
             patch_revision,
             hunks,
+            ..
         } = &self.source
         else {
             return Err("open a staged comparison to unstage a hunk");

@@ -17,7 +17,7 @@ fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches
         &["alpha.txt", "beta.txt"],
     );
     command(&mut workbench, &state, "git.diff.layout.unified");
-    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    let alpha = request_explicit_index(&mut workbench, &state);
     show_project_file(
         &mut workbench,
         &state,
@@ -40,11 +40,9 @@ fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches
         &state,
         &prefetch,
         8,
-        GitComparison::Staged {
+        GitComparison::Unstaged {
             target: prefetch.3.clone(),
-            baseline: "beta base\n".into(),
-            patch_revision: None,
-            hunks: Vec::new(),
+            baseline: index_snapshot("beta.txt", &"a".repeat(40), "beta base\n"),
         },
     );
     let frame = workbench.render(&state, 100, 12).unwrap();
@@ -686,6 +684,8 @@ fn review_quotes_wait_for_a_confirmed_comparison_after_a_failed_refresh() {
         &retry,
         8,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "a".repeat(40),
             target: retry.3.clone(),
             baseline: "before\n".into(),
             patch_revision: None,
@@ -709,6 +709,8 @@ fn refreshing_an_unrelated_file_does_not_accept_an_invalidated_comparison() {
         &refresh,
         9,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "a".repeat(40),
             target: refresh.3.clone(),
             baseline: "before\n".into(),
             patch_revision: None,
@@ -1575,7 +1577,7 @@ fn scrolling_a_diff_reveals_the_selected_file_in_a_short_inactive_sidebar() {
     clippy::too_many_lines,
     reason = "The same staged symbol is selected before and after a stale result so the test can follow focus, refreshed identity, and the eventual source line."
 )]
-fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line() {
+fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_worktree_source_line() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
         panes: Some(DocumentPanes::new(1, 6)),
@@ -1626,7 +1628,7 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
             .iter()
             .map(|(side, target)| (*side, target.path.as_str()))
             .collect::<Vec<_>>(),
-        [(DiffSide::Unstaged, "a.rs"), (DiffSide::Staged, "z.rs")]
+        [(DiffSide::Unstaged, "a.rs"), (DiffSide::Unstaged, "z.rs")]
     );
     let symbols = targets
         .into_iter()
@@ -1666,7 +1668,7 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
     }));
     assert!(workbench.key("Enter", &state, 100).unwrap().is_empty());
     let [second] = comparison_reads(&workbench).try_into().unwrap();
-    assert_eq!(second.2, DiffSide::Staged);
+    assert_eq!(second.2, DiffSide::Unstaged);
     assert_eq!(second.3.path, "z.rs");
     let rejected = publish_git_update(
         &mut workbench,
@@ -1727,11 +1729,13 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
         ResourceUpdateKind::GitComparison(GitComparisonOutcome::Symbol {
             document: GitComparisonDocument {
                 buffer_id: 8,
-                comparison: GitComparison::Staged {
-                    target: second.3,
-                    baseline: format!("old z\n{context}old tail"),
-                    patch_revision: None,
-                    hunks: Vec::new(),
+                comparison: GitComparison::Unstaged {
+                    target: second.3.clone(),
+                    baseline: index_snapshot(
+                        "z.rs",
+                        &"a".repeat(40),
+                        &format!("new z\n{context}new tail"),
+                    ),
                 },
             },
             version: 1,
@@ -1747,7 +1751,7 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
                 buffer_id: 8,
                 version: 1,
                 modified: false,
-                readonly: true,
+                readonly: false,
                 language: Some("rust".into()),
                 path: None,
                 text: format!("new z\n{context}new tail"),
@@ -1756,6 +1760,15 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
             &state,
         )
         .unwrap();
+    let [index] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &index,
+        9,
+        &format!("old z\n{context}old tail"),
+        &format!("new z\n{context}new tail"),
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let frame = loop {
         workbench.poll_git_comparison();
@@ -1773,7 +1786,7 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
     assert_eq!(hit(&frame, "fn duplicate() {}").1, 4);
     assert_eq!(frame.cursor.unwrap().1, 4);
-    assert!(workbench.documents.text(8).unwrap().readonly());
+    assert!(!workbench.documents.text(8).unwrap().readonly());
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:z.rs")
@@ -2377,7 +2390,7 @@ fn unified_hunk_navigation_keeps_the_cursor_visible_after_a_screenful_of_deletio
 }
 
 #[test]
-fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_comparison() {
+fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_worktree_cursor() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
         panes: Some(DocumentPanes::new(1, 7)),
@@ -2398,11 +2411,18 @@ fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_compar
     for line in 1..=26 {
         writeln!(context, "context {line}").unwrap();
     }
-    publish_project_file(
+    let first = publish_staged_worktree(
         &mut workbench,
         &state,
         &first,
         7,
+        &format!("new first\n{context}new second\n"),
+    );
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &first,
+        9,
         &format!("old first\n{context}old second\n"),
         &format!("new first\n{context}new second\n"),
     );
@@ -2420,7 +2440,7 @@ fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_compar
         .iter()
         .find(|read| read.3.path == "binary.dat")
         .unwrap();
-    assert_eq!(binary.2, DiffSide::Staged);
+    assert_eq!(binary.2, DiffSide::Unstaged);
     publish_comparison_outcome(
         &mut workbench,
         &state,
@@ -2433,11 +2453,12 @@ fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_compar
     assert_eq!(last.3.path, "z.rs");
     assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
 
+    let last = publish_staged_worktree(&mut workbench, &state, &last, 8, "header\nnew target\n");
     publish_project_file(
         &mut workbench,
         &state,
         &last,
-        8,
+        10,
         "header\nold target\n",
         "header\nnew target\n",
     );
@@ -2449,7 +2470,7 @@ fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_compar
     assert_eq!(cursor_row, 4);
     assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
     assert_eq!(workbench.documents.position(8, 1).unwrap().0, 1);
-    assert!(workbench.documents.text(8).unwrap().readonly());
+    assert!(!workbench.documents.text(8).unwrap().readonly());
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:z.rs")

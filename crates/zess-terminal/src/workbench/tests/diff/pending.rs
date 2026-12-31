@@ -880,7 +880,7 @@ fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
         }
         let [staged] = comparison_reads(&workbench).try_into().unwrap();
         assert_eq!(staged.2, DiffSide::Staged);
-        publish_project_file(&mut workbench, &state, &staged, 9, &head, &written.text);
+        publish_index_blob(&mut workbench, &state, &staged, 9, &head, &written);
         let deadline = Instant::now() + Duration::from_secs(2);
         while workbench.git_selection_side(&state).is_none() {
             workbench.poll_git_comparison();

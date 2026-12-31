@@ -340,13 +340,22 @@ fn unstage_hunk_after_clicking_a_deletion_in_the_right_column_uses_the_whole_rep
         git_worktree_snapshot(&state, &files, &files, &[]),
         &[],
     );
-    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let [live] = comparison_reads(&workbench).try_into().unwrap();
+    let read = publish_staged_worktree(
+        &mut workbench,
+        &state,
+        &live,
+        7,
+        "first(new)\nsecond(new)\n",
+    );
     publish_comparison(
         &mut workbench,
         &state,
         &read,
         9,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "a".repeat(40),
             target: read.3.clone(),
             baseline: "first(old)\nremoved\nsecond(old)\n".into(),
             patch_revision: Some(7),

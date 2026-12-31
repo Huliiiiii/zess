@@ -10,6 +10,7 @@ pub(super) const INDEX_BLOB_LIMIT: usize = 2 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct StagedDiff {
     pub original: String,
+    pub original_oid: String,
     pub staged: String,
     pub staged_oid: String,
     pub patch: Option<String>,
@@ -200,6 +201,7 @@ impl Repository {
         };
         Ok(ComparisonContent::Text(StagedDiff {
             original,
+            original_oid,
             staged,
             staged_oid,
             patch,

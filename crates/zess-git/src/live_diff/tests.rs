@@ -3,8 +3,8 @@ use std::{fs, path::Path, process::Output};
 use zess_platform::ProcessSpec;
 
 use crate::{
-    ComparisonContent, DeletionSelection, Execution, IndexSnapshot, LineChange, ProjectEdit,
-    StagedLines,
+    ComparisonContent, DeletionSelection, Execution, FilteredHead, IndexSnapshot, LineChange,
+    ProjectEdit, StagedLines,
     tests::{Execute, Repository},
 };
 
@@ -213,6 +213,10 @@ fn live_document_stages_selected_text_into_the_index_only() {
                 modified: 0..1
             }],
             last_row: 3,
+            filtered_head: Some(Box::new(FilteredHead {
+                oid: repo.git(&["rev-parse", "HEAD:file"]).trim().into(),
+                text: disk.into(),
+            })),
         })
     );
     assert_eq!(text_snapshot(&repository, &path), staged);
@@ -372,6 +376,7 @@ fn crlf_expansion_preserves_staged_lines_at_the_head_and_index_blob_limits() {
                 modified: 0..2
             }],
             last_row: 2,
+            filtered_head: None,
         })
     );
     fs::write(&path, format!("{line}{line}x")).unwrap();

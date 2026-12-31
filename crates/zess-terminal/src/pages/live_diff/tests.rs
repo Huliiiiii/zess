@@ -272,6 +272,8 @@ fn split_diff_with_inserted_lines() -> (Editor, Documents, PreviewArea) {
     let mut editor = Editor::comparison(
         pane,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "abcd".into(),
             target: DiffTarget {
                 path: "note.txt".into(),
                 original_path: None,
@@ -652,6 +654,8 @@ fn staged_comparison(baseline: &str, current: &str) -> (Editor, Documents) {
     let mut editor = Editor::comparison(
         pane,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "abcd".into(),
             target: DiffTarget {
                 path: "note.txt".into(),
                 original_path: None,
@@ -1004,6 +1008,8 @@ fn unstage_uses_the_selected_lines_in_select_mode_and_the_cursor_hunk_in_normal_
     let mut editor = Editor::comparison(
         pane,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "abcd".into(),
             target: DiffTarget {
                 path: "note.txt".into(),
                 original_path: None,
@@ -1112,6 +1118,8 @@ fn a_staged_deletion_of_repeated_text_is_rendered_at_its_patch_position() {
         let mut editor = Editor::comparison(
             pane,
             GitComparison::Staged {
+                original_oid: "head".into(),
+                staged_oid: "abcd".into(),
                 target: DiffTarget {
                     path: "note.txt".into(),
                     original_path: None,
@@ -1164,6 +1172,8 @@ fn project_with_intervening_insertion(
 ) -> (CombinedSection, Editor, Editor, Documents) {
     let (mut staged, mut documents) = staged_comparison(head, index);
     staged.source = Source::Staged {
+        original_oid: "head".into(),
+        staged_oid: "abcd".into(),
         patch_revision: Some(3),
         hunks: vec![
             StagedHunk {

@@ -329,7 +329,7 @@ fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
         DiffSide::Staged,
         &["note.txt"],
     );
-    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    let first = request_explicit_index(&mut workbench, &state);
     show_project_file(&mut workbench, &state, &first, 8, "base\n", "first index\n");
     assert!(workbench.retire_unused_git_documents(&state).is_empty());
     assert_eq!(
@@ -388,6 +388,8 @@ fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
         &refreshed,
         10,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "a".repeat(40),
             target: refreshed.3.clone(),
             baseline: "base\n".into(),
             patch_revision: None,
@@ -405,7 +407,7 @@ fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
 }
 
 #[test]
-fn staging_the_only_hunk_keeps_the_cursor_on_its_line_in_the_staged_document() {
+fn staging_the_only_hunk_keeps_the_cursor_in_the_editable_worktree() {
     let mut state = SessionSnapshot::default();
     state.editor_options.mouse = true;
     let mut workbench = Workbench {
@@ -456,7 +458,7 @@ fn staging_the_only_hunk_keeps_the_cursor_on_its_line_in_the_staged_document() {
                 buffer_id,
                 sequence,
                 version,
-                snapshot: written,
+                snapshot: written.clone(),
                 git_worktree: Ok(git_stage_update(
                     git_worktree_snapshot(&state, &files, &files, &[]),
                     Some(&before),
@@ -467,7 +469,7 @@ fn staging_the_only_hunk_keeps_the_cursor_on_its_line_in_the_staged_document() {
         .unwrap();
     let [staged] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(staged.2, DiffSide::Staged);
-    publish_project_file(&mut workbench, &state, &staged, 9, &old, &new);
+    publish_index_blob(&mut workbench, &state, &staged, 9, &old, &written);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         workbench.poll_git_comparison();
@@ -484,8 +486,9 @@ fn staging_the_only_hunk_keeps_the_cursor_on_its_line_in_the_staged_document() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
-    assert_eq!(workbench.documents.position(9, 1).unwrap().0, 30);
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 30);
+    assert!(!workbench.documents.text(7).unwrap().readonly());
 }
 
 #[test]
@@ -708,6 +711,8 @@ fn a_staged_deletion_in_a_combined_diff_does_not_claim_the_next_context_line() {
         &staged,
         9,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "a".repeat(40),
             target: staged.3.clone(),
             baseline: "header\nremoved\nmiddle\ntail\n".into(),
             patch_revision: Some(7),
@@ -797,8 +802,14 @@ fn staging_the_active_file_preserves_its_caret_and_the_other_comparisons() {
         ),
         &["alpha.txt"],
     );
-    let [staged] = comparison_reads(&workbench).try_into().unwrap();
-    assert_eq!(staged.2, DiffSide::Staged);
+    let [live] = comparison_reads(&workbench).try_into().unwrap();
+    let staged = publish_staged_worktree(
+        &mut workbench,
+        &state,
+        &live,
+        7,
+        "alpha new\nsecond alpha line\n",
+    );
     assert_eq!(staged.3, alpha.3);
     publish_project_file(
         &mut workbench,
@@ -814,13 +825,14 @@ fn staging_the_active_file_preserves_its_caret_and_the_other_comparisons() {
         workbench.poll_git_comparison();
         let frame = workbench.render(&state, 100, 20).unwrap();
         assert!(hit(&frame, "second alpha line").1 < hit(&frame, "beta new").1);
-        if project_pane(&workbench).buffer_id == 9 {
+        if workbench.git_cursor_hunk(&state).is_some() {
             break;
         }
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert_eq!(workbench.documents.position(9, 1).unwrap().0, 1);
+    assert_eq!(project_pane(&workbench).buffer_id, 7);
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 1);
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:alpha.txt")
@@ -1029,6 +1041,8 @@ fn unstaging_a_single_file_hunk_keeps_the_cursor_through_the_index_refresh() {
         &read,
         8,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "a".repeat(40),
             target: read.3.clone(),
             baseline: "old a\ncontext\nold b\nold second\n".into(),
             patch_revision: Some(7),

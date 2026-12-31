@@ -164,6 +164,8 @@ fn publish_staged_first_line(
         staged,
         9,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "a".repeat(40),
             target: staged.3.clone(),
             baseline: head.into(),
             patch_revision: Some(7),
@@ -201,6 +203,139 @@ fn assert_first_hunk_unstaged(
     assert_eq!(request.rows, [PatchRow(3)..=PatchRow(4)]);
 }
 
+fn open_staged_note() -> (Workbench, SessionSnapshot, ComparisonRead) {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &["note.txt"],
+    );
+    command(&mut workbench, &state, "git.sidebar.open");
+    let [live] = comparison_reads(&workbench).try_into().unwrap();
+    (workbench, state, live)
+}
+
+fn publish_filtered_worktree(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    live: &ComparisonRead,
+    head: &str,
+    current: &str,
+) -> ComparisonRead {
+    let mut baseline = index_snapshot(&live.3.path, &"a".repeat(40), current);
+    let mut changes = zess_git::StagedLines::compare(head, current);
+    changes.filtered_head = Some(Box::new(zess_git::FilteredHead {
+        oid: "head".into(),
+        text: head.into(),
+    }));
+    baseline.staged = Some(changes);
+    publish_comparison(
+        workbench,
+        state,
+        live,
+        7,
+        GitComparison::Unstaged {
+            target: live.3.clone(),
+            baseline,
+        },
+    );
+    workbench.documents.requests();
+    publish_project_snapshot(workbench, state, 7, DiffSide::Unstaged, current);
+    let [staged] = comparison_reads(workbench).try_into().unwrap();
+    staged
+}
+
+#[test]
+fn opening_a_fully_staged_file_finds_the_first_hunk_in_the_editable_worktree() {
+    let (mut workbench, state, live) = open_staged_note();
+    let current = "header\r\nindexed\r\n";
+    let staged = publish_filtered_worktree(
+        &mut workbench,
+        &state,
+        &live,
+        "header\r\noriginal\r\n",
+        current,
+    );
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &staged,
+        9,
+        "header\noriginal\n",
+        "header\nindexed\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "original");
+    assert_eq!(frame.cursor, Some(hit(&frame, "indexed")));
+    assert_eq!(workbench.documents.position(7, 1), Some((1, 0)));
+    command(&mut workbench, &state, "insert");
+    workbench.paste("live ", &state).unwrap();
+    assert_eq!(
+        workbench.documents.text(7).unwrap().text(),
+        "header\r\nlive indexed\r\n"
+    );
+    assert_eq!(
+        workbench.documents.text(9).unwrap().text(),
+        "header\nindexed\n"
+    );
+    assert!(workbench.documents.text(9).unwrap().readonly());
+}
+
+#[test]
+fn a_filter_that_reorders_lines_keeps_unstage_in_the_raw_index_comparison() {
+    let (mut workbench, state, live) = open_staged_note();
+    let staged = publish_filtered_worktree(
+        &mut workbench,
+        &state,
+        &live,
+        "last\ncontext\nfirst\n",
+        "edited last\ncontext\nedited first\n",
+    );
+    publish_staged_first_line(
+        &mut workbench,
+        &state,
+        &staged,
+        "first\ncontext\nlast\n",
+        "edited first\ncontext\nedited last\n",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "last");
+    assert!(workbench.git_cursor_hunk(&state).is_none());
+    let mut effects = Vec::new();
+    assert!(
+        workbench
+            .native("git.diff.unstage-hunk", Value::Null, &state, &mut effects)
+            .is_err()
+    );
+    assert!(effects.is_empty());
+    command(&mut workbench, &state, "git.diff.show-staged");
+    project_frame_with_deletion(&mut workbench, &state, "first");
+    let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
+    assert_first_hunk_unstaged(&effects, staged.0, &staged.3);
+}
+
+#[test]
+fn a_binary_head_reports_the_comparison_error_and_allows_the_worktree_view() {
+    let (mut workbench, state, live) = open_staged_note();
+    let staged = publish_staged_worktree(&mut workbench, &state, &live, 7, "plain text\n");
+    publish_comparison_outcome(
+        &mut workbench,
+        &state,
+        &staged,
+        GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary),
+    );
+    hit(&workbench.render(&state, 100, 12).unwrap(), "Binary file");
+    command(&mut workbench, &state, "git.diff.show-unstaged");
+    hit(&workbench.render(&state, 100, 12).unwrap(), "plain text");
+}
+
 #[test]
 fn unstaging_the_last_staged_change_keeps_the_cursor_in_the_worktree() {
     let mut state = SessionSnapshot::default();
@@ -219,13 +354,14 @@ fn unstaging_the_last_staged_change_keeps_the_cursor_in_the_worktree() {
         DiffSide::Staged,
         &files,
     );
-    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    let [live] = comparison_reads(&workbench).try_into().unwrap();
     let head = "original\ncontext\n";
     let index = "new text\ncontext\n";
+    let staged = publish_staged_worktree(&mut workbench, &state, &live, 7, index);
     publish_staged_first_line(&mut workbench, &state, &staged, head, index);
     let frame = project_frame_with_deletion(&mut workbench, &state, "original");
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "text");
-    assert_eq!(workbench.documents.position(9, 1), Some((0, 4)));
+    assert_eq!(workbench.documents.position(7, 1), Some((0, 4)));
     let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
     let [Effect::Command(action)] = effects.as_slice() else {
         panic!("the staged hunk should produce a patch")
@@ -296,6 +432,8 @@ fn open_explicit_staged_comparison(remaining: bool) -> (Workbench, SessionSnapsh
         &staged,
         9,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "a".repeat(40),
             target: staged.3.clone(),
             baseline: head.into(),
             patch_revision: Some(7),
@@ -760,6 +898,7 @@ fn toggling_a_cross_file_selection_chooses_the_direction_for_each_file() {
     publish_project_file(&mut workbench, &state, &alpha, 7, index, live);
     project_frame_with_deletion(&mut workbench, &state, "old first");
     let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    let beta = publish_staged_worktree(&mut workbench, &state, &beta, 8, "beta indexed\n");
     publish_staged_first_line(
         &mut workbench,
         &state,
@@ -822,6 +961,8 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         &staged,
         9,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "a".repeat(40),
             target: staged.3.clone(),
             baseline: head.into(),
             patch_revision: Some(7),

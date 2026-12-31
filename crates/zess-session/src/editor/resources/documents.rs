@@ -192,7 +192,7 @@ impl Session {
             id: zess_plugin::SnapshotId::index(
                 self.workspace.to_string_lossy().into_owned(),
                 target.path.clone(),
-                snapshot.staged_oid,
+                snapshot.staged_oid.clone(),
                 IndexRepresentation::Blob,
             ),
             text: snapshot.staged,
@@ -203,6 +203,8 @@ impl Session {
             comparison: GitComparison::Staged {
                 target,
                 baseline: snapshot.original,
+                original_oid: snapshot.original_oid,
+                staged_oid: snapshot.staged_oid,
                 patch_revision,
                 hunks,
             },

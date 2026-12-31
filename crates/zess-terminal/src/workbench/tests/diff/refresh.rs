@@ -181,7 +181,7 @@ fn predicting_a_deletion_preserves_the_focused_side_and_open_fold_after_the_rece
                         buffer_id,
                         sequence,
                         version,
-                        snapshot: written,
+                        snapshot: written.clone(),
                         git_worktree: Ok(git_stage_update(
                             git_worktree_snapshot(&state, &files, &files, &[]),
                             Some(&before),
@@ -191,12 +191,9 @@ fn predicting_a_deletion_preserves_the_focused_side_and_open_fold_after_the_rece
                 )
                 .unwrap();
             let [staged] = comparison_reads(&workbench).try_into().unwrap();
-            publish_project_file(&mut workbench, &state, &staged, 9, &baseline, &current);
-            while project_pane(&workbench).buffer_id != 9 {
-                assert!(check_frame(&mut workbench));
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::yield_now();
-            }
+            publish_index_blob(&mut workbench, &state, &staged, 9, &baseline, &written);
+            assert!(check_frame(&mut workbench));
+            assert_eq!(project_pane(&workbench).buffer_id, 7);
         } else {
             workbench
                 .apply_document(
@@ -216,7 +213,7 @@ fn predicting_a_deletion_preserves_the_focused_side_and_open_fold_after_the_rece
 }
 
 #[test]
-fn changing_sides_keeps_the_open_fold_and_cursor_until_the_new_document_is_ready() {
+fn staging_and_unstaging_the_file_preserve_the_open_fold_and_worktree_cursor() {
     let (mut workbench, state) = open_project_diff_for(&["review.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     let context = numbered_lines("context", 1..=18);
@@ -247,27 +244,47 @@ fn changing_sides_keeps_the_open_fold_and_cursor_until_the_new_document_is_ready
         assert_eq!(hit(&frame, "context 14").1, context_row);
         assert_eq!(frame.cursor.unwrap().1, row);
     };
-    for (side, buffer) in [(DiffSide::Staged, 8), (DiffSide::Unstaged, 7)] {
+    for side in [DiffSide::Staged, DiffSide::Unstaged] {
         let generation = sidebar_generation(&workbench);
-        publish_sidebar(
+        let files = ["review.txt"];
+        let (staged, unstaged) = match side {
+            DiffSide::Staged => (&files[..], &[][..]),
+            DiffSide::Unstaged => (&[][..], &files[..]),
+        };
+        publish_project_sidebar(
             &mut workbench,
             &state,
             read.0,
             generation,
-            side,
-            &["review.txt"],
+            git_worktree_snapshot(&state, &files, staged, unstaged),
+            &files,
         );
         let [next] = comparison_reads(&workbench).try_into().unwrap();
-        assert_eq!(next.2, side);
         check_frame(&mut workbench);
+        assert_eq!(next.2, DiffSide::Unstaged);
         if side == DiffSide::Staged {
             publish_comparison(
                 &mut workbench,
                 &state,
                 &next,
-                buffer,
-                GitComparison::Staged {
+                7,
+                GitComparison::Unstaged {
                     target: next.3.clone(),
+                    baseline: index_snapshot("review.txt", &"c".repeat(40), &current),
+                },
+            );
+            check_frame(&mut workbench);
+            let [staged] = comparison_reads(&workbench).try_into().unwrap();
+            assert_eq!(staged.2, DiffSide::Staged);
+            publish_comparison(
+                &mut workbench,
+                &state,
+                &staged,
+                8,
+                GitComparison::Staged {
+                    original_oid: "head".into(),
+                    staged_oid: "c".repeat(40),
+                    target: staged.3.clone(),
                     baseline: baseline.clone(),
                     patch_revision: None,
                     hunks: Vec::new(),
@@ -276,30 +293,30 @@ fn changing_sides_keeps_the_open_fold_and_cursor_until_the_new_document_is_ready
             workbench.documents.requests();
             check_frame(&mut workbench);
             assert!(workbench.git_cursor_hunk(&state).is_none());
-            publish_project_snapshot(&mut workbench, &state, buffer, side, &current);
+            publish_project_snapshot(&mut workbench, &state, 8, side, &current);
         } else {
-            assert!(workbench.retire_unused_git_documents(&state).is_empty());
             publish_comparison(
                 &mut workbench,
                 &state,
                 &next,
-                buffer,
+                7,
                 GitComparison::Unstaged {
                     target: next.3.clone(),
-                    baseline: index_snapshot("review.txt", &"a".repeat(40), &baseline),
+                    baseline: index_snapshot("review.txt", &"b".repeat(40), &baseline),
                 },
             );
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             check_frame(&mut workbench);
-            if project_pane(&workbench).buffer_id == buffer {
+            if workbench.git_cursor_hunk(&state).is_some() {
                 break;
             }
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        assert_eq!(workbench.documents.position(buffer, 1).unwrap().0, 19);
+        assert_eq!(project_pane(&workbench).buffer_id, 7);
+        assert_eq!(workbench.documents.position(7, 1).unwrap().0, 19);
     }
     assert!(matches!(
         workbench.retire_unused_git_documents(&state).as_slice(),
@@ -326,7 +343,7 @@ fn refreshing_the_index_keeps_the_previous_snapshot_until_the_replacement_loads(
         DiffSide::Staged,
         &["note.txt"],
     );
-    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    let first = request_explicit_index(&mut workbench, &state);
     show_project_file(&mut workbench, &state, &first, 8, "base\n", "first index\n");
     workbench.invalidate_git_sidebar_comparison(None);
     workbench.refresh_open_git_project(&state);
@@ -337,6 +354,8 @@ fn refreshing_the_index_keeps_the_previous_snapshot_until_the_replacement_loads(
         &next,
         9,
         GitComparison::Staged {
+            original_oid: "head".into(),
+            staged_oid: "a".repeat(40),
             target: next.3.clone(),
             baseline: "base\n".into(),
             patch_revision: None,
@@ -662,7 +681,7 @@ fn staging_the_remaining_replacement_externally_preserves_the_post_stage_cursor(
                 buffer_id,
                 sequence,
                 version,
-                snapshot: written,
+                snapshot: written.clone(),
                 git_worktree: Ok(git_stage_update(
                     git_worktree_snapshot(&state, &files, &files, &files),
                     Some(&before),
@@ -673,7 +692,7 @@ fn staging_the_remaining_replacement_externally_preserves_the_post_stage_cursor(
         .unwrap();
     let [staged] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(staged.2, DiffSide::Staged);
-    publish_project_file(&mut workbench, &state, &staged, 9, &baseline, &index);
+    publish_index_blob(&mut workbench, &state, &staged, 9, &baseline, &written);
     let target_row = loop {
         workbench.poll_syntax();
         let frame = workbench.render(&state, 100, 9).unwrap();
@@ -705,16 +724,17 @@ fn staging_the_remaining_replacement_externally_preserves_the_post_stage_cursor(
         git_worktree_snapshot(&state, &files, &files, &[]),
         &files,
     );
-    let [next] = comparison_reads(&workbench).try_into().unwrap();
+    let [live] = comparison_reads(&workbench).try_into().unwrap();
+    let next = publish_staged_worktree(&mut workbench, &state, &live, 7, &current);
     publish_project_file(&mut workbench, &state, &next, 10, &baseline, &current);
-    while project_pane(&workbench).buffer_id != 10 {
+    while workbench.git_cursor_hunk(&state).is_none() {
         workbench.poll_syntax();
         workbench.render(&state, 100, 9).unwrap();
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
     assert!(workbench.active_git_baseline().is_none());
-    assert_eq!(workbench.documents.position(10, 1), Some((11, 0)));
+    assert_eq!(workbench.documents.position(7, 1), Some((11, 0)));
     let refreshed = workbench.render(&state, 100, 9).unwrap();
     assert_eq!(hit(&refreshed, "new one").1, target_row);
 }
@@ -762,18 +782,19 @@ fn staging_the_first_line_externally_preserves_the_cursor_and_vertical_column() 
         git_worktree_snapshot(&state, &files, &files, &[]),
         &files,
     );
-    let [next] = comparison_reads(&workbench).try_into().unwrap();
+    let [live] = comparison_reads(&workbench).try_into().unwrap();
+    let next = publish_staged_worktree(&mut workbench, &state, &live, 7, current);
     publish_project_file(&mut workbench, &state, &next, 10, baseline, current);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while project_pane(&workbench).buffer_id != 10 {
+    while workbench.git_cursor_hunk(&state).is_none() {
         workbench.poll_syntax();
         workbench.render(&state, 100, 20).unwrap();
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert_eq!(workbench.documents.position(10, 1), Some((0, 3)));
+    assert_eq!(workbench.documents.position(7, 1), Some((0, 3)));
     workbench.key("j", &state, 100).unwrap();
-    assert_eq!(workbench.documents.position(10, 1), Some((1, 5)));
+    assert_eq!(workbench.documents.position(7, 1), Some((1, 5)));
 }
 
 #[test]
@@ -855,6 +876,12 @@ fn staging_on_disk_during_a_line_deletion_retains_the_visible_worktree_compariso
     assert_eq!(hit(&waiting, "new opening"), hit(&before, "new opening"));
 
     let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    workbench.publish_git_worktree(
+        &state.workspace_root,
+        7,
+        "note.txt",
+        &index_snapshot("note.txt", &"a".repeat(40), current),
+    );
     assert_eq!(staged.2, DiffSide::Staged);
     publish_project_file(
         &mut workbench,
@@ -862,7 +889,7 @@ fn staging_on_disk_during_a_line_deletion_retains_the_visible_worktree_compariso
         &staged,
         9,
         "head opening\ncontext\n",
-        index,
+        current,
     );
     let updated = project_frame_with_deletion(&mut workbench, &state, "head opening");
     hit(&updated, "context");

@@ -68,12 +68,19 @@ fn staging_skips_staged_hunks_while_manual_hunk_motion_still_visits_them() {
         DiffSide::Staged,
         &["note.txt"],
     );
-    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let [live] = comparison_reads(&workbench).try_into().unwrap();
+    let read = publish_staged_worktree(
+        &mut workbench,
+        &state,
+        &live,
+        7,
+        "new first\ncontext\nnew second\n",
+    );
     publish_project_file(
         &mut workbench,
         &state,
         &read,
-        7,
+        9,
         "first\ncontext\nsecond\n",
         "new first\ncontext\nnew second\n",
     );

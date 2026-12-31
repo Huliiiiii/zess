@@ -105,6 +105,13 @@ pub struct IndexSnapshot {
 pub struct StagedLines {
     pub changes: Vec<LineChange>,
     pub last_row: usize,
+    pub filtered_head: Option<Box<FilteredHead>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FilteredHead {
+    pub oid: String,
+    pub text: String,
 }
 
 impl StagedLines {
@@ -116,6 +123,7 @@ impl StagedLines {
                 compare_lines(head, index)
             },
             last_row: index.matches('\n').count(),
+            filtered_head: None,
         }
     }
 }
@@ -644,7 +652,14 @@ impl Repository {
         else {
             bail!("HEAD file is binary");
         };
-        Ok(StagedLines::compare(&original, text))
+        let mut lines = StagedLines::compare(&original, text);
+        if original.as_bytes() != blob.bytes.as_slice() {
+            lines.filtered_head = Some(Box::new(FilteredHead {
+                oid: blob.oid,
+                text: original,
+            }));
+        }
+        Ok(lines)
     }
 
     fn snapshot_of_index_entry(
