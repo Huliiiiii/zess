@@ -48,7 +48,7 @@ impl From<CommitFilesArgument> for CommitFileList {
 }
 
 #[derive(Default)]
-pub(super) struct CommitFilesModel {
+pub(in crate::builtin) struct CommitFilesModel {
     pub(super) list: GitList,
     files: Vec<CommitFile>,
     commit: String,
@@ -104,7 +104,7 @@ impl CommitFilesModel {
 }
 
 #[derive(Default)]
-pub(super) struct CommitFilesView {
+pub(in crate::builtin) struct CommitFilesView {
     tree: GitTree,
     browser: Browser,
     snapshot: Option<PendingSnapshot>,
@@ -166,91 +166,51 @@ impl CommitFilesView {
     }
 }
 
-pub(in crate::builtin) struct GitCommitFiles {
-    pub(super) services: Services,
-    pub(super) models: BTreeMap<BufferId, CommitFilesModel>,
-    pub(super) views: Views<CommitFilesView>,
-}
+pub(in crate::builtin) type GitCommitFiles = GitListPage<CommitFilesModel>;
 
-impl GitCommitFiles {
-    pub(in crate::builtin) const fn new(services: Services) -> Self {
-        Self {
-            services,
-            models: BTreeMap::new(),
-            views: Views::new(),
-        }
-    }
-}
+impl ListModel for CommitFilesModel {
+    type View = CommitFilesView;
 
-impl BufferPlugin for GitCommitFiles {
-    fn rebuilds_page_projection(&self) -> bool {
-        true
-    }
-
-    fn validate_view_options(&self, options: &Value) -> Result<()> {
-        GitOptions::parse(options).map(|_| ())
-    }
-
-    fn poll_operations(&mut self) -> Vec<PluginOutput> {
-        self.views.poll(&self.services)
-    }
-
-    fn remove_buffer_view(&mut self, buffer: BufferId, view: ViewId) {
-        self.views.remove_buffer_view(buffer, view);
-    }
-
-    fn remove_view(&mut self, id: ViewId) {
-        self.views.remove_matching(|_, view| view == id);
-    }
-
-    fn remove_buffer(&mut self, id: BufferId) {
-        self.models.remove(&id);
-        self.views.remove_matching(|buffer, _| buffer == id);
-    }
-
-    fn update(&mut self, input: &PluginInput, _host: &mut dyn PluginHost) -> Result<PluginOutput> {
-        let event = Event::parse(&input.event);
-        let (view, completions) = self.views.enter(event, input);
-        let options = view.options.resolve(&input.options, GitOptions::parse)?;
-        let model = self.models.entry(input.buffer_id).or_default();
+    fn update(
+        &mut self,
+        view: &mut GitView<Self::View>,
+        services: &Services,
+        options: &GitOptions,
+        event: Event,
+        input: &PluginInput,
+        completions: &mut Vec<OperationCompletion>,
+    ) -> Result<PluginOutput> {
         let mut output = PluginOutput::default();
 
-        let (request, received_files) = model.load_request(event, input)?;
-        if event == Event::ViewLeaving {
-            view.leave(completions);
-        }
-        if let Some(result) = view.load_list(
-            &mut model.list,
-            &self.services,
-            &request,
-            input,
-            &mut output,
-        )? {
+        let (request, received_files) = self.load_request(event, input)?;
+        if let Some(result) =
+            view.load_list(&mut self.list, services, &request, input, &mut output)?
+        {
             let QueryResult::CommitFiles(list) = result else {
                 bail!("Git query returned another kind of result")
             };
-            model.publish_commit_files(list);
+            self.publish_commit_files(list);
         }
         view.state
             .tree
-            .update(model.tree_files(), model.list.revision, &view.filter);
+            .update(self.tree_files(), self.list.revision, &view.filter);
         output.selection = tree::navigate(
             &mut view.state.tree,
             event,
             input.selection.primary.as_deref(),
         );
         output.display = Some(view.display(
-            &model.list,
+            &self.list,
             input,
             Display {
-                header: format!("Commit › {}", &model.commit[..8.min(model.commit.len())]),
+                header: format!("Commit › {}", &self.commit[..8.min(self.commit.len())]),
                 rows: view.state.tree.rows(),
                 rows_revision: Some(view.state.tree.rows_revision()),
                 column_alignment: options.column_alignment,
                 right_inset: 1,
                 ..Display::default()
             },
-            model.path_warning.as_deref(),
+            self.path_warning.as_deref(),
             received_files,
         ));
         if let Some(file) = tree::first_file(
@@ -267,11 +227,11 @@ impl BufferPlugin for GitCommitFiles {
 
         tree::queue_yank(
             &view.state.tree,
-            || Source::Commit(model.commit.clone()),
+            || Source::Commit(self.commit.clone()),
             &mut view.yanks,
             event,
             input,
-            &self.services,
+            services,
             &mut output,
         )?;
         let view_primary = primary_id.as_deref();
@@ -284,17 +244,11 @@ impl BufferPlugin for GitCommitFiles {
         } else {
             preview_event
         };
-        view.state.preview(
-            &self.services,
-            input,
-            &mut output,
-            model,
-            primary,
-            preview_event,
-        )?;
+        view.state
+            .preview(services, input, &mut output, self, primary, preview_event)?;
         let edit = tree::edit(&view.state.tree, event, command_primary);
         SnapshotUpdate {
-            services: &self.services,
+            services,
             input,
             output: &mut output,
             completions,
@@ -302,7 +256,7 @@ impl BufferPlugin for GitCommitFiles {
         }
         .run(
             &mut view.state.snapshot,
-            &model.commit,
+            &self.commit,
             view_primary,
             edit.as_ref(),
         );
@@ -310,8 +264,6 @@ impl BufferPlugin for GitCommitFiles {
             header: String::new(),
             key_scope: Some("git-commit-preview".into()),
         });
-
-        view.finish(&self.services, event, &mut output);
         Ok(output)
     }
 }

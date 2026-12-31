@@ -51,7 +51,7 @@ pub(super) use log::GitHistory;
 pub(super) use sidebar::GitSidebar;
 use sidebar::{SidebarModel, SidebarView};
 
-struct GitOptions {
+pub(super) struct GitOptions {
     column_alignment: ColumnAlignment,
 }
 
@@ -215,7 +215,7 @@ impl GitList {
     }
 }
 
-struct GitView<V: ViewState> {
+pub(super) struct GitView<V: ViewState> {
     options: ViewOptions<GitOptions>,
     filter: PathFilter,
     load: Option<GitLoad<V::Progress>>,
@@ -235,7 +235,7 @@ impl<V: ViewState> Default for GitView<V> {
     }
 }
 
-trait ViewState: Default {
+pub(super) trait ViewState: Default {
     type Progress;
 
     fn cloned(&self) -> Self;
@@ -479,6 +479,76 @@ impl<V: ViewState<Progress = ()>> GitView<V> {
         self.load = None;
         output.changed = true;
         Ok(result)
+    }
+}
+
+pub(super) trait ListModel: Default {
+    type View: ViewState<Progress = ()>;
+
+    fn update(
+        &mut self,
+        view: &mut GitView<Self::View>,
+        services: &Services,
+        options: &GitOptions,
+        event: Event,
+        input: &PluginInput,
+        completions: &mut Vec<OperationCompletion>,
+    ) -> Result<PluginOutput>;
+}
+
+pub(super) struct GitListPage<M: ListModel> {
+    services: Services,
+    models: BTreeMap<BufferId, M>,
+    views: Views<M::View>,
+}
+
+impl<M: ListModel> GitListPage<M> {
+    pub(super) const fn new(services: Services) -> Self {
+        Self {
+            services,
+            models: BTreeMap::new(),
+            views: Views::new(),
+        }
+    }
+}
+
+impl<M: ListModel> BufferPlugin for GitListPage<M> {
+    fn rebuilds_page_projection(&self) -> bool {
+        true
+    }
+
+    fn validate_view_options(&self, options: &Value) -> Result<()> {
+        GitOptions::parse(options).map(|_| ())
+    }
+
+    fn poll_operations(&mut self) -> Vec<PluginOutput> {
+        self.views.poll(&self.services)
+    }
+
+    fn remove_buffer_view(&mut self, buffer: BufferId, view: ViewId) {
+        self.views.remove_buffer_view(buffer, view);
+    }
+
+    fn remove_view(&mut self, id: ViewId) {
+        self.views.remove_matching(|_, view| view == id);
+    }
+
+    fn remove_buffer(&mut self, id: BufferId) {
+        self.models.remove(&id);
+        self.views.remove_matching(|buffer, _| buffer == id);
+    }
+
+    fn update(&mut self, input: &PluginInput, _host: &mut dyn PluginHost) -> Result<PluginOutput> {
+        let event = Event::parse(&input.event);
+        let (view, completions) = self.views.enter(event, input);
+        let options = view.options.resolve(&input.options, GitOptions::parse)?;
+        let model = self.models.entry(input.buffer_id).or_default();
+        if event == Event::ViewLeaving {
+            view.leave(completions);
+        }
+        let mut output = model.update(view, &self.services, &options, event, input, completions)?;
+        view.finish(&self.services, event, &mut output);
+        Ok(output)
     }
 }
 

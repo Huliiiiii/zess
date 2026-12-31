@@ -2,7 +2,7 @@ use super::*;
 use zess_plugin::Navigation;
 
 #[derive(Default)]
-pub(super) struct HistoryModel {
+pub(in crate::builtin) struct HistoryModel {
     pub(super) commits: Vec<Commit>,
     pub(super) list: GitList,
 }
@@ -29,7 +29,7 @@ impl HistoryModel {
 }
 
 #[derive(Default)]
-pub(super) struct HistoryView {
+pub(in crate::builtin) struct HistoryView {
     pub(super) history: HistoryPreview,
     pub(super) browser: Browser,
 }
@@ -50,41 +50,59 @@ impl ViewState for HistoryView {
     }
 }
 
-pub(in crate::builtin) struct GitHistory {
-    services: Services,
-    pub(super) models: BTreeMap<BufferId, HistoryModel>,
-    pub(super) views: Views<HistoryView>,
-}
+pub(in crate::builtin) type GitHistory = GitListPage<HistoryModel>;
 
-impl GitHistory {
-    pub(in crate::builtin) const fn new(services: Services) -> Self {
-        Self {
-            services,
-            models: BTreeMap::new(),
-            views: Views::new(),
-        }
-    }
+impl ListModel for HistoryModel {
+    type View = HistoryView;
 
-    fn update_selection(
+    fn update(
+        &mut self,
+        view: &mut GitView<Self::View>,
         services: &Services,
-        view: &mut GitView<HistoryView>,
-        model: &HistoryModel,
         options: &GitOptions,
+        event: Event,
         input: &PluginInput,
-        output: &mut PluginOutput,
-    ) -> Result<()> {
-        let event = Event::parse(&input.event);
+        _completions: &mut Vec<OperationCompletion>,
+    ) -> Result<PluginOutput> {
+        let mut output = PluginOutput::default();
+
+        let request = QueryRequest::Log {};
+        if let Some(result) =
+            view.load_list(&mut self.list, services, &request, input, &mut output)?
+        {
+            let QueryResult::Log { commits } = result else {
+                bail!("Git query returned another kind of result")
+            };
+            self.commits = commits;
+            self.list.totals = ChangeTotals::default();
+        }
+        let rows = self.rows(&view.filter);
+        if event == Event::FilterChanged {
+            output.selection = Some(browser::single(rows.first().map(|row| row.id.clone())));
+        }
+        output.display = Some(view.display(
+            &self.list,
+            input,
+            Display {
+                rows,
+                column_alignment: ColumnAlignment::All,
+                ..Display::default()
+            },
+            None,
+            false,
+        ));
+        browser::reconcile(input, &mut output);
         let primary_id = output
             .selection
             .as_ref()
             .and_then(|selection| selection.primary.clone());
 
         let view_primary = primary_id.as_deref();
-        let command_primary = command_primary(event, input, output, |id| {
-            model.commits.iter().any(|commit| commit.oid == id)
+        let command_primary = command_primary(event, input, &mut output, |id| {
+            self.commits.iter().any(|commit| commit.oid == id)
         });
         let (primary, preview_event) = preview_target(event, view_primary, command_primary);
-        let commit = model
+        let commit = self
             .commits
             .iter()
             .find(|commit| Some(commit.oid.as_str()) == primary);
@@ -95,14 +113,14 @@ impl GitHistory {
             preview_event,
             input,
             commit,
-            output,
+            &mut output,
         )?;
         if event == Event::YankCommit
             && let Some(oid) = command_primary
         {
-            view.yanks.queue_value(input, oid.to_owned(), output)?;
+            view.yanks.queue_value(input, oid.to_owned(), &mut output)?;
         }
-        if !matches!(model.list.result, LoadResult::Failed(_)) {
+        if !matches!(self.list.result, LoadResult::Failed(_)) {
             let display = output.display.as_mut().unwrap();
             display.status = view.state.history.status(view_primary, display.loading);
         }
@@ -125,79 +143,6 @@ impl GitHistory {
                 },
             });
         }
-        Ok(())
-    }
-}
-
-impl BufferPlugin for GitHistory {
-    fn rebuilds_page_projection(&self) -> bool {
-        true
-    }
-
-    fn validate_view_options(&self, options: &Value) -> Result<()> {
-        GitOptions::parse(options).map(|_| ())
-    }
-
-    fn poll_operations(&mut self) -> Vec<PluginOutput> {
-        self.views.poll(&self.services)
-    }
-
-    fn remove_buffer_view(&mut self, buffer: BufferId, view: ViewId) {
-        self.views.remove_buffer_view(buffer, view);
-    }
-
-    fn remove_view(&mut self, id: ViewId) {
-        self.views.remove_matching(|_, view| view == id);
-    }
-
-    fn remove_buffer(&mut self, id: BufferId) {
-        self.models.remove(&id);
-        self.views.remove_matching(|buffer, _| buffer == id);
-    }
-
-    fn update(&mut self, input: &PluginInput, _host: &mut dyn PluginHost) -> Result<PluginOutput> {
-        let event = Event::parse(&input.event);
-        let (view, completions) = self.views.enter(event, input);
-        let options = view.options.resolve(&input.options, GitOptions::parse)?;
-        let model = self.models.entry(input.buffer_id).or_default();
-        let mut output = PluginOutput::default();
-
-        let request = QueryRequest::Log {};
-        if event == Event::ViewLeaving {
-            view.leave(completions);
-        }
-        if let Some(result) = view.load_list(
-            &mut model.list,
-            &self.services,
-            &request,
-            input,
-            &mut output,
-        )? {
-            let QueryResult::Log { commits } = result else {
-                bail!("Git query returned another kind of result")
-            };
-            model.commits = commits;
-            model.list.totals = ChangeTotals::default();
-        }
-        let rows = model.rows(&view.filter);
-        if event == Event::FilterChanged {
-            output.selection = Some(browser::single(rows.first().map(|row| row.id.clone())));
-        }
-        output.display = Some(view.display(
-            &model.list,
-            input,
-            Display {
-                rows,
-                column_alignment: ColumnAlignment::All,
-                ..Display::default()
-            },
-            None,
-            false,
-        ));
-        browser::reconcile(input, &mut output);
-        Self::update_selection(&self.services, view, model, &options, input, &mut output)?;
-
-        view.finish(&self.services, event, &mut output);
         Ok(output)
     }
 }
