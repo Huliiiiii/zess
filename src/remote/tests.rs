@@ -106,6 +106,7 @@ fn reply_with_remote_session(listener: &Listener) -> Result<()> {
             modified: false,
             pending: false,
             stop_for_replacement: false,
+            prepare_restart: false,
         },
     )?;
     Ok(())
@@ -310,6 +311,7 @@ fn a_session_that_gains_an_attached_terminal_is_not_stopped_for_replacement() ->
                 modified: false,
                 pending: false,
                 stop_for_replacement: false,
+                prepare_restart: false,
             },
         )?;
         drop(status);
@@ -521,6 +523,7 @@ fn declining_replacement_keeps_a_protected_session_running() -> Result<()> {
                 modified: true,
                 pending: false,
                 stop_for_replacement: false,
+                prepare_restart: false,
             },
         )?;
         drop(stream);
@@ -580,6 +583,7 @@ fn bridge_withholds_session_restart_until_the_peer_exits_but_forwards_client_res
             &mut output,
             stream,
             &RunningPeer,
+            |_| unreachable!("the old server is still running"),
         );
         Ok((result, output))
     };
@@ -594,9 +598,7 @@ fn bridge_withholds_session_restart_until_the_peer_exits_but_forwards_client_res
     ));
 
     let (result, output) = forward(RestartPlan::Session {
-        workspace: root.path().to_owned(),
-        name: None,
-        config: None,
+        session_id: SessionId("restored".into()),
     })?;
     assert!(result.is_err());
     assert!(output.is_empty());

@@ -9,7 +9,9 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use zess_error::ErrorReport;
-use zess_ipc::{LocalIpc, NativeLocalIpc, ReadEvents, Stream, WakeSignal, platform::ProcessWait};
+use zess_ipc::{
+    LocalIpc, NativeLocalIpc, ReadEvents, SocketPath, Stream, WakeSignal, platform::ProcessWait,
+};
 use zess_platform::{Cancellation, FileSystem, Platform};
 use zess_protocol::{
     ClientMessage, ConnectionError, PROTOCOL_VERSION, Retriable, ServerMessage, SessionId,
@@ -541,16 +543,13 @@ impl RemoteOptions {
         entry: crate::restart::Entry,
     ) -> RemoteConnectionFactory {
         let display = match &selection {
-            RemoteSelection::Workspace { workspace, .. } => {
+            RemoteSelection::Workspace { workspace, .. }
+            | RemoteSelection::Recreate { workspace, .. } => {
                 format!("{}:{workspace}", self.target.host)
             }
             RemoteSelection::Resume { id, .. } => {
                 format!("{} (session {})", self.target.host, id.0)
             }
-            RemoteSelection::Recreate { workspace, .. } => format!(
-                "{}:{workspace} (previous session stopped)",
-                self.target.host
-            ),
             RemoteSelection::Session(id) => format!("{} (session {id})", self.target.host),
             RemoteSelection::NewSession {
                 name, workspace, ..
@@ -895,7 +894,15 @@ fn serve_proxy_stream(
     };
     zess_remote::write_request(&mut writer, &ready)?;
     match output {
-        ProxyOutput::Stream { stream, peer, .. } => bridge(input, writer, stream, peer.as_ref()),
+        ProxyOutput::Stream {
+            stream,
+            endpoint,
+            peer,
+            ..
+        } => bridge(input, writer, stream, peer.as_ref(), |id| {
+            manager.wait_for_replacement(&SocketPath::from(PathBuf::from(&endpoint)), id)?;
+            Ok(())
+        }),
         ProxyOutput::Plugin(session) => zess_protocol::plugin::relay(input, writer, session),
         ProxyOutput::Response(response) => zess_remote::write_request(&mut writer, &response),
     }
@@ -938,6 +945,7 @@ enum ProxyOutput {
     Stream {
         stream: Stream,
         session_id: String,
+        endpoint: String,
         peer: Box<dyn ProcessWait>,
         replaced_protocol: Option<u32>,
     },
@@ -977,6 +985,7 @@ fn attach_proxy_session(
         return Ok(ProxyOutput::Stream {
             stream: connection.stream,
             session_id: connection.info.session_id.0,
+            endpoint: connection.info.endpoint,
             peer: connection.process,
             replaced_protocol: connection.replaced_protocol,
         });
@@ -1006,6 +1015,7 @@ fn attach_proxy_session(
     Ok(ProxyOutput::Stream {
         stream,
         session_id: info.session_id.0,
+        endpoint: info.endpoint,
         peer,
         replaced_protocol: None,
     })
@@ -1020,6 +1030,7 @@ fn open_proxy_stream(
     Ok(ProxyOutput::Stream {
         stream,
         session_id: info.session_id.0,
+        endpoint: info.endpoint,
         peer,
         replaced_protocol: None,
     })
@@ -1193,6 +1204,7 @@ fn bridge(
     mut output: impl Write,
     mut stream: Stream,
     peer: &dyn ProcessWait,
+    wait_for_session: impl Fn(&SessionId) -> Result<()>,
 ) -> Result<()> {
     stream.set_nonblocking(false)?;
     let mut outgoing = stream.try_clone()?;
@@ -1209,7 +1221,7 @@ fn bridge(
         {
             let message: zess_protocol::ServerMessage = zess_ipc::framing::decode(&frame)?;
             let ending = matches!(
-                message,
+                &message,
                 zess_protocol::ServerMessage::Detached {
                     disposition: zess_protocol::ClientExitDisposition::Stopping
                 } | zess_protocol::ServerMessage::Exited
@@ -1222,6 +1234,12 @@ fn bridge(
                     peer.wait(Duration::from_secs(10))?,
                     "remote session did not exit within 10 seconds"
                 );
+                if let zess_protocol::ServerMessage::RestartReady {
+                    plan: zess_protocol::RestartPlan::Session { session_id },
+                } = &message
+                {
+                    wait_for_session(session_id)?;
+                }
             }
             output.write_all(&frame)?;
             output.flush()?;

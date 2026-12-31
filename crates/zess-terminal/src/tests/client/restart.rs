@@ -113,9 +113,7 @@ fn session_restart_waits_for_confirmation_workspace_save_and_server_exit() {
             assert!(phase.load(Ordering::SeqCst) >= 6);
             return Some(ServerMessage::RestartReady {
                 plan: RestartPlan::Session {
-                    workspace: "/project".into(),
-                    name: None,
-                    config: None,
+                    session_id: SessionId("replacement".into()),
                 },
             });
         }
@@ -125,7 +123,7 @@ fn session_restart_waits_for_confirmation_workspace_save_and_server_exit() {
     events.extend([None, key(KeyCode::Enter), None, None, None]);
     let restart = interact([stream], events).unwrap();
     assert!(
-        matches!(restart, Restart::Session { plan: RestartPlan::Session { workspace, .. }, .. } if workspace == std::path::Path::new("/project"))
+        matches!(restart, Restart::Session { plan: RestartPlan::Session { session_id }, .. } if session_id.0 == "replacement")
     );
     assert_eq!(waited.load(Ordering::SeqCst), 1);
 }
@@ -155,7 +153,7 @@ fn cancelled_and_denied_session_restarts_leave_the_client_available_for_commands
         _ => None,
     });
     let mut events = VecDeque::new();
-    for answer in [KeyCode::Char('n'), KeyCode::Esc, KeyCode::Enter] {
+    for answer in [KeyCode::Esc, KeyCode::Enter] {
         events.extend(command("restart-session"));
         events.extend([None, key(answer), None, None]);
     }
@@ -295,7 +293,7 @@ fn changing_the_restart_confirmation_key_keeps_escape_available_during_sync() {
     let notice = detach.render_restart_notice(&mut frame, &editor).unwrap();
     assert_eq!(
         notice.message,
-        "Restart this session?  [y] Confirm  [Esc] Cancel  Resets open documents, layout and undo history."
+        "Restart this session?  [y] Confirm  [Esc] Cancel  Restores documents and layout; undo history is lost."
     );
 
     let press = |code| ReceivedInput::Key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -350,7 +348,7 @@ fn session_restart_shows_the_reset_warning_and_both_choices_on_narrow_and_wide_t
             .join(" ");
         for text in [
             "Restart this session?",
-            "Resets open documents, layout and undo history.",
+            "Restores documents and layout; undo history is lost.",
             "[Enter] Confirm",
             "[Esc] Cancel",
         ] {

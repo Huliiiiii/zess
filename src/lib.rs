@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::Read,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -266,6 +266,24 @@ fn remote_session(
     Ok(factory)
 }
 
+#[derive(Default)]
+struct Startup {
+    pipe: Option<File>,
+    restore: Option<PathBuf>,
+}
+
+fn save_recovery(mut handoff: File) -> Result<PathBuf> {
+    handoff.rewind()?;
+    let mut recovery = tempfile::Builder::new()
+        .prefix("zess-recovery-")
+        .suffix(".json")
+        .tempfile()?;
+    std::io::copy(&mut handoff, recovery.as_file_mut())?;
+    recovery.as_file().sync_all()?;
+    let (_, path) = recovery.keep()?;
+    Ok(path)
+}
+
 fn serve_editor(
     workspace: PathBuf,
     socket: &SocketPath,
@@ -273,28 +291,67 @@ fn serve_editor(
     config: Option<PathBuf>,
     session_name: Option<String>,
     session_lifetime: zess_session::SessionLifetime,
-    startup: &mut Option<File>,
+    startup: &mut Startup,
 ) -> Result<()> {
     NativeLocalIpc.prepare(socket)?;
     let mut session = Session::new(workspace, files, config)?;
     if let Some(name) = session_name {
         session.set_name(name);
     }
-    let notify_startup = startup.is_some();
-    let mut on_ready = |status| {
-        if let Some(mut pipe) = startup.take() {
+    let (predecessor, mut recovery) = if let Some(path) = &startup.restore {
+        let manager = server::SessionManager::native();
+        let predecessor = manager.watch(&manager.connect(socket)?)?;
+        let handoff = File::open(path).context("read restart workspace")?;
+        zess_session::restore_restart(&mut session, &handoff)?;
+        (Some(predecessor), session.modified().then_some(handoff))
+    } else {
+        (None, None)
+    };
+
+    let mut previous_exited = false;
+    let mut notify = |status| {
+        if let Some(mut pipe) = startup.pipe.take() {
             framing::write(&mut pipe, &DaemonStartup::Ok(status))?;
+        }
+        if let Some(process) = &predecessor {
+            anyhow::ensure!(
+                process.wait(std::time::Duration::from_secs(15))?,
+                "previous session did not exit after restart"
+            );
+            previous_exited = true;
         }
         Ok(())
     };
-    zess_session::serve_with_platform_on_ready(
+    let mut published = |_| {
+        drop(recovery.take());
+        Ok(())
+    };
+    let mut callbacks = zess_session::ServerCallbacks {
+        restart: Some(server::SessionManager::prepare_replacement),
+        on_prepared: None,
+        on_ready: None,
+    };
+    if predecessor.is_some() {
+        callbacks.on_prepared = Some(&mut notify);
+        callbacks.on_ready = Some(&mut published);
+    } else {
+        callbacks.on_ready = Some(&mut notify);
+    }
+    let result = zess_session::serve_with_restart(
         &NativeLocalIpc,
         socket,
         session,
         &NativePlatform,
         session_lifetime,
-        notify_startup.then_some(&mut on_ready),
-    )
+        callbacks,
+    );
+    if previous_exited && let Some(handoff) = recovery {
+        return result.with_context(|| match save_recovery(handoff) {
+            Ok(path) => format!("Recover unsaved documents from {}", path.display()),
+            Err(error) => format!("Could not preserve unsaved documents after restart: {error:#}"),
+        });
+    }
+    result
 }
 
 fn select_session(sessions: &[server::SessionInfo]) -> Result<&server::SessionInfo> {
@@ -529,7 +586,7 @@ fn run_grammar(action: &GrammarAction, files: &[PathBuf]) -> Result<()> {
     clippy::too_many_lines,
     reason = "The local entry point shares workspace and target resolution across management modes, then uses the resolved session to prepare the editor connection."
 )]
-fn run_editor(mut args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
+fn run_editor(mut args: EditorArgs, startup: &mut Startup) -> Result<()> {
     if let Some(ssh_host) = args.ssh_host.take() {
         return run_remote_editor(args, ssh_host);
     }
@@ -635,7 +692,7 @@ fn run_editor(mut args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
             SessionTarget::Endpoint(manager.endpoint_for_workspace(workspace.as_deref().unwrap())?)
         };
         eprintln!(
-            "Restart creates a fresh session; open buffers, layout and undo history are reset{}.",
+            "Restart restores documents and layout when supported; undo history is lost{}.",
             if force {
                 "; unsaved changes will be discarded"
             } else {
@@ -645,9 +702,7 @@ fn run_editor(mut args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         let session = manager.restart_target(
             &target,
             workspace.as_deref(),
-            config
-                .or_else(|| default_config(&filesystem, &host))
-                .as_deref(),
+            local_config(config, &Mode::Restart)?.as_deref(),
             force,
             management_id,
         )?;
@@ -801,7 +856,7 @@ fn print_sessions(sessions: &[server::SessionInfo]) {
     }
 }
 
-fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
+fn run_args(initial: Vec<String>, startup: &mut Startup) -> Result<()> {
     match cli::parse(initial)? {
         Command::Clipboard(operation) => zess_terminal::run_clipboard_helper(&operation),
         Command::Proxy(mode) => {
@@ -853,7 +908,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
         }
         Command::Help => {
             println!(
-                "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       {SSH_USAGE}\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session manager [--workspace DIR] [--config FILE]\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session call --session ID [--ssh HOST] [--json] [--stdin] NAMESPACE [ARGS...]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nSession calls require session_id from session list --json. --stdin forwards UTF-8 input. Input and output stream in 32 KiB chunks.\nSee zess ssh --help for SSH connection options.\nCtrl-z detaches. :q exits from the last editor pane if all buffers are saved.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
+                "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       {SSH_USAGE}\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session manager [--workspace DIR] [--config FILE]\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session call --session ID [--ssh HOST] [--json] [--stdin] NAMESPACE [ARGS...]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nSession calls require session_id from session list --json. --stdin forwards UTF-8 input. Input and output stream in 32 KiB chunks.\nSee zess ssh --help for SSH connection options.\nCtrl-z detaches. :q exits from the last editor pane if all buffers are saved.\nRestart restores documents and layout when supported; undo history is lost. --force discards unsaved changes.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
             );
             Ok(())
         }
@@ -942,17 +997,21 @@ pub fn run() -> Result<()> {
         };
         return restart::resume(request, plan);
     }
-    let mut startup = if initial.first().is_some_and(|arg| arg == "server")
+    let mut startup = Startup::default();
+    if initial.first().is_some_and(|arg| arg == "server")
         && initial.get(1).is_some_and(|arg| arg == STARTUP_NOTIFY_ARG)
     {
         initial.remove(1);
-        Some(take_startup_pipe().context("open daemon startup pipe")?)
-    } else {
-        None
-    };
+        startup.pipe = Some(take_startup_pipe().context("open daemon startup pipe")?);
+        if initial.get(1).is_some_and(|arg| arg == server::RESTORE_ARG) {
+            anyhow::ensure!(initial.len() >= 3, "missing session handoff path");
+            initial.remove(1);
+            startup.restore = Some(initial.remove(1).into());
+        }
+    }
     let result = run_args(initial, &mut startup);
     if let Err(error) = &result
-        && let Some(mut startup) = startup
+        && let Some(mut startup) = startup.pipe
     {
         let _ = framing::write(
             &mut startup,

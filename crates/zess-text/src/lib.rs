@@ -46,6 +46,7 @@ pub use jump::TrackedJump;
 pub use source::{SourceCopyCommand, SourceLine};
 pub use wrap::wrap_indicator_width;
 pub use zess_protocol::editor_events::Cursor;
+use zess_protocol::restart::{DraftSource, RestartDraft};
 
 mod document;
 pub use document::{DocumentStep, ProjectRevision};
@@ -1017,6 +1018,49 @@ impl TextBuffer {
             ),
             Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
         }
+    }
+
+    pub fn restart_draft(&self) -> RestartDraft {
+        let source = match (&self.path, &self.saved_file) {
+            (Some(path), Some(file)) => DraftSource::Saved {
+                path: path.clone(),
+                target: file.target.clone(),
+                contents: file.contents.to_string(),
+            },
+            (Some(path), None) => DraftSource::New(path.clone()),
+            (None, _) => DraftSource::Scratch,
+        };
+        RestartDraft {
+            text: self.text(),
+            source,
+        }
+    }
+
+    pub fn from_restart_draft(
+        draft: RestartDraft,
+        filesystem: Arc<dyn FileSystem>,
+        syntax_provider: Arc<dyn SyntaxProvider>,
+    ) -> Self {
+        let mut buffer = Self::with_capabilities(&draft.text, filesystem, syntax_provider);
+        buffer.saved_revision = usize::MAX;
+        let path = match draft.source {
+            DraftSource::Scratch => return buffer,
+            DraftSource::New(path) => path,
+            DraftSource::Saved {
+                path,
+                target,
+                contents,
+            } => {
+                buffer.saved_file = Some(SavedFile {
+                    target,
+                    contents: Rope::from_str(&contents),
+                });
+                path
+            }
+        };
+        buffer.language = buffer.detect_language(&path);
+        buffer.path = Some(path);
+        buffer
     }
 
     pub fn save(&mut self, path: Option<&Path>) -> Result<()> {

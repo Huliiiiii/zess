@@ -34,6 +34,14 @@ impl Terminals {
         self.clients.get_mut(client)
     }
 
+    pub(super) fn restart_owner(&self) -> Option<&str> {
+        self.last_workspace_client.as_deref()
+    }
+
+    pub(super) fn view(&self, client: &str) -> Option<&WorkspaceView> {
+        self.clients.get(client)?.workspace_view.as_ref()
+    }
+
     pub(super) fn has_page_editor(&self, client: &str) -> bool {
         self.clients[client]
             .workspace_view
@@ -83,7 +91,9 @@ impl Terminals {
             } else {
                 previous
             };
-            owner.and_then(|owner| self.inherit_workspace_view(&owner))
+            owner
+                .and_then(|owner| self.inherit_workspace_view(&owner))
+                .or_else(|| session.restored_view.take())
         };
         Some(self.clients.entry(client.to_owned()).or_insert_with(|| {
             let restore_buffer = workspace_view

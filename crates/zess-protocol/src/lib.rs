@@ -14,15 +14,17 @@ pub mod workspace_view;
 pub mod resource;
 
 mod connection_error;
+pub mod restart;
 
 #[cfg(test)]
 mod tests;
 
 pub use connection_error::{ConnectionError, Retriable};
+pub use restart::RestartWorkspace;
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 42;
+pub const PROTOCOL_VERSION: u32 = 43;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -997,6 +999,15 @@ pub enum ClientMessage {
     Stop {
         force: bool,
     },
+    PrepareRestart {
+        protocol_version: u32,
+        program: PathBuf,
+        expected_session: SessionId,
+        expected_instance: ServerInstanceId,
+        force: bool,
+        allow_attached: bool,
+        config: Option<PathBuf>,
+    },
     /// Management request accepted before Hello when Status advertises support.
     /// Keep the wire format independent of the terminal protocol version.
     StopForReplacement {
@@ -1073,11 +1084,7 @@ pub enum ClientMessage {
 #[serde(rename_all = "snake_case")]
 pub enum RestartPlan {
     Client,
-    Session {
-        workspace: PathBuf,
-        name: Option<String>,
-        config: Option<PathBuf>,
-    },
+    Session { session_id: SessionId },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1123,6 +1130,11 @@ pub enum ServerMessage {
         /// Advertises the `StopForReplacement` request and its current response contract.
         #[serde(default)]
         stop_for_replacement: bool,
+        #[serde(default)]
+        prepare_restart: bool,
+    },
+    RestartPrepared {
+        session_id: SessionId,
     },
     Attached {
         server_instance: ServerInstanceId,

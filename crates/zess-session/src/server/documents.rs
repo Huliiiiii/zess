@@ -218,9 +218,13 @@ pub(super) struct DocumentOperations {
 }
 
 impl DocumentOperations {
-    pub(super) fn blocks_restart(&self, client: &str, target: zess_plugin::RestartTarget) -> bool {
+    pub(super) fn blocks_restart(
+        &self,
+        client: Option<&str>,
+        target: zess_plugin::RestartTarget,
+    ) -> bool {
         self.clients.iter().any(|(owner, receipts)| {
-            (owner == client || target == zess_plugin::RestartTarget::Session)
+            (Some(owner.as_str()) == client || target == zess_plugin::RestartTarget::Session)
                 && receipts
                     .values()
                     .any(|receipt| matches!(receipt.outcome, Receipt::Staging { .. }))

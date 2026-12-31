@@ -20,8 +20,7 @@ use crate::{
 mod tests;
 
 pub(super) const COMMAND: &str = "--resume-terminal";
-pub(super) const SESSION_STOPPED: &str =
-    "The previous session stopped, but Zess could not start its replacement";
+pub(super) const SESSION_STOPPED: &str = "Could not connect to the restored session";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum ReturnTo {
@@ -79,11 +78,10 @@ impl Route {
                         program.display(),
                         request.session.0
                     ),
-                    RestartPlan::Session { workspace, .. } => format!(
-                        "Session {} at {location} stopped. Could not start {} for {}",
-                        request.session.0,
+                    RestartPlan::Session { session_id } => format!(
+                        "Could not start {} to connect to restored session {} at {location}",
                         program.display(),
-                        workspace.display()
+                        session_id.0,
                     ),
                 }
             };
@@ -103,6 +101,20 @@ struct Request {
     client_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TerminalPlan {
+    Current(RestartPlan),
+    Legacy { session: LegacySession },
+}
+
+#[derive(Deserialize)]
+struct LegacySession {
+    workspace: PathBuf,
+    name: Option<String>,
+    config: Option<PathBuf>,
+}
+
 pub(super) fn resume(encoded: &str, plan: &str) -> Result<()> {
     let Request {
         entry,
@@ -110,13 +122,13 @@ pub(super) fn resume(encoded: &str, plan: &str) -> Result<()> {
         session,
         client_id,
     } = serde_json::from_str(encoded).context("read terminal restart request")?;
-    let plan = serde_json::from_str(plan).context("read session restart plan")?;
+    let plan: TerminalPlan = serde_json::from_str(plan).context("read session restart plan")?;
     if let Some(config) = &entry.config {
         zess_text::HelixSyntaxProvider::initialize_shared(config)?;
     }
     let manager = SessionManager::native();
     let launcher = Launcher::local(manager.clone(), entry);
-    let resume_client = matches!(plan, RestartPlan::Client);
+    let resume_client = matches!(plan, TerminalPlan::Current(RestartPlan::Client));
     let factory = restart_factory(route, &session, plan, manager, &launcher);
     let result = if resume_client {
         factory
@@ -134,8 +146,8 @@ pub(super) fn resume(encoded: &str, plan: &str) -> Result<()> {
 
 fn restart_factory(
     route: Route,
-    session: &SessionId,
-    plan: RestartPlan,
+    original: &SessionId,
+    plan: TerminalPlan,
     manager: SessionManager,
     launcher: &Launcher,
 ) -> Result<Box<dyn ConnectionFactory>> {
@@ -143,19 +155,22 @@ fn restart_factory(
         Route::Local { endpoint } => {
             let endpoint = SocketPath::from(endpoint);
             let target = match plan {
-                RestartPlan::Client => LocalSessionTarget::Resume {
+                TerminalPlan::Current(RestartPlan::Client) => LocalSessionTarget::Resume {
                     endpoint,
-                    id: session.clone(),
+                    id: original.clone(),
                 },
-                RestartPlan::Session {
-                    workspace,
-                    name,
-                    config,
-                } => LocalSessionTarget::Create {
+                TerminalPlan::Current(RestartPlan::Session { session_id }) => {
+                    manager.wait_for_replacement(&endpoint, &session_id)?;
+                    LocalSessionTarget::Resume {
+                        endpoint,
+                        id: session_id,
+                    }
+                }
+                TerminalPlan::Legacy { session } => LocalSessionTarget::Create {
                     endpoint,
-                    workspace,
-                    name,
-                    config,
+                    workspace: session.workspace,
+                    name: session.name,
+                    config: session.config,
                 },
             };
             Ok(Box::new(SessionConnectionFactory {
@@ -166,18 +181,21 @@ fn restart_factory(
         }
         Route::Remote { route, config } => {
             let selection = match plan {
-                RestartPlan::Client => RemoteSelection::Resume {
-                    id: session.clone(),
+                TerminalPlan::Current(RestartPlan::Client) => RemoteSelection::Resume {
+                    id: original.clone(),
                     config,
                 },
-                RestartPlan::Session {
-                    workspace,
-                    name,
-                    config,
-                } => RemoteSelection::Recreate {
-                    workspace: crate::remote::path_string(&workspace)?,
-                    name,
-                    config: config
+                TerminalPlan::Current(RestartPlan::Session { session_id }) => {
+                    RemoteSelection::Resume {
+                        id: session_id,
+                        config,
+                    }
+                }
+                TerminalPlan::Legacy { session } => RemoteSelection::Recreate {
+                    workspace: crate::remote::path_string(&session.workspace)?,
+                    name: session.name,
+                    config: session
+                        .config
                         .as_deref()
                         .map(crate::remote::path_string)
                         .transpose()?,

@@ -725,7 +725,9 @@ impl SessionMenu for SessionList {
                     (
                         SessionChange::Restart,
                         "Restart selected session?",
-                        Some("Restart resets buffers, layout and undo history.".into()),
+                        Some(
+                            "Restart restores documents and layout when supported; undo history is lost.".into(),
+                        ),
                     )
                 };
                 self.state = State::Confirm(Operation::Change {

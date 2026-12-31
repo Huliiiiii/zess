@@ -27,6 +27,7 @@ fn reply_to_status(listener: &Listener) -> Result<()> {
             modified: false,
             pending: false,
             stop_for_replacement: false,
+            prepare_restart: false,
         },
     )?;
     Ok(())

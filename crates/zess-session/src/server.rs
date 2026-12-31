@@ -1,10 +1,11 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::{ErrorKind, Read, Write},
+    path::Path,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use zess_ipc::{Interest, Listener, LocalIpc, ReadEvents, Readiness, SocketPath, Stream, framing};
 use zess_platform::{NativePlatform, Platform};
 use zess_plugin::RestartTarget;
@@ -456,7 +457,34 @@ fn has_attached_connection(earlier: &[Connection], later: &[Connection]) -> bool
         .any(|connection| connection.role.attached())
 }
 
-struct SessionServer {
+type StartupNotification<'a> = &'a mut dyn FnMut(ServerMessage) -> Result<()>;
+pub struct RestartSpec<'a> {
+    pub handoff: &'a Path,
+    pub workspace: &'a Path,
+    pub config: Option<&'a Path>,
+    pub name: Option<&'a str>,
+    pub endpoint: &'a SocketPath,
+    pub protocol_version: u32,
+    pub program: Option<&'a Path>,
+}
+
+type RestartSession = fn(RestartSpec<'_>) -> Result<SessionId>;
+
+#[derive(Default)]
+pub struct ServerCallbacks<'a> {
+    pub on_prepared: Option<StartupNotification<'a>>,
+    pub on_ready: Option<StartupNotification<'a>>,
+    pub restart: Option<RestartSession>,
+}
+
+pub fn restore_restart(session: &mut Session, file: &std::fs::File) -> Result<()> {
+    let workspace = serde_json::from_reader(std::io::BufReader::new(file))
+        .context("decode restart workspace")?;
+    session.restored_view = session.restore_workspace(workspace)?;
+    Ok(())
+}
+
+struct SessionServer<'a> {
     terminals: Terminals,
     document_operations: documents::DocumentOperations,
     operations: OperationTable,
@@ -466,15 +494,16 @@ struct SessionServer {
     state: ServerState,
     pending: Option<PendingSession>,
     readiness: Readiness,
-    listener: Listener,
+    socket: &'a SocketPath,
+    restart_session: Option<RestartSession>,
     session: Session,
 }
 
-impl SessionServer {
+impl<'a> SessionServer<'a> {
     fn new(
         mut session: Session,
-        listener: Listener,
-        readiness: Readiness,
+        socket: &'a SocketPath,
+        restart_session: Option<RestartSession>,
         platform: &dyn Platform,
         lifetime: SessionLifetime,
     ) -> Result<Self> {
@@ -513,8 +542,9 @@ impl SessionServer {
             process_id,
             state: ServerState::Running,
             pending,
-            readiness,
-            listener,
+            readiness: Readiness::default(),
+            socket,
+            restart_session,
             session,
         })
     }
@@ -529,13 +559,14 @@ impl SessionServer {
             pid: self.process_id,
             workspace: self.session.workspace().to_string_lossy().into_owned(),
             attached,
-            modified: self.session.modified(),
+            modified: self.session.modified() || self.terminals.draft_owners().next().is_some(),
             pending: self.pending.is_some(),
             stop_for_replacement: true,
+            prepare_restart: self.restart_session.is_some(),
         }
     }
 
-    fn run(&mut self) -> Result<()> {
+    fn run(&mut self, listener: &Listener) -> Result<()> {
         let mut connections = Vec::<Connection>::new();
         loop {
             match self.state {
@@ -560,9 +591,9 @@ impl SessionServer {
             let mut wait_for_connection = connections.is_empty();
             loop {
                 let accepted = if std::mem::take(&mut wait_for_connection) {
-                    self.listener.accept_timeout(SESSION_POLL_INTERVAL)
+                    listener.accept_timeout(SESSION_POLL_INTERVAL)
                 } else {
-                    self.listener.accept()
+                    listener.accept()
                 };
                 match accepted {
                     Ok(stream) => connections.push(Connection::new(stream, &self.readiness)?),
@@ -628,7 +659,7 @@ impl SessionServer {
                     .poll_stages(&mut self.session, &mut connections)?;
             }
             if !connections.is_empty() {
-                wait_for_io(&self.readiness, Some(&self.listener), &connections)?;
+                wait_for_io(&self.readiness, Some(listener), &connections)?;
             }
         }
         Ok(())
@@ -760,6 +791,7 @@ impl SessionServer {
                     | ClientMessage::Status
                     | ClientMessage::ClaimPendingSession { .. }
                     | ClientMessage::StopForReplacement { .. }
+                    | ClientMessage::PrepareRestart { .. }
             )
         {
             connection.reject("session requests require Hello with a matching protocol version")?;
@@ -879,7 +911,7 @@ impl SessionServer {
             Ok(plan) => plan,
             Err(reason) => {
                 connection.send(&ServerMessage::RestartDenied {
-                    reason: reason.into(),
+                    reason: format!("{reason:#}"),
                 })?;
                 return Ok(MessageOutcome::Handled);
             }
@@ -910,45 +942,124 @@ impl SessionServer {
         target: RestartTarget,
         expected_session: &SessionId,
         expected_instance: &ServerInstanceId,
-    ) -> Result<RestartPlan, &'static str> {
-        if expected_session != &self.published.session_id
-            || expected_instance != &self.published.server_instance
-        {
-            return Err("Cannot restart because the session or server instance changed");
-        }
-        if target == RestartTarget::Session && another_attached {
-            return Err("Detach the other terminals before restarting the session");
-        }
-        if self.operations.blocks_restart(client, target) {
-            return Err("Wait for command results to be confirmed before restarting");
-        }
-        if self.document_operations.blocks_restart(client, target) {
-            return Err("Wait for Git staging to finish before restarting");
-        }
+    ) -> Result<RestartPlan> {
+        ensure!(
+            expected_session == &self.published.session_id
+                && expected_instance == &self.published.server_instance,
+            "Cannot restart because the session or server instance changed"
+        );
+        ensure!(
+            target == RestartTarget::Client || !another_attached,
+            "Detach the other terminals before restarting the session"
+        );
         if target == RestartTarget::Client {
+            self.check_restart_operations(Some(client), target)?;
             return Ok(RestartPlan::Client);
         }
-        if self.session.modified() {
-            return Err("Save or discard unsaved changes before restarting the session");
-        }
-        if self.terminals.draft_owners().any(|owner| owner != client) {
-            return Err("Another terminal has an unsaved input draft in this session");
-        }
-        if self.terminals.draft_owners().any(|owner| owner == client) {
-            return Err("Finish or cancel the input draft before restarting the session");
-        }
-        let workspace = self.session.workspace();
-        let config = self.session.config_path();
-        if workspace.to_str().is_none() || config.is_some_and(|path| path.to_str().is_none()) {
-            return Err(
-                "Cannot restart because the workspace or configuration path is not valid UTF-8",
+        let session_id = self.prepare_restart(
+            Some(client),
+            false,
+            self.session.config_path(),
+            self.version.protocol_version,
+            None,
+        )?;
+        Ok(RestartPlan::Session { session_id })
+    }
+
+    fn check_restart_operations(&self, client: Option<&str>, target: RestartTarget) -> Result<()> {
+        ensure!(
+            !self.operations.blocks_restart(client, target),
+            "Wait for command results to be confirmed before restarting"
+        );
+        ensure!(
+            !self.document_operations.blocks_restart(client, target),
+            "Wait for Git staging to finish before restarting"
+        );
+        Ok(())
+    }
+
+    fn prepare_restart(
+        &self,
+        owner: Option<&str>,
+        force: bool,
+        config: Option<&Path>,
+        protocol_version: u32,
+        program: Option<&Path>,
+    ) -> Result<SessionId> {
+        let launch = self
+            .restart_session
+            .context("This server cannot launch its replacement")?;
+        if !force {
+            self.check_restart_operations(owner, RestartTarget::Session)?;
+            ensure!(
+                protocol_version == self.version.protocol_version || !self.session.modified(),
+                "Save unsaved changes before restarting with a different protocol"
             );
+            if let Some(draft) = self.terminals.draft_owners().next() {
+                if Some(draft) == owner {
+                    bail!("Finish or cancel the input draft before restarting the session");
+                }
+                bail!("Another terminal has an unsaved input draft in this session");
+            }
         }
-        Ok(RestartPlan::Session {
-            workspace: workspace.to_owned(),
-            name: self.session.name().map(str::to_owned),
-            config: config.map(std::path::Path::to_owned),
+        let view = owner
+            .and_then(|client| self.terminals.view(client))
+            .or(self.session.restored_view.as_ref());
+        let workspace = self.session.restart_workspace(view, force)?;
+        let log_path = self.socket.log_path();
+        let directory = log_path
+            .parent()
+            .context("missing session runtime directory")?;
+        let handoff = tempfile::Builder::new()
+            .prefix("zess-restart-")
+            .tempfile_in(directory)
+            .context("create restart workspace")?;
+        let mut output = std::io::BufWriter::new(handoff.as_file());
+        serde_json::to_writer(&mut output, &workspace).context("encode restart workspace")?;
+        output.flush().context("write restart workspace")?;
+        launch(RestartSpec {
+            handoff: handoff.path(),
+            workspace: self.session.workspace(),
+            config,
+            name: self.session.name(),
+            endpoint: self.socket,
+            protocol_version,
+            program,
         })
+    }
+
+    fn management_restart(
+        &mut self,
+        attached: Option<&str>,
+        force: bool,
+        allow_attached: bool,
+        config: Option<&Path>,
+        protocol_version: u32,
+        program: &Path,
+    ) -> Result<SessionId> {
+        ensure!(
+            force || allow_attached || attached.is_none(),
+            "session has attached terminals"
+        );
+        ensure!(
+            force || attached.is_none() || !self.session.modified(),
+            "Use :restart-session in the attached terminal or detach before restarting with unsaved changes"
+        );
+        ensure!(
+            program.is_absolute(),
+            "the replacement program path must be absolute"
+        );
+        let owner = attached.or_else(|| self.terminals.restart_owner());
+        if let Some(client) = owner {
+            self.session.select_client(client, None);
+        }
+        self.prepare_restart(
+            owner,
+            force,
+            config.or_else(|| self.session.config_path()),
+            protocol_version,
+            Some(program),
+        )
     }
 
     fn handle_initial_message(
@@ -988,6 +1099,44 @@ impl SessionServer {
                 pending.claimed = true;
                 connection.claimed_pending_session = true;
                 connection.send(&self.status(has_attached_connection(earlier, later)))?;
+            }
+            ClientMessage::PrepareRestart {
+                protocol_version,
+                program,
+                expected_session,
+                expected_instance,
+                force,
+                allow_attached,
+                config,
+            } => {
+                if expected_session != &self.published.session_id
+                    || expected_instance != &self.published.server_instance
+                {
+                    connection.reject("session identity changed before restart")?;
+                    return Ok(MessageOutcome::EndBatch);
+                }
+                let attached = earlier
+                    .iter()
+                    .chain(later)
+                    .rev()
+                    .find(|connection| connection.role.attached())
+                    .and_then(|connection| connection.role.client())
+                    .map(String::as_str);
+                match self.management_restart(
+                    attached,
+                    *force,
+                    *allow_attached,
+                    config.as_deref(),
+                    *protocol_version,
+                    program,
+                ) {
+                    Ok(session_id) => {
+                        self.start_draining();
+                        connection.send(&ServerMessage::RestartPrepared { session_id })?;
+                    }
+                    Err(error) => connection.reject(&format!("{error:#}"))?,
+                }
+                return Ok(MessageOutcome::EndBatch);
             }
             ClientMessage::StopForReplacement {
                 expected_session,
@@ -1053,7 +1202,7 @@ impl SessionServer {
             ClientMessage::Stop { force } => {
                 if !*force && self.session.modified() {
                     connection.reject(
-                        "unsaved changes; save or publish them first or use --force to discard them",
+                        "unsaved buffers; save them first or use --force to discard them",
                     )?;
                 } else {
                     self.start_draining();
@@ -1437,14 +1586,37 @@ pub fn serve_with_platform_on_ready(
     lifetime: SessionLifetime,
     on_ready: Option<&mut dyn FnMut(ServerMessage) -> Result<()>>,
 ) -> Result<()> {
+    serve_with_restart(
+        ipc,
+        socket,
+        session,
+        platform,
+        lifetime,
+        ServerCallbacks {
+            on_ready,
+            ..ServerCallbacks::default()
+        },
+    )
+}
+
+pub fn serve_with_restart(
+    ipc: &dyn LocalIpc,
+    socket: &SocketPath,
+    session: Session,
+    platform: &dyn Platform,
+    lifetime: SessionLifetime,
+    callbacks: ServerCallbacks<'_>,
+) -> Result<()> {
+    let mut server = SessionServer::new(session, socket, callbacks.restart, platform, lifetime)?;
+    if let Some(on_prepared) = callbacks.on_prepared {
+        on_prepared(server.status(false))?;
+    }
     let listener = ipc.bind(socket)?;
     listener.set_nonblocking(true)?;
-    let readiness = Readiness::default();
-    let mut server = SessionServer::new(session, listener, readiness, platform, lifetime)?;
-    if let Some(on_ready) = on_ready {
+    if let Some(on_ready) = callbacks.on_ready {
         on_ready(server.status(false))?;
     }
-    server.run()
+    server.run(&listener)
 }
 
 /// Serves with caller-supplied IPC, host identity facts, and initial session lifetime.

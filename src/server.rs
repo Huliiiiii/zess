@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     fmt,
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -26,6 +27,7 @@ mod replacement;
 mod tests;
 
 pub(crate) const STARTUP_NOTIFY_ARG: &str = "--startup-notify";
+pub(crate) const RESTORE_ARG: &str = "--restore-session";
 
 pub(crate) type DaemonStartup = Result<ServerMessage, ErrorReport>;
 
@@ -42,6 +44,7 @@ impl fmt::Display for IncompleteManagementResponse {
 struct SessionManagement {
     pending: bool,
     stop_for_replacement: bool,
+    prepare_restart: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -313,6 +316,7 @@ impl SessionManager {
                 modified,
                 pending,
                 stop_for_replacement,
+                prepare_restart,
                 ..
             } => Ok(SessionInfo {
                 version,
@@ -331,6 +335,7 @@ impl SessionManager {
                 management: SessionManagement {
                     pending,
                     stop_for_replacement,
+                    prepare_restart,
                 },
             }),
             ServerMessage::Rejected { reason } => bail!("{reason}"),
@@ -593,14 +598,30 @@ impl SessionManager {
         self.ipc
             .prepare(endpoint)
             .map_err(ConnectionError::retryable)?;
-        let mut args = vec![
-            "server".into(),
-            STARTUP_NOTIFY_ARG.into(),
+        let mut args = Self::daemon_args(&workspace, endpoint, config, name, lifetime, None);
+        args.push("--".into());
+        args.extend(files.iter().map(|path| path.as_os_str().to_owned()));
+        self.spawn_daemon(endpoint, args, None)
+    }
+
+    fn daemon_args(
+        workspace: &Path,
+        endpoint: &SocketPath,
+        config: Option<&Path>,
+        name: Option<&str>,
+        lifetime: SessionLifetime,
+        handoff: Option<&Path>,
+    ) -> Vec<OsString> {
+        let mut args = vec!["server".into(), STARTUP_NOTIFY_ARG.into()];
+        if let Some(path) = handoff {
+            args.extend([RESTORE_ARG.into(), path.as_os_str().to_owned()]);
+        }
+        args.extend([
             "--workspace".into(),
             workspace.as_os_str().to_owned(),
             "--socket".into(),
             endpoint.as_path().as_os_str().to_owned(),
-        ];
+        ]);
         if let Some(config) = config {
             args.extend(["--config".into(), config.as_os_str().to_owned()]);
         }
@@ -610,13 +631,24 @@ impl SessionManager {
         if matches!(lifetime, SessionLifetime::Pending) {
             args.push("--pending-attach".into());
         }
-        args.push("--".into());
-        args.extend(files.iter().map(|path| path.as_os_str().to_owned()));
-        let specification = DaemonSpec {
-            program: self
+        args
+    }
+
+    fn spawn_daemon(
+        &self,
+        endpoint: &SocketPath,
+        args: Vec<OsString>,
+        program: Option<&Path>,
+    ) -> Result<DaemonHandle, ConnectionError> {
+        let program = match program {
+            Some(path) => path.to_owned(),
+            None => self
                 .host
                 .installed_executable()
                 .map_err(ConnectionError::retryable)?,
+        };
+        let specification = DaemonSpec {
+            program,
             args,
             cwd: Some(
                 self.host
@@ -1045,6 +1077,97 @@ impl SessionManager {
         self.stop_on(endpoint, stream, process.as_ref(), &info, force)
     }
 
+    pub(crate) fn prepare_replacement(spec: zess_session::RestartSpec<'_>) -> Result<SessionId> {
+        let manager = Self::native();
+        let args = Self::daemon_args(
+            spec.workspace,
+            spec.endpoint,
+            spec.config,
+            spec.name,
+            SessionLifetime::Retained,
+            Some(spec.handoff),
+        );
+        let server = manager
+            .spawn_daemon(spec.endpoint, args, spec.program)
+            .map_err(ConnectionError::into_cause)?;
+        manager
+            .finish_start(spec.workspace, spec.endpoint, server, |info| {
+                if info.version.protocol_version != spec.protocol_version {
+                    return Err(ConnectionError::non_retryable(anyhow!(
+                        "replacement uses protocol {}, expected {}",
+                        info.version.protocol_version,
+                        spec.protocol_version
+                    )));
+                }
+                Ok(info.session_id)
+            })
+            .map_err(ConnectionError::into_cause)
+    }
+
+    pub(crate) fn wait_for_replacement(
+        &self,
+        endpoint: &SocketPath,
+        session_id: &SessionId,
+    ) -> Result<SessionInfo> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(info) = self.inspect_existing(endpoint)? {
+                ensure!(
+                    info.session_id == *session_id,
+                    "session changed during restart at {}",
+                    endpoint.display()
+                );
+                return Self::require_published(endpoint, info);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for the restored session at {}",
+                endpoint.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn restart_with_restore(
+        &self,
+        endpoint: &SocketPath,
+        process: &dyn ProcessStop,
+        info: &SessionInfo,
+        config: Option<&Path>,
+        force: bool,
+    ) -> Result<SessionInfo> {
+        let mut stream = self.reconnect_peer(endpoint, process, "restart")?;
+        let program = self.host.installed_executable()?;
+        self.send_request(
+            &mut stream,
+            &ClientMessage::PrepareRestart {
+                protocol_version: zess_protocol::PROTOCOL_VERSION,
+                program,
+                expected_session: info.session_id.clone(),
+                expected_instance: info.server_instance.clone(),
+                allow_attached: info.version.protocol_version == zess_protocol::PROTOCOL_VERSION,
+                force,
+                config: config
+                    .map(|path| self.host.absolute_path(path))
+                    .transpose()?,
+            },
+        )?;
+        let reply = self.read_response(
+            &mut stream,
+            &mut framing::Decoder::default(),
+            Instant::now() + Duration::from_secs(30),
+            MAX_INPUT_BYTES,
+        )?;
+        let session_id = match reply {
+            ServerMessage::RestartPrepared { session_id } => session_id,
+            ServerMessage::Rejected { reason } => bail!("{reason}"),
+            _ => bail!("unexpected restart response from {}", endpoint.display()),
+        };
+        drop(stream);
+        self.wait_for_stop(process)?;
+        self.wait_for_replacement(endpoint, &session_id)
+    }
+
     pub fn restart(
         &self,
         endpoint: &SocketPath,
@@ -1093,6 +1216,14 @@ impl SessionManager {
                 workspace.display()
             );
         }
+        if let Some(info) = &info
+            && info.management.prepare_restart
+        {
+            return self.restart_with_restore(endpoint, process.as_ref(), info, config, force);
+        }
+        eprintln!(
+            "The previous session could not provide a restoration snapshot; open buffers and layout will be reset."
+        );
         let stream = self.reconnect_peer(endpoint, process.as_ref(), "restart")?;
         if let Some(info) = &info {
             self.stop_on(endpoint, stream, process.as_ref(), info, force)?;

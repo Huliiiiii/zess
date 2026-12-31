@@ -59,9 +59,13 @@ pub(super) struct OperationTable {
 }
 
 impl OperationTable {
-    pub(super) fn blocks_restart(&self, client: &str, target: zess_plugin::RestartTarget) -> bool {
+    pub(super) fn blocks_restart(
+        &self,
+        client: Option<&str>,
+        target: zess_plugin::RestartTarget,
+    ) -> bool {
         self.clients.iter().any(|(owner, operations)| {
-            if owner == client {
+            if Some(owner.as_str()) == client {
                 !operations.unacknowledged.is_empty()
             } else {
                 target == zess_plugin::RestartTarget::Session

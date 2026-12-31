@@ -509,6 +509,45 @@ fn reload_reports_page_initialization_failure_after_installing_the_configuration
 }
 
 #[test]
+fn a_fresh_page_restores_an_unfiltered_selection_when_the_item_still_exists() {
+    let root = Fixture::new();
+    let config = root.write(
+        "init.w",
+        r#"
+require "zess/buffer"
+register-buffer "jump"
+  lambda : input
+    buffer-result null null null
+      buffer-output
+        buffer-display "Jump" ""
+          list
+            display-row "first" "First" "" 0
+            display-row "second" "Second" "" 0
+          . #f ""
+        if (equal? (input-event input) "init")
+          item-selection "first" (list "first") "first"
+          . #f
+        . '()
+"#,
+    );
+    let mut session = Session::new(root.0.clone(), &[], Some(config)).unwrap();
+    let mut input = page_input();
+    input.selection = ItemSelection {
+        primary: Some("second".into()),
+        selected: vec!["second".into()],
+        anchor: Some("second".into()),
+    };
+    let updates = subscribe(&mut session, 1, 1, "jump", input.clone());
+    assert_eq!(
+        updates
+            .iter()
+            .rev()
+            .find_map(|update| update.output.selection.as_ref()),
+        Some(&input.selection)
+    );
+}
+
+#[test]
 fn reopening_a_retained_page_retries_initialization_after_a_failed_reload() {
     let root = Fixture::new();
     let source = r#"

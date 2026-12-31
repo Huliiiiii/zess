@@ -51,6 +51,8 @@ mod pages;
 mod preview;
 mod project_history;
 mod resources;
+#[path = "restart.rs"]
+mod restart;
 mod review;
 mod semantic;
 mod snapshot;
@@ -687,6 +689,7 @@ pub struct Session {
     project_history: project_history::ProjectHistory,
     file_watches: BTreeMap<BufferId, files::FileWatch>,
     result_documents: HashMap<BufferId, u64>,
+    pub(crate) restored_view: Option<zess_protocol::workspace_view::WorkspaceView>,
     workspace: PathBuf,
     name: Option<String>,
     config: Option<PathBuf>,
@@ -786,6 +789,7 @@ impl Session {
             project_history: project_history::ProjectHistory::default(),
             file_watches: BTreeMap::new(),
             result_documents: HashMap::new(),
+            restored_view: None,
             workspace,
             name: None,
             config,
@@ -987,6 +991,14 @@ impl Session {
     }
 
     pub fn modified(&self) -> bool {
+        self.has_non_document_changes()
+            || self
+                .buffers
+                .values()
+                .any(|buffer| matches!(buffer, Buffer::Text(text) if text.modified()))
+    }
+
+    fn has_non_document_changes(&self) -> bool {
         !self.deferred_page_editors.is_empty()
             || self.client_state.has_review_drafts()
             || self.other_review_drafts()
@@ -995,15 +1007,10 @@ impl Session {
                 .parked_clients
                 .values()
                 .any(|client| client.resources.modified())
-            || self.buffers.values().any(|buffer| match buffer {
-                Buffer::Text(text) => text.modified(),
-                Buffer::Data { modified, .. } => *modified,
-                Buffer::Snapshot { .. }
-                | Buffer::PreviewText { .. }
-                | Buffer::PreviewDiff { .. }
-                | Buffer::PreviewRows { .. }
-                | Buffer::Items { .. } => false,
-            })
+            || self
+                .buffers
+                .values()
+                .any(|buffer| matches!(buffer, Buffer::Data { modified: true, .. }))
     }
 
     pub fn on_client_exit(&self) -> zess_plugin::OnClientExit {

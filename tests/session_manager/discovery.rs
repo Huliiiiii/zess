@@ -93,6 +93,7 @@ fn management_responses_can_arrive_across_poll_intervals() {
         modified: false,
         pending: false,
         stop_for_replacement: false,
+        prepare_restart: false,
     })
     .unwrap();
     let middle = response.len() / 2;

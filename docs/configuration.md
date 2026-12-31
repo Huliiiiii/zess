@@ -18,9 +18,9 @@ zess session stop --session SESSION_ID
 zess session restart --session SESSION_ID
 ```
 
-`restart` 和 `stop` 分别作用于仍在运行的会话；不要先 stop 再用同一 ID restart。restart 后会产生新的 Session ID，请重新 list 再选择会话。`session list` 显示会话 ID、进程、连接与修改状态及 workspace；`list`、`new` 和 `stop` 支持 `--json`。`new [NAME]` 创建独立会话；名称已存在或未命名的 workspace 会话已存在时会报错。同一 workspace 有多个会话时，启动编辑器会提示选择。stop 在有未保存内容时拒绝停止；`--force` 丢弃这些修改。restart 创建新的空会话，已保存文件保留，原会话的未保存内容、布局和撤销历史不会保留。远程会话也支持 `session restart --ssh HOST --session SESSION_ID`。Linux 上等待服务端进程退出依赖 Linux 5.3 或更新版本的 `pidfd_open` 支持。
+`restart` 和 `stop` 分别作用于仍在运行的会话；不要先 stop 再用同一 ID restart。restart 后会产生新的 Session ID，请重新 list 再选择会话。`session list` 显示会话 ID、进程、连接与修改状态及 workspace；`list`、`new` 和 `stop` 支持 `--json`。`new [NAME]` 创建独立会话；名称已存在或未命名的 workspace 会话已存在时会报错。同一 workspace 有多个会话时，启动编辑器会提示选择。stop 在有未保存内容时拒绝停止。同协议服务的普通 restart 创建新会话，恢复普通文档（包括未保存的修改和无名草稿）、布局和位置，但不恢复撤销历史；未保存内容不会因此写入文件。当前终端有未保存文档时，可在编辑器中执行 `:restart-session`，但须先断开其他终端。外部 `session restart` 无法强制客户端同步，因此有未保存修改时须先断开所有终端。页面和评论草稿等不能恢复的修改会阻止普通重启；保存、发布或丢弃它们后才能继续。`--force` 会丢弃未保存内容。如果原服务不支持恢复或无法响应，新会话为空。远程会话也支持 `session restart --ssh HOST --session SESSION_ID`。Linux 上等待服务端进程退出依赖 Linux 5.3 或更新版本的 `pidfd_open` 支持。
 
-如果客户端和已有会话的编辑协议不同，只要服务端支持跨版本管理，本地和 SSH 都可以用 `session stop` 或 `session restart` 管理该会话。默认情况下，跨版本停止或重启要求所有终端都已断开，且会话没有未保存的修改。满足这两个条件时，打开工作区或选择该会话会自动重启并连接。新会话沿用原工作区和名称，使用新的 Session ID，不继承已打开的缓冲区、布局和撤销历史。
+如果客户端和已有会话的编辑协议不同，只要服务端支持跨版本管理，本地和 SSH 都可以用 `session stop` 或 `session restart` 管理该会话。默认情况下，跨版本停止或重启要求所有终端都已断开，且会话没有未保存的修改。满足这两个条件时，打开工作区或选择该会话会自动重启并连接。新会话沿用原工作区和名称，使用新的 Session ID。原服务支持恢复时，新会话重新打开已保存的文件并恢复布局和位置；旧服务不支持恢复时，新会话为空。撤销历史不会恢复。
 
 如果仍有终端连接或修改尚未保存，打开会话时按 `N` 可保留原会话。要另开一个会话，在本地工作区运行 `zess session new NAME`，或用 `zess ssh HOST --new NAME DIR` 创建并连接远端会话。只有确认可以断开所有终端并丢弃未保存的修改时，才按 `Y` 强制重启，或给 `stop`、`restart` 加上 `--force`。
 

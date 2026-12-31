@@ -29,7 +29,7 @@ fn restarting_replaces_the_daemon_and_preserves_the_workspace_endpoint() {
     assert_ne!(after.server_instance, before.server_instance);
     assert_eq!(after.workspace, before.workspace);
     assert_eq!(after.endpoint, before.endpoint);
-    assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 2);
+    assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 1);
 }
 
 #[test]

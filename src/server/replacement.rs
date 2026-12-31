@@ -424,57 +424,96 @@ impl SessionManager {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Replacement keeps the protected-session decision and instance checks in view through stop confirmation and startup of the next session."
-    )]
     pub(crate) fn connect_or_replace_selected(
         &self,
         target: &SessionTarget,
         config: Option<&Path>,
         confirm: impl FnOnce(&SessionInfo) -> Result<bool, ConnectionError>,
     ) -> Result<SelectedConnection, ConnectionError> {
-        let (stream, mut info, process) = self.connect_selected(target)?;
+        let (stream, info, process) = self.connect_selected(target)?;
         let local = VersionInfo::new(self.build_id().map_err(ConnectionError::retryable)?);
+        let selected = SelectedConnection {
+            stream,
+            info,
+            process,
+            replaced_protocol: None,
+        };
+        let info = &selected.info;
         let Err(mismatch) = local.check_compatible(&info.version) else {
-            return Ok(SelectedConnection {
-                stream,
-                info,
-                process,
-                replaced_protocol: None,
-            });
+            return Ok(selected);
         };
         let protocol = info.version.protocol_version;
-        let label = info.name.as_deref().unwrap_or(&info.id).to_owned();
-        let Some(method) = ReplacementMethod::for_session(&info, local.build_id) else {
-            return Err(ConnectionError::from(mismatch).context(format!(
-                "Cannot automatically replace session {label}. Use a matching client to attach or stop it on the server host"
-            )));
+        let replacement = if info.management.prepare_restart {
+            drop(selected.stream);
+            let force = info.attached || info.modified;
+            if force && !confirm(info)? {
+                let label = info.name.as_deref().unwrap_or(&info.id);
+                return Err(ConnectionError::non_retryable(anyhow!(
+                    "Restart of session {label} cancelled"
+                )));
+            }
+            self.restart_with_restore(
+                target.endpoint(),
+                selected.process.as_ref(),
+                info,
+                config,
+                force,
+            )
+            .map_err(ConnectionError::non_retryable)?
+        } else {
+            let Some(method) = ReplacementMethod::for_session(info, local.build_id) else {
+                let label = info.name.as_deref().unwrap_or(&info.id);
+                return Err(ConnectionError::from(mismatch).context(format!(
+                    "Cannot automatically replace session {label}. Use a matching client to attach or stop it on the server host"
+                )));
+            };
+            self.replace_without_restore(target.endpoint(), selected, &method, config, confirm)?
         };
+        let (stream, info, process) =
+            self.connect_selected(&SessionTarget::instance(replacement))?;
+        self.check_protocol(&info.version)?;
+        Ok(SelectedConnection {
+            stream,
+            info,
+            process,
+            replaced_protocol: Some(protocol),
+        })
+    }
+
+    fn replace_without_restore(
+        &self,
+        endpoint: &SocketPath,
+        selected: SelectedConnection,
+        method: &ReplacementMethod,
+        config: Option<&Path>,
+        confirm: impl FnOnce(&SessionInfo) -> Result<bool, ConnectionError>,
+    ) -> Result<SessionInfo, ConnectionError> {
+        let SelectedConnection {
+            stream,
+            mut info,
+            process,
+            ..
+        } = selected;
+        let process = process.as_ref();
+        let protocol = info.version.protocol_version;
+        let label = info.name.as_deref().unwrap_or(&info.id).to_owned();
         let workspace = self
             .filesystem
             .canonicalize(Path::new(&info.workspace))
             .context("open server workspace")
             .map_err(ConnectionError::non_retryable)?;
-        let endpoint = target.endpoint();
         let protected = info.attached || info.modified;
         let automatic = if protected {
             drop(stream);
             Ok(false)
         } else {
-            match &method {
+            match method {
                 ReplacementMethod::Managed => self
                     .stop_for_replacement(stream, &info, false)
                     .map(|()| true),
                 ReplacementMethod::Legacy { exit, version } => match exit {
                     LegacyExit::ExclusiveAttach => self
-                        .stop_exclusive_legacy_session(
-                            endpoint,
-                            stream,
-                            &info,
-                            process.as_ref(),
-                            version,
-                        )
+                        .stop_exclusive_legacy_session(endpoint, stream, &info, process, version)
                         .map(|()| true),
                     LegacyExit::ClientExit => self
                         .quit_legacy_session(stream, &info, version)
@@ -491,8 +530,7 @@ impl SessionManager {
             if !protected {
                 // The attempt may have overlapped another attachment or edit.
                 let current = (|| -> Result<SessionInfo> {
-                    let status =
-                        self.reconnect_peer(endpoint, process.as_ref(), "inspect replacement")?;
+                    let status = self.reconnect_peer(endpoint, process, "inspect replacement")?;
                     let current = self.status_on(endpoint, status)?;
                     ensure!(
                         current.session_id == info.session_id
@@ -510,34 +548,23 @@ impl SessionManager {
                     "Restart of session {label} cancelled"
                 )));
             }
-            match &method {
+            match method {
                 ReplacementMethod::Managed => {
                     let stream = self
-                        .reconnect_peer(endpoint, process.as_ref(), "replace")
+                        .reconnect_peer(endpoint, process, "replace")
                         .map_err(replacement_error)?;
                     self.stop_for_replacement(stream, &info, true)
                         .map_err(replacement_error)?;
                 }
                 ReplacementMethod::Legacy { version, .. } => {
-                    self.force_stop_legacy_session(endpoint, &info, process.as_ref(), version)
+                    self.force_stop_legacy_session(endpoint, &info, process, version)
                         .map_err(replacement_error)?;
                 }
             }
         }
-        self.wait_for_stop(process.as_ref())
-            .map_err(replacement_error)?;
-        let replacement = self
-            .start_named(&workspace, endpoint, config, &[], info.name.as_deref())
+        self.wait_for_stop(process).map_err(replacement_error)?;
+        self.start_named(&workspace, endpoint, config, &[], info.name.as_deref())
             .with_context(|| format!("Session {label} stopped. Could not start its replacement"))
-            .map_err(ConnectionError::non_retryable)?;
-        let (stream, info, process) =
-            self.connect_selected(&SessionTarget::instance(replacement))?;
-        self.check_protocol(&info.version)?;
-        Ok(SelectedConnection {
-            stream,
-            info,
-            process,
-            replaced_protocol: Some(protocol),
-        })
+            .map_err(ConnectionError::non_retryable)
     }
 }

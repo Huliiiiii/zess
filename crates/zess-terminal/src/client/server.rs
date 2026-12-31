@@ -163,7 +163,9 @@ impl<C: Clipboard> ClientSession<C> {
                     connection.wait_for_server_exit()?;
                     return Ok(ControlFlow::Break(ClientExit::Quit));
                 }
-                ServerMessage::Status { .. } => anyhow::bail!("unexpected server status response"),
+                ServerMessage::Status { .. } | ServerMessage::RestartPrepared { .. } => {
+                    anyhow::bail!("unexpected server status response")
+                }
                 ServerMessage::PluginReady => anyhow::bail!("unexpected plugin response"),
             }
         }

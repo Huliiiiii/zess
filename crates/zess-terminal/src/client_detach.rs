@@ -176,7 +176,7 @@ impl ClientDetach {
                         frame,
                         editor.confirmation_keys(),
                         "Restart this session?",
-                        Some("Resets open documents, layout and undo history."),
+                        Some("Restores documents and layout; undo history is lost."),
                     )
                     .into(),
                 );
@@ -292,9 +292,13 @@ impl ClientDetach {
             active.send(&message)?;
             if let LeaveTarget::Restart(restart) = target {
                 // Reattaching can replay the request but cannot renew its deadline.
+                let timeout = match restart.target {
+                    RestartTarget::Client => EXIT_NOTICE_TIMEOUT,
+                    RestartTarget::Session => std::time::Duration::from_secs(30),
+                };
                 restart
                     .deadline
-                    .get_or_insert_with(|| Instant::now() + EXIT_NOTICE_TIMEOUT);
+                    .get_or_insert_with(|| Instant::now() + timeout);
             }
             if let Self::Waiting(target) = std::mem::replace(self, Self::Idle) {
                 *self = Self::Sent(target);

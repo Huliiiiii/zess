@@ -412,6 +412,92 @@ fn a_disconnected_proxy_releases_the_name_of_an_unconfirmed_session() -> Result<
 }
 
 #[test]
+fn the_remote_proxy_attaches_only_to_the_restored_session_id() -> Result<()> {
+    use zess_remote::ProxyHandshake;
+
+    let root = tempfile::tempdir()?;
+    let binary = Path::new(env!("CARGO_BIN_EXE_zess"));
+    let version = VersionInfo::new(match zess_build::BUILD_VERSION {
+        Some(version) => version.to_owned(),
+        None => zess_build::development_version(binary)?,
+    });
+    let install = tempfile::tempdir_in(binary.parent().unwrap())?;
+    let previous = install.path().join("previous");
+    std::fs::hard_link(binary, &previous)?;
+    let command = |program: &Path| {
+        let mut command = Command::new(program);
+        command
+            .current_dir(root.path())
+            .env("XDG_RUNTIME_DIR", root.path())
+            .env("XDG_CONFIG_HOME", root.path());
+        command
+    };
+    let created = command(&previous)
+        .args(["session", "new", "other", "--json"])
+        .output()?;
+    ensure!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let original: Value = serde_json::from_slice(&created.stdout)?;
+    let original_id = original["session_id"]
+        .as_str()
+        .context("created session ID")?;
+    std::fs::remove_file(previous)?;
+    let mut proxy = UnconfirmedProxy::open(
+        command(binary),
+        ProxyOperation::Restart {
+            session_id: Some(original_id.into()),
+            workspace: None,
+            config: None,
+            force: false,
+        },
+        &version,
+    )?;
+    ensure!(
+        matches!(proxy.handshake, ProxyHandshake::Ready { .. }),
+        "{:?}",
+        proxy.handshake
+    );
+    let response: Value = zess_remote::read_request(&mut proxy.output)?;
+    drop(proxy.input);
+    ensure!(proxy.process.wait()?.success());
+    let restored_id = response["session"]["session_id"]
+        .as_str()
+        .context("restored session ID")?;
+    assert_ne!(restored_id, original_id);
+    let attach = |id: &str| -> Result<_> {
+        let mut proxy = UnconfirmedProxy::open(
+            command(binary),
+            ProxyOperation::AttachSession {
+                session_id: id.into(),
+                opening: None,
+            },
+            &version,
+        )?;
+        drop(proxy.input);
+        ensure!(proxy.process.wait()?.success());
+        Ok(proxy.handshake)
+    };
+    let stale = attach(original_id);
+    let restored = attach(restored_id);
+    let stopped = command(binary)
+        .args(["session", "stop", restored_id])
+        .output()?;
+    ensure!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert!(matches!(stale?, ProxyHandshake::Failed { .. }));
+    assert!(
+        matches!(restored?, ProxyHandshake::Ready { session_id: Some(id), .. } if restored_id == id)
+    );
+    Ok(())
+}
+
+#[test]
 fn recreating_a_remote_workspace_neither_attaches_to_nor_replaces_a_named_session() -> Result<()> {
     use zess_remote::{ProxyFailureRetry, ProxyHandshake};
 
@@ -479,7 +565,7 @@ fn recreating_a_remote_workspace_neither_attaches_to_nor_replaces_a_named_sessio
 }
 
 #[test]
-fn a_running_proxy_recreates_the_session_after_an_atomic_server_upgrade() -> Result<()> {
+fn a_running_proxy_recreates_the_session_after_an_atomic_upgrade() -> Result<()> {
     let binary = Path::new(env!("CARGO_BIN_EXE_zess"));
     let install = tempfile::tempdir_in(binary.parent().unwrap())?;
     let program = install.path().join("zess");
@@ -1222,16 +1308,8 @@ fn remote_sessions_keep_edits_and_undo_across_terminal_detachment() -> Result<()
     assert_eq!(retained["attached"], false);
     assert_eq!(retained["modified"], true);
     assert_eq!(std::fs::read_to_string(&file)?, "REMOTE_EDITbase\n");
-    let refused = fixture.run(&[
-        "restart",
-        "--session",
-        &original,
-        "--config",
-        config.to_str().unwrap(),
-        "--json",
-    ])?;
+    let refused = fixture.run(&["stop", "--session", &original, "--json"])?;
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("unsaved"));
     let endpoint_id = info["id"].as_str().context("endpoint ID missing")?;
     let uppercase_endpoint_id = endpoint_id.to_ascii_uppercase();
     assert_ne!(uppercase_endpoint_id, endpoint_id);
@@ -1246,15 +1324,23 @@ fn remote_sessions_keep_edits_and_undo_across_terminal_detachment() -> Result<()
     fixture.wait_screen(|screen| screen.contains("base") && !screen.contains("REMOTE_EDIT"))?;
     fixture.save()?;
     fixture.wait_file(&file, "base\n")?;
-    fixture.detach()?;
-    let restarted = fixture.json(&[
+    fixture.keys(&["i"])?;
+    fixture.wait_screen(|screen| screen.contains(" INS "))?;
+    fixture.literal("DRAFT")?;
+    fixture.wait_screen(|screen| screen.contains("DRAFT"))?;
+    fixture.normal()?;
+    let restart = [
         "restart",
         "--session",
         &original,
         "--config",
         config.to_str().unwrap(),
         "--json",
-    ])?;
+    ];
+    let refused = fixture.run(&restart)?;
+    assert!(!refused.status.success());
+    fixture.detach()?;
+    let restarted = fixture.json(&restart)?;
     let replacement = restarted["session_id"]
         .as_str()
         .context("replacement session ID missing")?
@@ -1264,6 +1350,12 @@ fn remote_sessions_keep_edits_and_undo_across_terminal_detachment() -> Result<()
     assert_ne!(replacement, original);
     assert_ne!(restarted["server_instance"], info["server_instance"]);
     assert_eq!(restarted["workspace"], info["workspace"]);
+    assert_eq!(restarted["modified"], true);
+    assert_eq!(std::fs::read_to_string(&file)?, "base\n");
+    fixture.connect(&replacement, None)?;
+    fixture.wait_screen(|screen| screen.contains("DRAFT") && screen.contains("[+]"))?;
+    fixture.save()?;
+    fixture.detach()?;
     fixture.connect(&original, None)?;
     fixture.wait_screen(|screen| screen.contains(&format!("unknown session: {original}")))?;
     let entries = fixture.entries()?;

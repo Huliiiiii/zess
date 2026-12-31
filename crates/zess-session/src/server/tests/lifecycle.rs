@@ -17,10 +17,16 @@ impl Server {
             fs::write(&config, options)?;
             let mut session = create_session(workspace, config)?;
             session.set_name("work".into());
-            serve(
+            serve_with_restart(
                 &zess_ipc::NativeLocalIpc,
                 &SocketPath::from(endpoint),
                 session,
+                &NativePlatform,
+                SessionLifetime::Retained,
+                ServerCallbacks {
+                    restart: Some(restart::restore_session),
+                    ..ServerCallbacks::default()
+                },
             )
         })
     }

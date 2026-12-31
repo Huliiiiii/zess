@@ -38,6 +38,7 @@ fn an_unknown_management_contract_does_not_start_another_session() {
                 modified: true,
                 pending: false,
                 stop_for_replacement: false,
+                prepare_restart: false,
             },
         )
         .unwrap();
@@ -93,6 +94,7 @@ fn an_incompatible_session_does_not_block_another_workspace() {
                     modified: true,
                     pending: false,
                     stop_for_replacement: false,
+                    prepare_restart: false,
                 })
                 .unwrap(),
             )
@@ -153,6 +155,7 @@ fn multiple_sessions_remain_visible_when_one_has_an_incompatible_protocol() {
                             modified: false,
                             pending: false,
                             stop_for_replacement: false,
+                            prepare_restart: false,
                         })
                         .unwrap(),
                     )

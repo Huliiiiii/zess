@@ -733,7 +733,6 @@ impl Session {
             );
         }
         let mut argument = source.argument.clone();
-        let retained = self.client_state.resources.inactive.contains_key(&page_id);
         let native = self
             .scripts
             .as_ref()
@@ -818,8 +817,7 @@ impl Session {
                     restore_filter,
                 )
             };
-        let selection =
-            (restore_filter || (retained && event == "init")).then(|| page.input.selection.clone());
+        let selection = (restore_filter || event == "init").then(|| page.input.selection.clone());
         self.client_state.resources.active.insert(id, page);
         self.initialize_resource_page(id, event, argument, restore_filter, selection)
     }

@@ -4,6 +4,22 @@ use zess_protocol::{
     workspace_view::{DocumentViewState, WorkspaceDraft},
 };
 
+pub(super) fn restore_session(spec: RestartSpec<'_>) -> Result<SessionId> {
+    assert_eq!(spec.protocol_version, zess_protocol::PROTOCOL_VERSION);
+    assert_eq!(spec.name, Some("work"));
+    assert_eq!(
+        spec.config.unwrap().canonicalize()?,
+        spec.workspace.join("init.w")
+    );
+    let mut replacement = Session::new(
+        spec.workspace.to_owned(),
+        &[],
+        spec.config.map(Path::to_owned),
+    )?;
+    restore_restart(&mut replacement, &std::fs::File::open(spec.handoff)?)?;
+    Ok(SessionId("restored".into()))
+}
+
 impl AttachedClient {
     fn restart(&mut self, target: RestartTarget) -> Option<RestartPlan> {
         framing::write(
@@ -57,6 +73,17 @@ impl AttachedClient {
 
     fn expect_applied(&mut self) {
         assert_eq!(self.receive_command(RequestId(1)), CommandOutcome::Applied);
+    }
+
+    fn acknowledge_result(&mut self, request_id: RequestId) {
+        framing::write(
+            &mut self.stream,
+            &ClientMessage::ResultAck {
+                request_id,
+                server_instance: self.server_instance.clone(),
+            },
+        )
+        .unwrap();
     }
 
     fn receive_command(&mut self, request_id: RequestId) -> CommandOutcome {
@@ -121,7 +148,7 @@ impl AttachedClient {
 
 #[test]
 fn restarting_a_client_preserves_edits_and_layout_and_accepts_new_request_sequences() {
-    let server = Server::start("stop-if-unused");
+    let mut server = Server::start("stop-if-unused");
     let mut first = server.attach("editor", AttachOptions::default());
     let buffer = first.state.workspace.current.unwrap();
     first.split();
@@ -136,16 +163,8 @@ fn restarting_a_client_preserves_edits_and_layout_and_accepts_new_request_sequen
     )
     .unwrap();
     first.expect_applied();
-    framing::write(
-        &mut first.stream,
-        &ClientMessage::ResultAck {
-            request_id: RequestId(1),
-            server_instance: first.server_instance.clone(),
-        },
-    )
-    .unwrap();
+    first.acknowledge_result(RequestId(1));
     documents::first_insert(&mut first.stream, &mut first.reader, buffer, "one");
-    assert!(first.restart(RestartTarget::Session).is_none());
     assert!(matches!(
         first.restart(RestartTarget::Client),
         Some(RestartPlan::Client)
@@ -162,9 +181,55 @@ fn restarting_a_client_preserves_edits_and_layout_and_accepts_new_request_sequen
     assert_eq!(next.state.layout.len(), 2);
     next.split();
     assert_eq!(next.state.layout.len(), 3);
+    next.acknowledge_result(RequestId(1));
     documents::first_insert(&mut next.stream, &mut next.reader, buffer, "two");
     let document = documents::read_document(&mut next.stream, &mut next.reader, buffer);
     assert_eq!(document.text, "twoone");
+    assert!(matches!(
+        next.restart(RestartTarget::Session),
+        Some(RestartPlan::Session { .. })
+    ));
+    server.thread.take().unwrap().join().unwrap().unwrap();
+}
+
+#[test]
+fn protocol_replacement_cannot_take_over_an_unsaved_document_without_force() {
+    let server = Server::start("keep");
+    let mut editor = server.attach("editor", AttachOptions::default());
+    let buffer = editor.state.workspace.current.unwrap();
+    documents::first_insert(&mut editor.stream, &mut editor.reader, buffer, "draft");
+    editor.detach();
+    let ServerMessage::Status {
+        session_id,
+        server_instance,
+        attached: false,
+        modified: true,
+        ..
+    } = server.status()
+    else {
+        panic!("the detached session should contain the draft");
+    };
+    let (mut stream, mut reader) = server.connect();
+    framing::write(
+        &mut stream,
+        &ClientMessage::PrepareRestart {
+            protocol_version: zess_protocol::PROTOCOL_VERSION - 1,
+            program: std::env::current_exe().unwrap(),
+            expected_session: session_id,
+            expected_instance: server_instance,
+            force: false,
+            allow_attached: false,
+            config: None,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        receive(&mut reader),
+        ServerMessage::Rejected { .. }
+    ));
+    let mut resumed = server.attach("editor", AttachOptions::default());
+    let document = documents::read_document(&mut resumed.stream, &mut resumed.reader, buffer);
+    assert_eq!(document.text, "draft");
 }
 
 #[test]
@@ -185,17 +250,10 @@ fn session_restart_rechecks_identity_and_other_attachments_before_stopping() {
         other.restart(RestartTarget::Client),
         Some(RestartPlan::Client)
     ));
-    let Some(RestartPlan::Session {
-        workspace,
-        name,
-        config,
-    }) = client.restart(RestartTarget::Session)
-    else {
-        panic!("the last terminal should be able to restart a clean session");
-    };
-    assert_eq!(workspace, server.root.canonicalize().unwrap());
-    assert_eq!(name.as_deref(), Some("work"));
-    assert_eq!(config, Some(server.root.join("init.w")));
+    assert!(matches!(
+        client.restart(RestartTarget::Session),
+        Some(RestartPlan::Session { session_id }) if session_id.0 == "restored"
+    ));
     server.thread.take().unwrap().join().unwrap().unwrap();
 }
 
