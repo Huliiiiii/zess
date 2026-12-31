@@ -309,10 +309,10 @@ impl MutationAction {
             "Cannot change files while Git status is unavailable"
         );
         let files_only = match self {
-            Self::Files(FileMutation::Stage) | Self::Ignore(_) => {
-                ItemPath::sidebar_stage_directory(&input.selection).is_none()
+            Self::Files(operation) => {
+                ItemPath::mutation_directory(&input.selection, operation).is_none()
             }
-            Self::Files(FileMutation::Unstage | FileMutation::Discard) => true,
+            Self::Ignore(_) => ItemPath::sidebar_directory(&input.selection).is_none(),
         };
         let paths = selected_paths(&input.selection, files_only)?;
         ensure_paths_available(&paths, model.entries())?;

@@ -734,27 +734,16 @@ impl Workbench {
             .as_ref()
             .filter(|_| scopes.contains(&scope_id("git-sidebar")))
         {
-            let unstaged_files = git
-                .pages
-                .git_sidebar_selection_has_changes(DiffSide::Unstaged);
-            let staged_files = git
-                .pages
-                .git_sidebar_selection_has_changes(DiffSide::Staged);
-            if unstaged_files
-                || staged_files
-                || git
-                    .pages
-                    .git_sidebar_directory_has_changes(DiffSide::Unstaged)
-                || git
-                    .pages
-                    .git_sidebar_directory_has_changes(DiffSide::Staged)
-            {
+            use zess_git::mutation::FileMutation;
+
+            let staged = git.pages.git_sidebar_has_changes(FileMutation::Unstage);
+            if staged || git.pages.git_sidebar_has_changes(FileMutation::Stage) {
                 scopes.push(scope_id("git-sidebar-unstaged"));
             }
-            if unstaged_files {
+            if git.pages.git_sidebar_has_changes(FileMutation::Discard) {
                 scopes.push(scope_id("git-sidebar-discard"));
             }
-            if staged_files {
+            if staged {
                 scopes.push(scope_id("git-sidebar-staged"));
             }
             return;

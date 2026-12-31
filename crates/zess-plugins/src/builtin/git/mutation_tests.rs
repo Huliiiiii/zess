@@ -306,6 +306,35 @@ fn staging_a_directory_includes_changes_hidden_by_the_filter() {
 }
 
 #[test]
+fn unstaging_a_directory_keeps_sibling_changes_staged_and_preserves_worktree_edits() {
+    let workspace = Workspace::new();
+    fs::create_dir_all(workspace.0.join("dir/nested")).unwrap();
+    fs::create_dir(workspace.0.join("dir2")).unwrap();
+    for path in ["dir/a", "dir/nested/b", "dir2/c"] {
+        fs::write(workspace.0.join(path), path).unwrap();
+    }
+    workspace.git(&["add", "."]);
+    fs::write(workspace.0.join("dir/a"), "edited after staging").unwrap();
+    fs::write(workspace.0.join("dir/new"), "unstaged").unwrap();
+    let mut git = workspace.plugin();
+    let mut input = initialize(&mut git);
+    input.selection = browser::single(Some("directory:dir".into()));
+    input.event = "unstage".into();
+    git.update(&input, &mut crate::TestHost).unwrap();
+    let output = ready(&mut git, &mut input);
+
+    assert_eq!(output.selection.unwrap().primary, input.selection.primary);
+    assert_eq!(
+        workspace.git(&["diff", "--cached", "--name-only"]),
+        "dir2/c\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.0.join("dir/a")).unwrap(),
+        "edited after staging"
+    );
+}
+
+#[test]
 fn discard_requires_its_own_confirmation_and_restores_the_original_selection_from_the_index() {
     let workspace = Workspace::new();
     fs::write(workspace.0.join("file"), "head\n").unwrap();

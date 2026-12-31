@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use zess_git::mutation::FileMutation;
 use zess_protocol::{CommandOutcome, RequestId};
 
 use super::*;
@@ -241,7 +242,7 @@ fn staging_a_collapsed_directory_predicts_its_files_and_targets_the_next_unstage
     let pages = &mut workbench.git.as_mut().unwrap().pages;
     pages.select_git_sidebar_item("directory:dir");
     assert!(pages.git_tree_command("git.sidebar.left"));
-    assert!(!pages.git_sidebar_selection_has_changes(DiffSide::Unstaged));
+    assert!(!pages.git_sidebar_has_changes(FileMutation::Discard));
 
     for key in ["space", "g"] {
         workbench.key(key, &state, 100).unwrap();
@@ -261,7 +262,7 @@ fn staging_a_collapsed_directory_predicts_its_files_and_targets_the_next_unstage
     assert!(!workbench.pages.git_path_pending("dir2/c"));
     let pages = &workbench.git.as_ref().unwrap().pages;
     assert_eq!(pages.primary_item(), Some("directory:dir"));
-    assert!(!pages.git_sidebar_directory_has_changes(DiffSide::Unstaged));
+    assert!(!pages.git_sidebar_has_changes(FileMutation::Stage));
     let OperationCompletion::GitSidebarStage {
         subscription_id,
         next_file,
@@ -276,6 +277,67 @@ fn staging_a_collapsed_directory_predicts_its_files_and_targets_the_next_unstage
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:dir2/c")
+    );
+}
+
+#[test]
+fn unstaging_a_collapsed_directory_predicts_only_staged_files_and_keeps_the_cursor_on_it() {
+    use crate::client_commands::OperationCompletion;
+
+    let (mut workbench, state) = browser();
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = ["dir/a", "dir/nested/b", "dir/new", "dir2/c", "z"];
+    let snapshot = git_worktree_snapshot(
+        &state,
+        &files,
+        &["dir/a", "dir/nested/b", "dir2/c"],
+        &["dir/new", "z"],
+    );
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        snapshot,
+        &[],
+    );
+    let mut registry = Registry::<()>::default();
+    registry.buffer_command("git.sidebar.unstage", "Unstage", "git-sidebar", "unstage");
+    registry.binding(
+        "git-sidebar-staged",
+        "normal",
+        &["space", "g", "u"],
+        "git.sidebar.unstage",
+    );
+    workbench.set_catalog(registry.binding_catalog());
+    let pages = &mut workbench.git.as_mut().unwrap().pages;
+    pages.select_git_sidebar_item("directory:dir");
+    assert!(pages.git_tree_command("git.sidebar.left"));
+
+    for key in ["space", "g"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let effects = workbench.key("u", &state, 100).unwrap();
+    let [Effect::Command(action)] = effects.as_slice() else {
+        panic!("the directory unstage binding should submit one command");
+    };
+    assert!(matches!(
+        OperationCompletion::for_action(action, &workbench),
+        OperationCompletion::PageCommand { .. }
+    ));
+    workbench.begin_git_command(RequestId(1), action).unwrap();
+    for path in ["dir/a", "dir/nested/b"] {
+        assert_eq!(
+            workbench.pages.pending_git_file_side(path),
+            Some(DiffSide::Unstaged)
+        );
+    }
+    assert!(!workbench.pages.git_path_pending("dir/new"));
+    assert!(!workbench.pages.git_path_pending("dir2/c"));
+    workbench.finish_git_command(RequestId(1), Some(&CommandOutcome::Applied));
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("directory:dir")
     );
 }
 

@@ -86,8 +86,7 @@ impl<'a> FileCommand<'a> {
         snapshot: &'b GitWorktreeSnapshot,
     ) -> impl Iterator<Item = &'b GitEntry> + Clone {
         let selection = &self.input.selection;
-        let files_only = !(self.operation == FileMutation::Stage
-            && ItemPath::sidebar_stage_directory(selection).is_some());
+        let files_only = ItemPath::mutation_directory(selection, self.operation).is_none();
         snapshot
             .entries
             .iter()
@@ -351,13 +350,14 @@ impl Pages {
             .file_side
     }
 
-    pub(crate) fn git_sidebar_directory_has_changes(&self, side: DiffSide) -> bool {
-        let Some(directory) = self
-            .stack
-            .last()
-            .and_then(|page| ItemPath::sidebar_stage_directory(&page.position.selection))
-        else {
+    pub(crate) fn git_sidebar_has_changes(&self, operation: FileMutation) -> bool {
+        let side = operation.side();
+        let Some(page) = self.stack.last() else {
             return false;
+        };
+        let Some(directory) = ItemPath::mutation_directory(&page.position.selection, operation)
+        else {
+            return self.git_sidebar_selection_has_changes(side);
         };
         let worktree = self.transport.git_worktree.borrow();
         let Some(snapshot) = &worktree.snapshot else {
@@ -384,9 +384,7 @@ impl Pages {
     }
 
     pub(crate) fn skip_staged_files(&mut self) -> bool {
-        if self.git_sidebar_selection_has_changes(DiffSide::Unstaged)
-            || self.git_sidebar_directory_has_changes(DiffSide::Unstaged)
-        {
+        if self.git_sidebar_has_changes(FileMutation::Stage) {
             return false;
         }
         if let Some(page) = self.stack.last()

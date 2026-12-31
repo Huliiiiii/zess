@@ -10,6 +10,7 @@ use zess_filter::Query;
 use crate::{ItemSelection, PathFilter};
 use zess_git::{
     CommitFile, DiffSide, DiffTarget, GitEntry, GitPath, LineStats, WorktreeEntryStatus,
+    mutation::FileMutation,
 };
 use zess_ui::DisplayRow;
 
@@ -126,11 +127,21 @@ impl<'a> ItemPath<'a> {
     }
 
     // A range can cross a directory row without selecting all its children.
-    pub fn sidebar_stage_directory(selection: &'a ItemSelection) -> Option<Self> {
+    pub fn sidebar_directory(selection: &'a ItemSelection) -> Option<Self> {
         let [id] = selection.selected_or_primary() else {
             return None;
         };
         Self::parse(id).filter(|item| matches!(item, Self::Directory(_)))
+    }
+
+    pub fn mutation_directory(
+        selection: &'a ItemSelection,
+        operation: FileMutation,
+    ) -> Option<Self> {
+        match operation {
+            FileMutation::Stage | FileMutation::Unstage => Self::sidebar_directory(selection),
+            FileMutation::Discard => None,
+        }
     }
 
     pub fn contains_file(&self, file: &str) -> bool {
@@ -420,7 +431,7 @@ impl GitTree {
         pending: impl Fn(&str) -> bool,
     ) -> Option<String> {
         let files = &self.tree.files;
-        let directory = ItemPath::sidebar_stage_directory(selection);
+        let directory = ItemPath::sidebar_directory(selection);
         let last = if let Some(directory) = &directory {
             files
                 .iter()
