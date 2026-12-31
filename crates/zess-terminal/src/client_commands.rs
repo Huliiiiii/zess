@@ -650,6 +650,20 @@ impl ClientCommands {
     ) -> Option<QueuedCommand> {
         let mut waiting_for_workspace = false;
         for (index, command) in self.queued.iter().enumerate() {
+            if let QueuedAction::Command(action, _) = &command.action
+                && !workbench.pages.stage_sources_ready(
+                    action,
+                    workbench.editor.catalog(),
+                    &workbench.documents,
+                    |buffer| {
+                        self.queued.range(index + 1..).any(|later| {
+                            matches!(later.action, QueuedAction::Reload(id) if id == buffer)
+                        })
+                    },
+                )
+            {
+                return None;
+            }
             if let QueuedAction::Command(CommandAction::PublishReview { drafts }, _) =
                 &command.action
                 && !positions.begin_review_publication(drafts)

@@ -73,6 +73,7 @@ enum Action {
     Stage {
         path: String,
         request: DocumentStage,
+        history_revision: usize,
         version: u64,
         prediction: StagePrediction,
         view_id: u64,
@@ -138,6 +139,15 @@ struct Replica {
 }
 
 impl Replica {
+    fn prepare_write(&mut self) -> usize {
+        if !self.text.has_document_steps() {
+            self.text.track_changes();
+        }
+        self.text.finish_document_edit();
+        self.queue_recorded_steps();
+        self.text.history_revision()
+    }
+
     fn new(snapshot: &DocumentSnapshot, mut text: TextBuffer) -> Result<Self> {
         text.restore_history(&snapshot.history)?;
         Ok(Self {
@@ -302,6 +312,11 @@ impl Replica {
             return self.observe(snapshot);
         }
         Ok(false)
+    }
+
+    fn complete_save(&mut self, version: u64, history_revision: usize) -> Result<bool> {
+        self.text.mark_history_saved(history_revision);
+        self.complete(version, false)
     }
 
     fn request(&mut self, buffer_id: u64) -> Option<DocumentRequest> {
@@ -620,6 +635,7 @@ impl Documents {
             DocumentEvent::Snapshot(snapshot) => snapshot.buffer_id,
             DocumentEvent::Applied { buffer_id, .. }
             | DocumentEvent::Saved { buffer_id, .. }
+            | DocumentEvent::StageFailed { buffer_id, .. }
             | DocumentEvent::Staged { buffer_id, .. }
             | DocumentEvent::Conflict { buffer_id, .. }
             | DocumentEvent::Failed { buffer_id, .. } => *buffer_id,
@@ -731,6 +747,7 @@ impl Documents {
         let Some(Action::Stage {
             view_id,
             cursor,
+            history_revision,
             version: staged_version,
             prediction,
             ..
@@ -748,7 +765,7 @@ impl Documents {
             && doc.views.contains(view_id)
             && Some(doc.text.view(*view_id).cursor()) == *cursor)
             .then_some(*view_id);
-        let conflicted = doc.complete(version, doc.modified)?;
+        let conflicted = doc.complete_save(version, *history_revision)?;
         Ok(DocumentUpdate {
             staged: Some(StagedDocument {
                 buffer_id,
@@ -797,8 +814,7 @@ impl Documents {
                 else {
                     return Ok(update);
                 };
-                doc.text.mark_history_saved(history_revision);
-                let conflicted = doc.complete(version, false)?;
+                let conflicted = doc.complete_save(version, history_revision)?;
                 if !conflicted {
                     update.saved = Some((buffer_id, sequence));
                 }
@@ -809,6 +825,25 @@ impl Documents {
                     update.close = Some((buffer_id, close));
                 }
                 conflicted.then(|| conflict_notice(buffer_id))
+            }
+            DocumentEvent::StageFailed {
+                buffer_id,
+                sequence,
+                version,
+                error,
+            } => {
+                let Some(doc) = self.copies.get_mut(&buffer_id) else {
+                    return Ok(update);
+                };
+                let Some(&Action::Stage {
+                    history_revision, ..
+                }) = doc.sent_action(sequence)
+                else {
+                    return Ok(update);
+                };
+                update.error = Some(error);
+                doc.complete_save(version, history_revision)?
+                    .then(|| conflict_notice(buffer_id))
             }
             DocumentEvent::Staged {
                 buffer_id,
@@ -877,6 +912,7 @@ impl Documents {
         &self,
         workspace: &str,
         paths: &(impl Iterator<Item = &'a str> + Clone),
+        reload_follows: impl Fn(u64) -> bool,
     ) -> bool {
         if paths.clone().next().is_none() {
             return true;
@@ -886,14 +922,14 @@ impl Documents {
                 .and_then(|path| workspace_relative_document_path(workspace, path))
                 .is_some_and(|path| paths.clone().any(|target| target == path.as_ref()))
         };
-        !self.copies.values().any(|doc| {
+        !self.copies.iter().any(|(&buffer, doc)| {
             // Save As may change which document owns a target path once the server resolves it.
             doc.pending
                 .iter()
                 .any(|pending| matches!(pending.action, Action::Save { path: Some(_), .. }))
                 || (doc.text.path().is_some_and(reads_document)
-                    && (doc.has_pending()
-                        || doc.reload.is_some()
+                    && (!doc.command_ready()
+                        || (doc.reload.is_some() && !reload_follows(buffer))
                         || !matches!(doc.recovery, Recovery::Ready)))
         }) && !self
             .closed
@@ -1132,15 +1168,11 @@ impl Documents {
             matches!(doc.recovery, Recovery::Ready),
             "resolve the document conflict before saving"
         );
-        if !doc.text.has_document_steps() {
-            doc.text.track_changes();
-        }
-        doc.text.finish_document_edit();
-        doc.queue_recorded_steps();
+        let history_revision = doc.prepare_write();
         doc.queue(Action::Save {
             path,
             close,
-            history_revision: doc.text.history_revision(),
+            history_revision,
         });
         Ok(doc.last_sequence)
     }
@@ -1201,10 +1233,11 @@ impl Documents {
             .copies
             .get_mut(&pane.buffer_id)
             .expect("the stage target is loaded");
-        doc.queue_recorded_steps();
+        let history_revision = doc.prepare_write();
         doc.queue(Action::Stage {
             path: path.into(),
             request,
+            history_revision,
             version: doc.text.version(),
             prediction: StagePrediction::Queued {
                 baseline,

@@ -137,7 +137,7 @@ fn an_edit_conflict_releases_the_queued_document_stage() {
     }
     command(&mut workbench, &state, "diff.apply-selection");
     wait_for_prediction(&mut workbench, 7);
-    check_sidebar(&workbench.render(&state, 100, 18).unwrap(), "MM");
+    check_sidebar(&workbench.render(&state, 100, 18).unwrap(), "M ");
 
     workbench
         .apply_document(

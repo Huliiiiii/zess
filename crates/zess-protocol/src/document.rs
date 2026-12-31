@@ -147,6 +147,13 @@ pub enum DocumentEvent {
         /// The inventory read after the write. Failure here does not undo staging.
         git_worktree: Result<zess_git::GitStageUpdate, zess_error::ErrorReport>,
     },
+    /// The document is saved, but the index write failed.
+    StageFailed {
+        buffer_id: u64,
+        sequence: u64,
+        version: u64,
+        error: zess_error::ErrorReport,
+    },
     Conflict {
         buffer_id: u64,
         sequence: u64,

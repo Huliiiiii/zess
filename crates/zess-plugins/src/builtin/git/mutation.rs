@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use zess_git::{
-    DiffTarget, GitEntry, GitStatusRevision, SelectedPath, StagingStatus, WorktreeEntryStatus,
+    DiffTarget, FileStatus, GitEntry, GitStatusRevision, SelectedPath, StagingStatus,
+    WorktreeEntryStatus,
     ignore::{IgnoreDestination, IgnoreRequest},
     mutation::{FileMutation, FileMutationRequest},
 };
@@ -219,6 +220,7 @@ impl MutationState {
         request: FileMutationRequest,
         operation_id: Option<String>,
         output: &mut PluginOutput,
+        host: &mut dyn PluginHost,
     ) {
         let operation = MutationOperation::Files {
             operation: request.operation,
@@ -233,6 +235,13 @@ impl MutationState {
                 .collect(),
         };
         self.start(operation, operation_id, output, || {
+            if request.operation == FileMutation::Stage {
+                for entry in &request.entries {
+                    if entry.file_status() != FileStatus::Deleted {
+                        host.save_workspace_document(&entry.path)?;
+                    }
+                }
+            }
             services.borrow().start_file_mutation(request)
         });
     }
@@ -511,6 +520,7 @@ impl MutationIntent {
         services: &Services,
         model: &mut SidebarModel,
         output: &mut PluginOutput,
+        host: &mut dyn PluginHost,
     ) {
         if !matches!(model.mutation, MutationState::Idle { .. }) {
             return;
@@ -572,7 +582,7 @@ impl MutationIntent {
             Ok(request) => {
                 model
                     .mutation
-                    .start_files(services, request, operation_id, output);
+                    .start_files(services, request, operation_id, output, host);
             }
             Err(error) => operation_failed(
                 operation_id,
@@ -588,6 +598,7 @@ impl MutationIntent {
         response: &Value,
         state: &mut MutationState,
         output: &mut PluginOutput,
+        host: &mut dyn PluginHost,
     ) -> Result<Option<OperationCompletion>> {
         let confirmation = response["confirmation"].as_str();
         let pending = match std::mem::take(self) {
@@ -609,7 +620,13 @@ impl MutationIntent {
             return Ok(pending.operation_id.map(cancelled_operation));
         }
         if matches!(state, MutationState::Idle { epoch } if *epoch == pending.epoch) {
-            state.start_files(services, pending.request, pending.operation_id, output);
+            state.start_files(
+                services,
+                pending.request,
+                pending.operation_id,
+                output,
+                host,
+            );
         } else {
             operation_failed(
                 pending.operation_id,
@@ -628,6 +645,7 @@ pub(super) fn finish_mutation_update(
     services: &Services,
     output: &mut PluginOutput,
     completions: &mut Vec<OperationCompletion>,
+    host: &mut dyn PluginHost,
 ) -> Result<()> {
     match command {
         Some(MutationCommand::Select {
@@ -642,12 +660,13 @@ pub(super) fn finish_mutation_update(
                 response,
                 &mut model.mutation,
                 output,
+                host,
             )?);
         }
         None => {}
     }
     if view.load.is_none() {
-        view.state.mutation.advance(services, model, output);
+        view.state.mutation.advance(services, model, output, host);
     }
     Ok(())
 }

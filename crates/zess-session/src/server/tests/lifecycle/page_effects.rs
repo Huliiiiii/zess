@@ -436,7 +436,7 @@ fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "The stage request and its replay share one edited document revision so the receipt, Index, and untouched worktree can be checked against it."
+    reason = "The stage request and its replay share one edited document revision so the receipt, Index, and saved worktree can be checked against it."
 )]
 fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     use super::documents::event;
@@ -534,10 +534,29 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
         matches!(event(&mut client.reader), DocumentEvent::Conflict { current, .. } if current.version == version)
     );
     assert_eq!(git(&server, &["show", ":note.txt"]), "one\ntwo\nthree");
+    assert_eq!(fs::read_to_string(&path).unwrap(), disk);
+
+    fs::write(&path, "external edit\n").unwrap();
+    client.send(&ClientMessage::Document(DocumentRequest::Stage {
+        buffer_id,
+        sequence: 3,
+        version,
+        request: DocumentStage {
+            index: index.index.clone(),
+            lines: std::iter::once(0..=0).collect(),
+        },
+    }));
+    assert!(matches!(
+        event(&mut client.reader),
+        DocumentEvent::Failed { .. }
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external edit\n");
+    assert_eq!(git(&server, &["show", ":note.txt"]), "one\ntwo\nthree");
+    fs::write(&path, disk).unwrap();
 
     let stage = ClientMessage::Document(DocumentRequest::Stage {
         buffer_id,
-        sequence: 3,
+        sequence: 4,
         version,
         request: DocumentStage {
             index: index.index,
@@ -555,7 +574,7 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     else {
         panic!("staging should return the written Index and its worktree inventory");
     };
-    assert_eq!(*staged_version, version);
+    assert!(*staged_version > version);
     assert_eq!(baseline.text, "ONE FROM EDITOR\ntwo\nthree\n");
     assert_eq!(
         baseline.staged.as_ref().unwrap().changes,
@@ -579,17 +598,17 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
         git(&server, &["show", ":note.txt"]),
         "ONE FROM EDITOR\ntwo\nthree"
     );
-    assert_eq!(fs::read_to_string(&path).unwrap(), disk);
+    assert_eq!(fs::read_to_string(&path).unwrap(), edit);
     client.send(&stage);
     assert_eq!(event(&mut client.reader), receipt);
     client.send(&ClientMessage::Document(DocumentRequest::Read {
         buffer_id,
     }));
     let DocumentEvent::Snapshot(current) = event(&mut client.reader) else {
-        panic!("expected the dirty worktree document after staging")
+        panic!("expected the saved worktree document after staging")
     };
-    assert_eq!(current.version, version);
-    assert!(current.modified);
+    assert_eq!(current.version, *staged_version);
+    assert!(!current.modified);
     assert_eq!(current.text, edit);
 }
 
@@ -598,8 +617,10 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     clippy::too_many_lines,
     reason = "The same sidebar selection drives staging, a stale unstage, and the current unstage so each transition can be checked against the Index and disk."
 )]
-fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_unstage_them() {
+fn the_sidebar_saves_selected_files_before_staging_and_requires_a_current_selection_to_unstage_them()
+ {
     use cache::git;
+    use zess_protocol::document::{DocumentChange, DocumentEvent, DocumentRequest};
 
     let server = Server::start("keep");
     git(&server, &["init", "--quiet"]);
@@ -621,6 +642,35 @@ fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_
     );
 
     let (mut client, _) = Client::attach(&server, "sidebar");
+    client.command(
+        1,
+        CommandAction::OpenDocument {
+            path: Some("added.txt".into()),
+        },
+    );
+    let OperationResult::Completed {
+        outcome: CommandOutcome::DocumentOpened { buffer_id },
+        ..
+    } = client.result(1)
+    else {
+        panic!("the selected file should open");
+    };
+    let document = documents::read_document(&mut client.stream, &mut client.reader, buffer_id);
+    client.send(&ClientMessage::Document(DocumentRequest::Edit {
+        buffer_id,
+        sequence: 1,
+        base_version: document.version,
+        origin: None,
+        changes: vec![DocumentChange {
+            start: 0,
+            end: 4,
+            insert: "editor".into(),
+        }],
+    }));
+    assert!(matches!(
+        documents::event(&mut client.reader),
+        DocumentEvent::Applied { modified: true, .. }
+    ));
     let page_id = PageId {
         context_epoch: client.epoch,
         sequence: 1,
@@ -651,7 +701,7 @@ fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_
     };
     let paths = ["staged.txt", "added.txt", "also.txt"];
     input.selection.selected = paths.map(|path| format!("file:{path}")).into();
-    invoke(&mut client, 1, "git.sidebar.stage", input.clone());
+    invoke(&mut client, 2, "git.sidebar.stage", input.clone());
 
     let mut applied = None;
     let mut staged_revision = None;
@@ -659,7 +709,7 @@ fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_
         match receive(&mut client.reader) {
             ServerMessage::CommandResult {
                 request_id, result, ..
-            } if request_id == RequestId(1) && result != OperationResult::Pending => {
+            } if request_id == RequestId(2) && result != OperationResult::Pending => {
                 applied = Some(write_scan(result));
             }
             ServerMessage::Resource { update } => {
@@ -686,12 +736,12 @@ fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_
         git(&server, &["diff", "--cached", "--name-only"]),
         "added.txt\nalso.txt\nstaged.txt"
     );
-    assert_eq!(git(&server, &["show", ":added.txt"]), "disk version");
+    assert_eq!(git(&server, &["show", ":added.txt"]), "editor version");
     assert_eq!(git(&server, &["show", ":also.txt"]), "also selected");
-    assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "editor version\n");
 
-    invoke(&mut client, 2, "git.sidebar.unstage", input.clone());
-    let stale = client.result(2);
+    invoke(&mut client, 3, "git.sidebar.unstage", input.clone());
+    let stale = client.result(3);
     assert!(
         matches!(
             stale,
@@ -706,14 +756,14 @@ fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_
         git(&server, &["diff", "--cached", "--name-only"]),
         "added.txt\nalso.txt\nstaged.txt"
     );
-    assert_eq!(git(&server, &["show", ":added.txt"]), "disk version");
-    assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
+    assert_eq!(git(&server, &["show", ":added.txt"]), "editor version");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "editor version\n");
 
     input.item_source_revision = staged_revision;
-    invoke(&mut client, 3, "git.sidebar.unstage", input);
-    assert!(write_scan(client.result(3)) > applied.unwrap());
+    invoke(&mut client, 4, "git.sidebar.unstage", input);
+    assert!(write_scan(client.result(4)) > applied.unwrap());
     assert_eq!(git(&server, &["diff", "--cached", "--name-only"]), "");
-    assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "editor version\n");
     assert_eq!(
         git(
             &server,

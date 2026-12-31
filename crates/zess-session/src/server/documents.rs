@@ -99,6 +99,10 @@ enum Receipt {
         version: u64,
         task: zess_services::DocumentStageTask,
     },
+    StageFailed {
+        version: u64,
+        error: anyhow::Error,
+    },
     Staged {
         version: u64,
         snapshot: zess_git::IndexSnapshot,
@@ -123,6 +127,12 @@ impl Receipt {
                 version: *version,
             },
             Self::Staging { .. } => unreachable!("staging has no receipt until it completes"),
+            Self::StageFailed { version, error } => DocumentEvent::StageFailed {
+                buffer_id,
+                sequence,
+                version: *version,
+                error: zess_error::ErrorReport::capture(error),
+            },
             Self::Staged {
                 version,
                 snapshot,
@@ -258,7 +268,10 @@ impl DocumentOperations {
                             }),
                         snapshot: write.value,
                     },
-                    Err(error) => Receipt::Failed(error),
+                    Err(error) => Receipt::StageFailed {
+                        version: *version,
+                        error,
+                    },
                 };
                 if let Some(connection) = connections.iter_mut().find(|connection| {
                     matches!(connection.role, super::ConnectionRole::Attached { .. })
@@ -397,7 +410,9 @@ impl DocumentOperations {
             Some(buffer) if buffer.document_version() != version => Receipt::Conflict,
             Some(_) => Self::execute_mutation(session, request),
         };
-        if let Receipt::Saved { version } = &result
+        if let Receipt::Saved { version }
+        | Receipt::Staging { version, .. }
+        | Receipt::StageFailed { version, .. } = &result
             && let Some(known) = connection.subscribed_documents.get_mut(&buffer_id)
         {
             known.version = *version;
@@ -473,13 +488,13 @@ impl DocumentOperations {
                 .save_document(buffer_id, version, path.as_deref())
                 .map(|version| Receipt::Saved { version }),
             DocumentRequest::Stage {
-                buffer_id,
-                version,
-                request,
-                ..
-            } => session
-                .start_document_stage(buffer_id, request)
-                .map(|task| Receipt::Staging { version, task }),
+                buffer_id, request, ..
+            } => session.save_stage_document(buffer_id).map(|version| {
+                match session.start_document_stage(buffer_id, request) {
+                    Ok(task) => Receipt::Staging { version, task },
+                    Err(error) => Receipt::StageFailed { version, error },
+                }
+            }),
             DocumentRequest::Read { .. } | DocumentRequest::Chunk { .. } => {
                 unreachable!("only an admitted mutation can change a document")
             }

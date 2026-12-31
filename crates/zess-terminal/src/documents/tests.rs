@@ -46,6 +46,34 @@ fn reopening_a_submitted_discard_waits_for_the_fresh_document_before_editing() {
 }
 
 #[test]
+fn staging_waits_for_the_last_edit_receipt_but_can_precede_a_later_reload() {
+    let mut docs = open();
+    let mut initial = snapshot(18, "猫");
+    initial.path = Some("/workspace/note.txt".into());
+    docs.receive(DocumentEvent::Snapshot(initial));
+    docs.execute(7, 12, TextCommand::Append).unwrap();
+    docs.input(7, 12, "犬").unwrap();
+    docs.queue_reload(7).unwrap();
+    let requests = docs.requests();
+    let [DocumentRequest::Edit { sequence, .. }] = requests.as_slice() else {
+        panic!("the edit should precede the reload: {requests:?}");
+    };
+
+    let paths = ["note.txt"].into_iter();
+    assert!(!docs.workspace_sources_ready("/workspace", &paths, |buffer| buffer == 7));
+    docs.receive(DocumentEvent::Applied {
+        buffer_id: 7,
+        sequence: *sequence,
+        version: 19,
+        modified: true,
+    });
+    assert!(docs.workspace_sources_ready("/workspace", &paths, |buffer| buffer == 7));
+    assert!(!docs.workspace_sources_ready("/workspace", &paths, |_| false));
+    docs.reload_submitted(7);
+    assert!(!docs.workspace_sources_ready("/workspace", &paths, |_| false));
+}
+
+#[test]
 fn queued_reload_keeps_the_last_edit_receipt_version_when_a_newer_snapshot_arrives() {
     let mut docs = open();
     let mut initial = snapshot(18, "猫");

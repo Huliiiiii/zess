@@ -2415,6 +2415,7 @@ impl Pages {
                     &targets.iter().filter_map(|(side, target)| {
                         (*side == DiffSide::Unstaged).then_some(target.path.as_str())
                     }),
+                    |_| false,
                 ),
                 _ => true,
             })

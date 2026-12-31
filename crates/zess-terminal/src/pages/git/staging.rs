@@ -81,6 +81,19 @@ struct FileCommand<'a> {
 }
 
 impl<'a> FileCommand<'a> {
+    fn entries<'b>(
+        &'b self,
+        snapshot: &'b GitWorktreeSnapshot,
+    ) -> impl Iterator<Item = &'b GitEntry> + Clone {
+        let selection = &self.input.selection;
+        let files_only = !(self.operation == FileMutation::Stage
+            && ItemPath::sidebar_stage_directory(selection).is_some());
+        snapshot
+            .entries
+            .iter()
+            .filter(move |entry| selected(&entry.path, selection, files_only))
+    }
+
     fn from_action(action: &'a CommandAction, catalog: Option<&BindingCatalog>) -> Option<Self> {
         let (target, kind, event) = match action {
             CommandAction::Invoke { target, name, .. } => {
@@ -186,15 +199,10 @@ impl GitWorktree {
     fn stage_files(&mut self, id: RequestId, command: &FileCommand<'_>) -> Result<bool> {
         let input = command.input;
         let operation = command.operation;
-        let files_only = !(operation == FileMutation::Stage
-            && ItemPath::sidebar_stage_directory(&input.selection).is_some());
         let Some(snapshot) = &self.snapshot else {
             return Ok(false);
         };
-        let entries = snapshot
-            .entries
-            .iter()
-            .filter(|entry| selected(&entry.path, &input.selection, files_only));
+        let entries = command.entries(snapshot);
         ensure!(
             !entries
                 .clone()
@@ -246,6 +254,30 @@ impl GitWorktree {
 }
 
 impl Pages {
+    pub(crate) fn stage_sources_ready(
+        &self,
+        action: &CommandAction,
+        catalog: Option<&BindingCatalog>,
+        documents: &Documents,
+        reload_follows: impl Fn(u64) -> bool,
+    ) -> bool {
+        let Some(command) = FileCommand::from_action(action, catalog) else {
+            return true;
+        };
+        if command.operation != FileMutation::Stage {
+            return true;
+        }
+        let worktree = self.transport.git_worktree.borrow();
+        let Some(snapshot) = &worktree.snapshot else {
+            return true;
+        };
+        let paths = command
+            .entries(snapshot)
+            .filter(|entry| entry.has_changes(DiffSide::Unstaged))
+            .map(|entry| entry.path.as_str());
+        documents.workspace_sources_ready(&self.workspace, &paths, reload_follows)
+    }
+
     pub(crate) fn writes_git_index(
         action: &CommandAction,
         catalog: Option<&BindingCatalog>,
@@ -273,7 +305,7 @@ impl Pages {
                 } else {
                     staged_change(previous.status)
                 };
-                let unstaged = prediction.has_unstaged || documents.modified(buffer) == Some(true);
+                let unstaged = prediction.has_unstaged;
                 Some(WorktreeEntryStatus::Tracked {
                     index,
                     worktree: if unstaged { Modified } else { Unmodified },

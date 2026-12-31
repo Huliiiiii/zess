@@ -1166,14 +1166,14 @@ fn project_diff_stages_the_selected_document_version_before_later_edits() {
     let receipt = DocumentEvent::Staged {
         buffer_id: 7,
         sequence: 3,
-        version: 3,
+        version: 4,
         snapshot: IndexSnapshot {
             index: request.index.clone(),
             text: "Xworking\n".into(),
             staged: None,
         },
         git_worktree: Ok(git_stage_update(
-            git_worktree_snapshot(&state, &["note.txt"], &["note.txt"], &[]),
+            git_worktree_snapshot(&state, &["note.txt"], &[], &[]),
             Some(&stage_base),
         )),
     };
@@ -1186,7 +1186,7 @@ fn project_diff_stages_the_selected_document_version_before_later_edits() {
     );
     assert!(matches!(
         workbench.documents.requests().as_slice(),
-        [DocumentRequest::Edit { buffer_id: 7, sequence: 4, base_version: 3, changes, .. }]
+        [DocumentRequest::Edit { buffer_id: 7, sequence: 4, base_version: 4, changes, .. }]
             if changes[0].insert == "Y"
     ));
     assert_eq!(workbench.documents.modified(7), Some(true));
