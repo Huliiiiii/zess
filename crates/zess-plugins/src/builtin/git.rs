@@ -390,11 +390,11 @@ struct GitView {
 }
 
 impl GitView {
-    fn cancel_operations(&mut self) -> Vec<OperationCompletion> {
-        let mut completions = self.yanks.cancel();
-        completions.extend(std::mem::take(&mut self.mutation).cancel());
-        completions.extend(PendingSnapshot::cancel(&mut self.snapshot));
-        completions
+    fn cancel_operations(&mut self) -> impl Iterator<Item = OperationCompletion> {
+        self.yanks
+            .cancel()
+            .chain(std::mem::take(&mut self.mutation).cancel())
+            .chain(PendingSnapshot::cancel(&mut self.snapshot))
     }
 
     fn start_load(

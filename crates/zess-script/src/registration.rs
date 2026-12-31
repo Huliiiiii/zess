@@ -658,12 +658,12 @@ fn register_keymap(engine: &mut Engine, id: usize) {
               entries: Vec<BindingDeclaration>|
               -> steel::rvals::Result<()> {
             let bindings = entries
-                .iter()
+                .into_iter()
                 .map(|((keys, command), options)| {
-                    let keys = options.iter().try_fold(
-                        key_sequence(keys.clone())?,
+                    let keys = options.into_iter().try_fold(
+                        key_sequence(keys)?,
                         |sequence, (name, value)| match name.as_str() {
-                            "hide-in-which-key" => Ok(sequence.hide_in_which_key(*value)),
+                            "hide-in-which-key" => Ok(sequence.hide_in_which_key(value)),
                             _ => Err(SteelErr::new(
                                 ErrorKind::TypeMismatch,
                                 format!("unknown binding option {name}"),
@@ -672,9 +672,11 @@ fn register_keymap(engine: &mut Engine, id: usize) {
                     )?;
                     let (command, argument) = match command {
                         SteelVal::BoolV(false) => (None, None),
-                        SteelVal::ListV(_) => {
-                            let values = Vec::<SteelVal>::from_steelval(command)?;
-                            let [name, argument] = values.as_slice() else {
+                        SteelVal::ListV(values) => {
+                            let mut values = values.iter();
+                            let (Some(name), Some(argument), None) =
+                                (values.next(), values.next(), values.next())
+                            else {
                                 return Err(SteelErr::new(
                                     ErrorKind::TypeMismatch,
                                     "expected a command name and one argument".into(),
@@ -685,7 +687,7 @@ fn register_keymap(engine: &mut Engine, id: usize) {
                                 Some(name_string(argument.clone())?),
                             )
                         }
-                        name => (Some(name_string(name.clone())?), None),
+                        name => (Some(name_string(name)?), None),
                     };
                     Ok((keys, command, argument))
                 })

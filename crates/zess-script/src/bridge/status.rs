@@ -149,8 +149,8 @@ pub(super) fn spans(value: SteelVal) -> steel::rvals::Result<SteelVal> {
                 ("style", span.style.into_steelval()?),
             ]))
         })
-        .collect::<steel::rvals::Result<Vec<_>>>()?;
-    Ok(SteelVal::ListV(spans.into_iter().collect()))
+        .collect::<steel::rvals::Result<_>>()?;
+    Ok(SteelVal::ListV(spans))
 }
 
 pub(crate) fn line(value: &SteelVal) -> Result<StatusLine> {
@@ -176,15 +176,9 @@ pub(crate) fn region(value: Option<&SteelVal>) -> Result<Vec<Span>> {
         Some(value @ (SteelVal::StringV(_) | SteelVal::SymbolV(_) | SteelVal::CharV(_))) => {
             Ok(vec![span(value)?])
         }
-        Some(value @ (SteelVal::ListV(_) | SteelVal::VectorV(_) | SteelVal::HashSetV(_))) => {
-            let values = match value {
-                SteelVal::HashSetV(values) => values.iter().collect::<Vec<_>>(),
-                SteelVal::ListV(values) => values.iter().collect(),
-                SteelVal::VectorV(values) => values.iter().collect(),
-                _ => unreachable!(),
-            };
-            values.into_iter().map(span).collect()
-        }
+        Some(SteelVal::HashSetV(values)) => values.iter().map(span).collect(),
+        Some(SteelVal::ListV(values)) => values.iter().map(span).collect(),
+        Some(SteelVal::VectorV(values)) => values.iter().map(span).collect(),
         _ => anyhow::bail!("statusline region must be text or spans"),
     }
 }

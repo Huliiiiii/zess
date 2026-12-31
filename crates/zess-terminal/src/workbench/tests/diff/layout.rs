@@ -846,7 +846,9 @@ fn closing_the_sidebar_keeps_the_project_diff_subscription_until_the_diff_closes
     assert_eq!(beta.0, alpha.0);
     assert_eq!(beta.3.path, "beta.txt");
     show_project_file(&mut workbench, &state, &beta, 8, "other", "second");
-    assert_eq!(workbench.git_save_targets(), vec![7, 8]);
+    let mut targets = BTreeSet::new();
+    workbench.extend_git_save_targets(&mut targets);
+    assert_eq!(targets, BTreeSet::from([7, 8]));
     command(&mut workbench, &state, "git.diff.stage-hunk");
     assert!(matches!(
         workbench.documents.requests().as_slice(),

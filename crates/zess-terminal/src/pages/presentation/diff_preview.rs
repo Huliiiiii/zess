@@ -398,7 +398,7 @@ impl DiffPreview {
         focused: bool,
         interactive: bool,
         options: Option<&Value>,
-    ) -> Vec<FrameRow> {
+    ) -> impl Iterator<Item = FrameRow> {
         let width = viewport.width;
         let height = viewport.height;
         let index = &self.diff.index;
@@ -429,35 +429,33 @@ impl DiffPreview {
             .horizontal_scroll
             .min(self.diff.width.saturating_sub(layout.body_width()));
         let range = viewport.scroll..viewport.scroll.saturating_add(height).min(index.rows.len());
-        range
-            .map(|i| {
-                let metadata = &self.diff.index.rows[i];
-                let base = match metadata.kind {
-                    Some(LineKind::Addition) => "git.added",
-                    Some(LineKind::Deletion) => "git.deleted",
-                    None if metadata.hunk.is_some() => "keyword",
-                    _ => "",
-                };
-                let style = if search_match == Some(i) {
-                    SELECTION_MATCH_STYLE
-                } else {
-                    base
-                };
-                let change = if search_match != Some(i) && self.diff.source.is_some() {
-                    Self::line_style(&self.diff, metadata.kind)
-                } else {
-                    None
-                };
-                layout.render(
-                    vec![span(self.diff.display_line(i), style)],
-                    style,
-                    metadata.new_line.or(metadata.old_line),
-                    change,
-                    viewport.horizontal_scroll,
-                    focused && self.selection.contains(index, i),
-                )
-            })
-            .collect()
+        range.map(move |i| {
+            let metadata = &self.diff.index.rows[i];
+            let base = match metadata.kind {
+                Some(LineKind::Addition) => "git.added",
+                Some(LineKind::Deletion) => "git.deleted",
+                None if metadata.hunk.is_some() => "keyword",
+                _ => "",
+            };
+            let style = if search_match == Some(i) {
+                SELECTION_MATCH_STYLE
+            } else {
+                base
+            };
+            let change = if search_match != Some(i) && self.diff.source.is_some() {
+                Self::line_style(&self.diff, metadata.kind)
+            } else {
+                None
+            };
+            layout.render(
+                vec![span(self.diff.display_line(i), style)],
+                style,
+                metadata.new_line.or(metadata.old_line),
+                change,
+                viewport.horizontal_scroll,
+                focused && self.selection.contains(index, i),
+            )
+        })
     }
 
     pub(super) fn search_kind(&self) -> Option<TextPromptKind> {

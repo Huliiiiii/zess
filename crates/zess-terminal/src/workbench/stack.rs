@@ -124,7 +124,7 @@ impl Workbench {
     fn collect_layer_documents(&self, layer: &Layer, documents: &mut BTreeSet<u64>) {
         documents.extend(layer.content.document_ids());
         if matches!(layer.content, LayerContent::ProjectDiff { .. }) {
-            documents.extend(self.git_save_targets());
+            self.extend_git_save_targets(documents);
         }
     }
 

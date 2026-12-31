@@ -592,30 +592,24 @@ impl Workbench {
                 }
             }
         }
-        let unused = self
-            .comparison_documents
-            .difference(&in_use)
-            .copied()
-            .collect::<Vec<_>>();
         let replacement = self.comparison_workspace_buffer(state);
-        for buffer in &unused {
-            self.comparison_documents.remove(buffer);
-            self.documents.discard_comparison(*buffer);
-            self.positions.retain(|(id, _), _| id != buffer);
-            self.initial_lines.retain(|(id, _), _| id != buffer);
+        let mut effects = Vec::new();
+        for buffer_id in self
+            .comparison_documents
+            .extract_if(.., |id| !in_use.contains(id))
+        {
+            self.documents.discard_comparison(buffer_id);
+            self.positions.retain(|(id, _), _| *id != buffer_id);
+            self.initial_lines.retain(|(id, _), _| *id != buffer_id);
             if let (Some(panes), Some(replacement)) = (&mut self.panes, replacement) {
-                panes.replace_buffer(*buffer, replacement);
+                panes.replace_buffer(buffer_id, replacement);
             }
+            effects.push(Effect::Command(CommandAction::ClosePageDocument {
+                buffer_id,
+                force: false,
+            }));
         }
-        unused
-            .into_iter()
-            .map(|buffer_id| {
-                Effect::Command(CommandAction::ClosePageDocument {
-                    buffer_id,
-                    force: false,
-                })
-            })
-            .collect()
+        effects
     }
 
     pub(super) fn close_document_comparison(&mut self) {

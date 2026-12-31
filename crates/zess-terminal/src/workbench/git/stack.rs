@@ -16,7 +16,7 @@ impl Workbench {
                 {
                     buffer_ids
                         .retain(|&id| self.documents.text(id).is_none_or(|text| !text.readonly()));
-                    buffer_ids.extend(self.git_save_targets());
+                    self.extend_git_save_targets(buffer_ids);
                     buffer_ids.sort_unstable();
                     buffer_ids.dedup();
                     if visible == project.visible {

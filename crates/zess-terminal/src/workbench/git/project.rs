@@ -3565,28 +3565,27 @@ impl Workbench {
         self.activate_git_project();
     }
 
-    pub(in crate::workbench) fn git_save_targets(&self) -> Vec<u64> {
+    pub(in crate::workbench) fn extend_git_save_targets(&self, targets: &mut impl Extend<u64>) {
         let Some(git) = &self.git else {
-            return Vec::new();
+            return;
         };
-        git.changes
-            .borrow()
-            .sections
-            .values()
-            .filter_map(|section| {
-                let document = section.content.as_ref().ok()?;
-                if !matches!(document.comparison, GitComparison::Unstaged { .. }) {
-                    return None;
-                }
-                let id = document.buffer_id;
-                self.documents
-                    .text(id)
-                    .is_none_or(|text| !text.readonly())
-                    .then_some(id)
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        targets.extend(
+            git.changes
+                .borrow()
+                .sections
+                .values()
+                .filter_map(|section| {
+                    let document = section.content.as_ref().ok()?;
+                    if !matches!(document.comparison, GitComparison::Unstaged { .. }) {
+                        return None;
+                    }
+                    let id = document.buffer_id;
+                    self.documents
+                        .text(id)
+                        .is_none_or(|text| !text.readonly())
+                        .then_some(id)
+                }),
+        );
     }
 
     pub(in crate::workbench) fn update_git_project(&mut self, state: &SessionSnapshot) {

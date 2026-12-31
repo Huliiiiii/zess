@@ -2337,7 +2337,7 @@ impl TextBuffer {
 
     fn paste_transaction(&self, id: u64, values: &[String], before: bool) -> Transaction {
         let slice = self.rope.slice(..);
-        let selection = self.views[&id].selection.clone();
+        let selection = &self.views[&id].selection;
         let linewise = values
             .iter()
             .any(|value| helix_core::line_ending::get_line_ending_of_str(value).is_some());

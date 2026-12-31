@@ -120,24 +120,17 @@ impl Yanks {
         }
     }
 
-    pub(super) fn cancel(&mut self) -> Vec<OperationCompletion> {
-        self.0
-            .drain(..)
-            .filter_map(|yank| {
-                yank.operation_id.map(|operation_id| OperationCompletion {
-                    operation_id,
-                    result: OperationResult::Cancelled,
-                })
+    pub(super) fn cancel(&mut self) -> impl Iterator<Item = OperationCompletion> {
+        self.0.drain(..).filter_map(|yank| {
+            yank.operation_id.map(|operation_id| OperationCompletion {
+                operation_id,
+                result: OperationResult::Cancelled,
             })
-            .collect()
+        })
     }
 
-    pub(super) fn poll(&mut self, services: &Services) -> Vec<PluginOutput> {
-        let mut outputs = Vec::new();
-        while let Some(output) = self.poll_next(services) {
-            outputs.push(output);
-        }
-        outputs
+    pub(super) fn poll(&mut self, services: &Services) -> impl Iterator<Item = PluginOutput> {
+        std::iter::from_fn(|| self.poll_next(services))
     }
 
     fn poll_next(&mut self, services: &Services) -> Option<PluginOutput> {

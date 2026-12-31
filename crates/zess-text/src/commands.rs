@@ -147,7 +147,7 @@ impl TextBuffer {
     }
 
     fn toggle_comments(&mut self, id: u64, command: TextCommand) -> Result<()> {
-        let selection = self.views[&id].selection.clone();
+        let selection = &self.views[&id].selection;
         let config = self.language.as_ref().map(LanguageAttachment::config);
         let line_tokens = config.and_then(|config| config.comment_tokens.as_deref());
         let block_tokens = config.and_then(|config| config.block_comment_tokens.as_deref());
@@ -160,24 +160,24 @@ impl TextBuffer {
         let transaction = if let Some(tokens) = &block_tokens
             && command == TextCommand::ToggleBlockComments
         {
-            comment::toggle_block_comments(&self.rope, &selection, tokens)
+            comment::toggle_block_comments(&self.rope, selection, tokens)
         } else if let Some(tokens) = &block_tokens
             && command == TextCommand::ToggleComments
         {
-            let split = comment::split_lines_of_selection(self.rope.slice(..), &selection);
+            let split = comment::split_lines_of_selection(self.rope.slice(..), selection);
             let (lines_commented, lines) =
                 comment::find_block_comments(tokens, self.rope.slice(..), &split);
             let (selection_commented, changes) =
-                comment::find_block_comments(tokens, self.rope.slice(..), &selection);
+                comment::find_block_comments(tokens, self.rope.slice(..), selection);
             if lines_commented {
                 comment::create_block_comment_transaction(&self.rope, &split, true, lines).0
             } else if selection_commented {
-                comment::create_block_comment_transaction(&self.rope, &selection, true, changes).0
+                comment::create_block_comment_transaction(&self.rope, selection, true, changes).0
             } else {
-                comment::toggle_line_comments(&self.rope, &selection, line_token)
+                comment::toggle_line_comments(&self.rope, selection, line_token)
             }
         } else {
-            comment::toggle_line_comments(&self.rope, &selection, line_token)
+            comment::toggle_line_comments(&self.rope, selection, line_token)
         };
         self.apply(id, transaction, None)?;
         self.views.get_mut(&id).unwrap().mode = TextMode::Normal;
@@ -581,7 +581,7 @@ impl TextBuffer {
 
     fn copy_selection_down(&mut self, id: u64, count: usize) {
         let slice = self.rope.slice(..);
-        let selection = self.views[&id].selection.clone();
+        let selection = &self.views[&id].selection;
         let mut ranges = SmallVec::with_capacity(selection.len() * (count + 1));
         let format = TextFormat::default();
         let annotations = TextAnnotations::default();
@@ -661,7 +661,7 @@ impl TextBuffer {
     fn apply_insert_command(&mut self, id: u64, command: TextCommand) -> Result<()> {
         match command {
             TextCommand::DeleteBackward | TextCommand::DeleteForward => {
-                let selection = self.views[&id].selection.clone();
+                let selection = &self.views[&id].selection;
                 let slice = self.rope.slice(..);
                 let transaction = Transaction::delete(
                     &self.rope,

@@ -1157,10 +1157,6 @@ impl Pages {
         false
     }
 
-    fn file_cache_entries(&self) -> Vec<PageCacheEntry> {
-        self.transport.file_cache.borrow().entries()
-    }
-
     fn invalidate_file_cache(
         &mut self,
         entries: &[PageCacheEntry],
@@ -1226,9 +1222,12 @@ impl Pages {
 
     pub(crate) fn cache_interest(&self) -> Option<ClientMessage> {
         let entries = self
-            .file_cache_entries()
-            .into_iter()
-            .chain(self.transport.render_cache.borrow().entries().cloned())
+            .transport
+            .file_cache
+            .borrow()
+            .entries()
+            .chain(self.transport.render_cache.borrow().entries())
+            .cloned()
             .collect::<HashSet<_>>();
         let mut announced = self.transport.announced_cache.borrow_mut();
         if announced.as_ref() == Some(&entries) {

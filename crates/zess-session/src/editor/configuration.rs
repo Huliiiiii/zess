@@ -112,6 +112,7 @@ impl Session {
                 .into_iter()
                 .map(|mode| self.identities.mode_name(mode.name).to_string()),
         );
+        let kinds = runtime.buffer_kinds();
         for mode in &modes {
             runtime.validate_bindings_for(&["global", "text"], mode)?;
             runtime.validate_bindings_for(&["global", "text", "preview"], mode)?;
@@ -120,8 +121,8 @@ impl Session {
             runtime.validate_bindings_for(&["global", "data", "help"], mode)?;
             runtime.validate_bindings_for(&["global", "data", "stack-manager"], mode)?;
             runtime.validate_bindings_for(&["global", "minibuffer"], mode)?;
-            for kind in runtime.buffer_kinds() {
-                runtime.validate_bindings_for(&["global", "data", &kind], mode)?;
+            for kind in &kinds {
+                runtime.validate_bindings_for(&["global", "data", kind], mode)?;
             }
         }
         Ok(runtime)

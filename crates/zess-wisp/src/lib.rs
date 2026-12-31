@@ -596,7 +596,7 @@ impl Reader {
                             .all(|op| op.value == values[1].value) =>
                 {
                     let operator = values[1].clone();
-                    let operands = values.into_iter().step_by(2).collect::<Vec<_>>();
+                    let operands = values.into_iter().step_by(2);
 
                     return Ok(Text::list(
                         std::iter::once(operator).chain(operands),

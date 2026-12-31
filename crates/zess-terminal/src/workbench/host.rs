@@ -72,12 +72,13 @@ fn selected_ids(selection: &ViewSelection, focused: bool) -> &[String] {
     }
 }
 
-fn items(
+fn render_items(
+    output: &mut Vec<FrameRow>,
     rows: &[SemanticRow],
     alignment: ColumnAlignment,
     viewport: &PreviewViewport,
     selected: &[String],
-) -> Vec<FrameRow> {
+) {
     let display: Vec<_> = rows
         .iter()
         .map(|row| DisplayRow {
@@ -97,7 +98,7 @@ fn items(
         })
         .collect();
     let columns = RowColumns::measure(&display, alignment);
-    item_rows(&display, &columns, viewport, selected, None)
+    output.extend(item_rows(&display, &columns, viewport, selected, None));
 }
 
 fn diff_rows(
@@ -105,7 +106,7 @@ fn diff_rows(
     view: &ViewSnapshot,
     viewport: &PreviewViewport,
     selected: &[String],
-) -> Vec<FrameRow> {
+) -> impl Iterator<Item = FrameRow> {
     let rendered = rows.iter().any(|row| !row.cells.is_empty());
     let digits = (!rendered).then(|| {
         rows.iter()
@@ -119,7 +120,7 @@ fn diff_rows(
     rows.iter()
         .skip(viewport.scroll)
         .take(viewport.height)
-        .map(|source| {
+        .map(move |source| {
             let spans = source
                 .cells
                 .first()
@@ -134,7 +135,6 @@ fn diff_rows(
                 selected.contains(&source.id),
             )
         })
-        .collect()
 }
 
 type PaneRows = (Vec<FrameRow>, Option<(u16, u16)>);
@@ -178,7 +178,7 @@ fn render_view(
     }
     let header_height = rows.len();
     let height = body_end - header_height;
-    let (body, cursor) = match &view.content {
+    let cursor = match &view.content {
         ViewContent::Text { lines } => {
             let metrics = view
                 .text_metrics
@@ -186,7 +186,7 @@ fn render_view(
                 .context("text view has no document metrics")?;
             ensure!(metrics.tab_width > 0, "text view has zero tab width");
             let gutter = gutter_width(options, metrics.line_count.to_string().len(), width);
-            text::render(
+            let (body, cursor) = text::render(
                 lines,
                 &TextViewport {
                     width,
@@ -200,9 +200,11 @@ fn render_view(
                     focused,
                     readonly: view.kind != "text",
                 },
-            )
+            );
+            rows.extend(body);
+            cursor
         }
-        ViewContent::Items { rows } => {
+        ViewContent::Items { rows: source } => {
             let viewport = PreviewViewport {
                 width,
                 height,
@@ -211,15 +213,20 @@ fn render_view(
                 ..Default::default()
             };
             let selected = selected_ids(&view.selection, focused);
-            let rows = if view.kind == "diff" {
-                diff_rows(rows, view, &viewport, selected)
+            if view.kind == "diff" {
+                rows.extend(diff_rows(source, view, &viewport, selected));
             } else {
-                items(rows, view.column_alignment, &viewport, selected)
-            };
-            (rows, None)
+                render_items(
+                    &mut rows,
+                    source,
+                    view.column_alignment,
+                    &viewport,
+                    selected,
+                );
+            }
+            None
         }
     };
-    rows.extend(body);
     rows.resize_with(body_end, FrameRow::default);
     if status {
         let spans = view
@@ -248,7 +255,8 @@ fn render_surface(
     let height = height - rows.len();
     match &surface.content {
         ViewContent::Items { rows: source } => {
-            rows.extend(items(
+            render_items(
+                &mut rows,
                 source,
                 surface.column_alignment,
                 &PreviewViewport {
@@ -259,7 +267,7 @@ fn render_surface(
                     ..Default::default()
                 },
                 &[],
-            ));
+            );
         }
         ViewContent::Text { lines } => {
             let metrics = surface

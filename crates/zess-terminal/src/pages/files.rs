@@ -27,8 +27,8 @@ use super::{
 pub(super) struct DirectoryCache(Cache<PageCacheEntry, Rc<FileTreeDirectory>>);
 
 impl DirectoryCache {
-    pub(super) fn entries(&self) -> Vec<PageCacheEntry> {
-        self.0.iter().map(|(entry, _)| entry.clone()).collect()
+    pub(super) fn entries(&self) -> impl Iterator<Item = &PageCacheEntry> {
+        self.0.iter().map(|(entry, _)| entry)
     }
 
     pub(super) fn invalidate(&mut self, entries: &[PageCacheEntry]) {

@@ -122,8 +122,8 @@ pub(crate) fn item_rows(
     viewport: &PreviewViewport,
     selected: &[String],
     jump: Option<&zess_ui::ItemJump>,
-) -> Vec<FrameRow> {
-    item_rows_with_labels(rows, columns, viewport, selected, |row, style| {
+) -> impl Iterator<Item = FrameRow> {
+    item_rows_with_labels(rows, columns, viewport, selected, move |row, style| {
         zess_ui::item_label(row, style, jump)
     })
 }
@@ -134,12 +134,12 @@ fn item_rows_with_labels(
     viewport: &PreviewViewport,
     selected: &[String],
     label: impl Fn(&DisplayRow, &RowStyle<'_>) -> Vec<Span>,
-) -> Vec<FrameRow> {
+) -> impl Iterator<Item = FrameRow> {
     rows.iter()
         .enumerate()
         .skip(viewport.scroll)
         .take(viewport.height)
-        .map(|(index, row)| {
+        .map(move |(index, row)| {
             let style = if selected.contains(&row.id) {
                 RowStyle::selected(&row.style)
             } else {
@@ -156,7 +156,6 @@ fn item_rows_with_labels(
                 ),
             }
         })
-        .collect()
 }
 
 // Each preview source owns its buffer and one local view.
