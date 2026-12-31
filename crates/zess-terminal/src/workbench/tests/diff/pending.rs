@@ -719,7 +719,8 @@ fn stage_single_line_hunk(
     state: &SessionSnapshot,
     buffer: u64,
     index: &IndexSnapshot,
-    line: usize,
+    original: std::ops::Range<usize>,
+    modified: std::ops::Range<usize>,
 ) -> u64 {
     for key in ["space", "g", "a"] {
         workbench.key(key, state, 100).unwrap();
@@ -738,8 +739,10 @@ fn stage_single_line_hunk(
     };
     assert_eq!((*buffer_id, *version), (buffer, 1));
     assert_eq!(request.index, index.index);
-    assert_eq!(request.lines.len(), 1);
-    assert_eq!(request.lines[0], line..=line);
+    assert_eq!(
+        request.changes,
+        [zess_git::LineChange { original, modified }]
+    );
     *sequence
 }
 
@@ -771,7 +774,7 @@ fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
         if selected {
             workbench.key("v", &state, 100).unwrap();
         }
-        let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0);
+        let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0..1, 0..1);
         assert_eq!(workbench.documents.position(7, 1).unwrap().0, 0);
 
         if motion == Some("mouse") {
@@ -825,7 +828,7 @@ fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
         if expected_row == 9 {
             let advanced = workbench.render(&state, 100, 7).unwrap();
             assert_eq!(advanced.cursor.unwrap().1, hit(&advanced, "new second").1);
-            let next = stage_single_line_hunk(&mut workbench, &state, 7, &written, 9);
+            let next = stage_single_line_hunk(&mut workbench, &state, 7, &written, 9..10, 9..10);
             assert_ne!(next, sequence);
         }
     }
@@ -878,7 +881,7 @@ fn staging_an_insertion_in_the_unstaged_view_advances_to_the_shifted_deletion() 
     command(&mut workbench, &state, "git.diff.show-unstaged");
     command(&mut workbench, &state, HunkMotion::First.id());
     let original = index_snapshot("note.txt", &"a".repeat(40), &index);
-    let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0);
+    let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0..0, 0..1);
     let written = index_snapshot("note.txt", "written", &format!("inserted\n{index}"));
     workbench
         .apply_document(
@@ -917,7 +920,7 @@ fn staging_an_insertion_in_the_unstaged_view_advances_to_the_shifted_deletion() 
     assert_eq!(baseline.view(BASELINE_VIEW).cursor().0, 9);
     let frame = workbench.render(&state, 100, 12).unwrap();
     assert_eq!(frame.cursor.unwrap().1, hit(&frame, "removed").1);
-    let next = stage_single_line_hunk(&mut workbench, &state, 7, &written, 9);
+    let next = stage_single_line_hunk(&mut workbench, &state, 7, &written, 9..10, 9..9);
     assert_ne!(next, sequence);
 }
 
@@ -929,7 +932,7 @@ fn staging_can_continue_in_the_next_file_while_the_previous_file_refreshes() {
     let original = index_snapshot("a.txt", &"a".repeat(40), "old a\n");
     show_project_file(&mut workbench, &state, &first, 7, &original.text, "new a\n");
     command(&mut workbench, &state, "git.sidebar.focus-editor");
-    let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0);
+    let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0..1, 0..1);
     let written = index_snapshot("a.txt", "written", "new a\n");
     workbench
         .apply_document(
@@ -962,5 +965,5 @@ fn staging_can_continue_in_the_next_file_while_the_previous_file_refreshes() {
     let moved = project_frame_with_deletion(&mut workbench, &state, "old b");
     assert_eq!(moved.cursor.unwrap().1, hit(&moved, "new b").1);
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
-    stage_single_line_hunk(&mut workbench, &state, 8, &index, 1);
+    stage_single_line_hunk(&mut workbench, &state, 8, &index, 1..2, 1..2);
 }

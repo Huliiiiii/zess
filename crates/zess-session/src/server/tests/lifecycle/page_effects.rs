@@ -527,7 +527,10 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
         version: original.version,
         request: DocumentStage {
             index: index.index.clone(),
-            lines: std::iter::once(0..=0).collect(),
+            changes: vec![zess_git::LineChange {
+                original: 0..1,
+                modified: 0..1,
+            }],
         },
     }));
     assert!(
@@ -543,7 +546,10 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
         version,
         request: DocumentStage {
             index: index.index.clone(),
-            lines: std::iter::once(0..=0).collect(),
+            changes: vec![zess_git::LineChange {
+                original: 0..1,
+                modified: 0..1,
+            }],
         },
     }));
     assert!(matches!(
@@ -560,7 +566,10 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
         version,
         request: DocumentStage {
             index: index.index,
-            lines: std::iter::once(0..=0).collect(),
+            changes: vec![zess_git::LineChange {
+                original: 0..1,
+                modified: 0..1,
+            }],
         },
     });
     client.send(&stage);
@@ -858,6 +867,7 @@ fn project_diff_stages_a_tracked_worktree_deletion_without_recreating_the_file()
             subscription_id: 1,
             path: target.path,
             index: baseline.index,
+            selection: zess_git::DeletionSelection::File,
         },
     );
     let result = client.result(1);

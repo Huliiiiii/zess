@@ -136,7 +136,7 @@ const exploration = explore([
     wait: (screen) => screen.some((row) => row.includes("Unstage hunk"))
       ? text("\x07 g")
       : undefined,
-    reached: (state) => has(state, "Stage or unstage lines"),
+    reached: (state) => has(state, "Toggle staged changes"),
   },
   {
     name: "selected-hunk-unstaged-in-place",

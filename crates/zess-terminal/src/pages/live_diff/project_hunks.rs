@@ -1,19 +1,6 @@
+use super::selection::{DiffSelection, touching};
 use super::*;
 use zess_protocol::resource::ProjectChange;
-
-// Compare both changes in live document coordinates. A deletion occupies
-// a boundary, so touching ranges count even if their intersection is empty.
-fn touching(change: &LineChange, unstaged: &[AlignedChange]) -> Range<usize> {
-    let start = unstaged.partition_point(|other| other.lines.modified.end < change.modified.start);
-    let end = unstaged.partition_point(|other| other.lines.modified.start <= change.modified.end);
-    start..end
-}
-
-fn exact(change: &LineChange, auxiliary: &[AlignedChange]) -> bool {
-    auxiliary
-        .first()
-        .is_some_and(|first| first.lines.modified == change.modified)
-}
 
 pub(super) fn marker(change: &LineChange, unstaged: &[AlignedChange]) -> HunkMarker {
     if touching(change, unstaged).is_empty() {
@@ -23,87 +10,28 @@ pub(super) fn marker(change: &LineChange, unstaged: &[AlignedChange]) -> HunkMar
     }
 }
 
-#[derive(Default)]
-pub(crate) struct ProjectHunks {
-    stage: Vec<LineChange>,
-    unstage: Vec<LineChange>,
-}
-
 impl ProjectHunks {
-    fn selected<'a>(
-        changes: impl Iterator<Item = &'a LineChange>,
-        unstaged: &[AlignedChange],
-    ) -> Self {
-        let mut selected = Self::default();
-        let mut staged_until = 0;
-        let mut previous_end = None;
-        for change in changes {
-            let overlap = touching(change, unstaged);
-            let first = overlap.start.max(staged_until);
-            selected.stage.extend(
-                unstaged[first..overlap.end]
-                    .iter()
-                    .map(|other| other.lines.clone()),
-            );
-            staged_until = overlap.end;
-
-            let auxiliary = &unstaged[overlap.clone()];
-            if exact(change, auxiliary) {
-                continue;
-            }
-
-            // In a gap the Index and document have identical lines, but the
-            // preceding unstaged hunk may have changed the line count.
-            let (index, live) = unstaged[..overlap.start].last().map_or((0, 0), |previous| {
-                (previous.lines.original.end, previous.lines.modified.end)
-            });
-            let mut start = index + (change.modified.start - live);
-            let mut end = index + (change.modified.end - live);
-            let mut live_end = change.modified.end;
-            if let (Some(first), Some(last)) = (auxiliary.first(), auxiliary.last()) {
-                start = start.min(first.lines.original.start);
-                live_end = live_end.max(last.lines.modified.end);
-                end = last.lines.original.end + (live_end - last.lines.modified.end);
-            }
-
-            // Shared unstaged changes join the selected hunks into one Index edit.
-            if previous_end.is_some_and(|previous| change.modified.start <= previous)
-                && let Some(previous) = selected.unstage.last_mut()
-            {
-                previous.original.end = change.original.end;
-                previous.modified.end = end;
-            } else {
-                selected.unstage.push(LineChange {
-                    original: change.original.clone(),
-                    modified: start..end,
-                });
-            }
-            previous_end = Some(live_end);
-        }
-        selected
-    }
-
-    pub(crate) const fn can_stage(&self) -> bool {
-        !self.stage.is_empty()
-    }
-
-    pub(crate) const fn can_unstage(&self) -> bool {
-        !self.unstage.is_empty()
-    }
-
-    pub(crate) const fn is_empty(&self) -> bool {
-        !self.can_stage() && !self.can_unstage()
-    }
-
     pub(crate) fn deletion<'a>(
         &self,
         unstaged: &'a Editor,
-    ) -> Result<(&'a str, &'a IndexIdentity)> {
+    ) -> Result<(&'a str, &'a IndexIdentity, zess_git::DeletionSelection)> {
         ensure!(self.can_stage(), "select an unstaged deletion");
         let Source::WorktreeDeletion(index) = &unstaged.source else {
             anyhow::bail!("open a deletion comparison to stage a deleted file");
         };
-        Ok((unstaged.worktree_path(), index))
+        let selection = if self.unstaged.len() == 1
+            && self.unstaged[0].original.start == 0
+            && unstaged
+                .published
+                .index
+                .line_to_char(self.unstaged[0].original.end)
+                == unstaged.published.index.rope().len_chars()
+        {
+            zess_git::DeletionSelection::File
+        } else {
+            zess_git::DeletionSelection::Lines(self.unstaged.clone())
+        };
+        Ok((unstaged.worktree_path(), index, selection))
     }
 
     pub(crate) fn stage(&self, unstaged: &Editor, documents: &mut Documents) -> Result<()> {
@@ -112,19 +40,7 @@ impl ProjectHunks {
             unstaged.section_layout_ready(documents),
             "wait for the Git comparison to finish"
         );
-        let last = documents
-            .line_count(unstaged.pane.buffer_id)
-            .context("document has not loaded")?
-            .saturating_sub(1);
-        let lines = self
-            .stage
-            .iter()
-            .map(|change| {
-                let rows = change.modified_rows(last);
-                rows.start..=rows.end - 1
-            })
-            .collect();
-        unstaged.stage_selected_worktree_lines(documents, lines)
+        unstaged.stage_selected_changes(documents, self.unstaged.clone())
     }
 
     pub(crate) fn restore(&self, unstaged: &Editor, documents: &mut Documents) -> Result<()> {
@@ -135,16 +51,18 @@ impl ProjectHunks {
                 && unstaged.baseline_confirmed(),
             "wait for the Git comparison to finish"
         );
-        for change in self.stage.iter().rev() {
-            unstaged.restore_change(change, documents)?;
-        }
-        Ok(())
+        restore_worktree_changes(
+            unstaged.pane,
+            documents,
+            &unstaged.published.index.text(),
+            &self.unstaged,
+        )
     }
 
     pub(crate) fn unstage(&self, staged: &Editor, documents: &Documents) -> Result<ProjectChange> {
         ensure!(self.can_unstage(), "select a staged hunk");
         ensure!(
-            staged.section_layout_ready(documents),
+            staged.pending_baseline.is_none() && documents.text(staged.pane.buffer_id).is_some(),
             "wait for the Git comparison to finish"
         );
         let Source::Staged {
@@ -157,12 +75,12 @@ impl ProjectHunks {
         let revision = patch_revision.context("No staged text hunks to unstage")?;
         let target = staged.target.clone();
         let mut rows = Vec::new();
-        for change in &self.unstage {
+        for change in &self.staged {
             let Some(covered) = covered_hunks(change, hunks) else {
                 return Ok(ProjectChange::Unstage {
                     revision,
                     target,
-                    ranges: self.unstage.clone(),
+                    ranges: self.staged.clone(),
                 });
             };
             rows.extend(covered.iter().map(|hunk| hunk.rows.clone()));
@@ -214,14 +132,95 @@ impl Editor {
         &self,
         documents: &Documents,
         selection: Option<&SectionSelection>,
+        combined: Option<(&Editor, &Editor)>,
     ) -> Result<ProjectHunks> {
         ensure!(
             self.section_layout_ready(documents),
             "wait for the Git comparison to finish"
         );
+        let lines = self.project_lines(documents, selection)?;
+        if let Some((staged, unstaged)) = combined {
+            ensure!(
+                staged.section_layout_ready(documents)
+                    && unstaged.section_layout_ready(documents)
+                    && documents
+                        .text(staged.pane.buffer_id)
+                        .is_some_and(|snapshot| snapshot.rope() == unstaged.published.index.rope()),
+                "wait for the Git comparison to finish"
+            );
+            return Ok(lines.on_index(
+                self.project_hunks(),
+                &staged.published,
+                &unstaged.published,
+            ));
+        }
+        ensure!(
+            self.published.unstaged_changes.is_none(),
+            "wait for the Git comparison to finish"
+        );
+        let changes = if lines.is_cursor() {
+            lines
+                .intersecting_hunks(self.project_hunks())
+                .cloned()
+                .collect()
+        } else if self.published.section_diff.is_some()
+            || !self
+                .published
+                .changes
+                .iter()
+                .any(|change| section_diff::is_replacement(&change.lines))
+        {
+            lines.changes(self.published.split_changes())
+        } else {
+            let current = documents
+                .text(self.pane.buffer_id)
+                .context("document has not loaded")?;
+            let split = section_diff::SectionDiff::split_changes(
+                &self.published.index,
+                current,
+                &self.published.changes,
+            );
+            lines.changes(&split)
+        };
+        Ok(ProjectHunks::for_side(changes, self.target().0))
+    }
+
+    pub(crate) fn selected_changes(&self, documents: &Documents) -> Result<ProjectHunks> {
+        if matches!(self.source, Source::Staged { .. }) && !self.in_select_mode(documents) {
+            let (source, line) = self.cursor_source_line(documents)?;
+            let (_, hunk) = self
+                .staged_hunk_at(source, line, documents)
+                .map_err(anyhow::Error::msg)?;
+            return Ok(ProjectHunks::for_side(
+                vec![hunk.change.clone()],
+                DiffSide::Staged,
+            ));
+        }
+        self.project_selection(documents, None, None)
+    }
+
+    fn project_lines(
+        &self,
+        documents: &Documents,
+        selection: Option<&SectionSelection>,
+    ) -> Result<DiffSelection> {
         let current = documents
             .text(self.pane.buffer_id)
             .context("document has not loaded")?;
+        let Some(selection) = selection else {
+            return Ok(if self.focus.is_baseline() {
+                DiffSelection {
+                    original: selected_source_lines(&self.published.index, BASELINE_VIEW),
+                    modified: SelectedLines::Ranges(Vec::new()),
+                }
+            } else {
+                DiffSelection {
+                    original: SelectedLines::Ranges(Vec::new()),
+                    modified: selected_source_lines(current, self.pane.view_id),
+                }
+            });
+        };
+
         let mut original_lines = Vec::new();
         let mut current_lines = Vec::new();
         let mut select = |source, range: &Range<usize>| {
@@ -241,12 +240,12 @@ impl Editor {
             );
         };
         match selection {
-            Some(SectionSelection::Source { source, range }) => select(*source, range),
-            Some(SectionSelection::Unified {
+            SectionSelection::Source { source, range } => select(*source, range),
+            SectionSelection::Unified {
                 layout,
                 original,
                 current,
-            }) => {
+            } => {
                 if let Some(range) = original {
                     for (_, deletion) in self.unified_deletions(documents, *layout, range.clone()) {
                         select(SectionSource::Baseline, &deletion);
@@ -256,32 +255,10 @@ impl Editor {
                     select(SectionSource::Current, range);
                 }
             }
-            None => {
-                if self.focus.is_baseline() {
-                    original_lines = selected_source_lines(&self.published.index, BASELINE_VIEW);
-                } else {
-                    current_lines = selected_source_lines(current, self.pane.view_id);
-                }
-            }
         }
-
-        let selected = self.project_hunks().filter(|change| {
-            (!change.original.is_empty() && intersects_selection(&change.original, &original_lines))
-                || (!change.modified.is_empty()
-                    && intersects_selection(&change.modified, &current_lines))
-        });
-        if let Some(unstaged) = &self.published.unstaged_changes {
-            Ok(ProjectHunks::selected(selected, unstaged))
-        } else if matches!(self.source, Source::Staged { .. }) {
-            Ok(ProjectHunks {
-                stage: Vec::new(),
-                unstage: selected.cloned().collect(),
-            })
-        } else {
-            Ok(ProjectHunks {
-                stage: selected.cloned().collect(),
-                unstage: Vec::new(),
-            })
-        }
+        Ok(DiffSelection {
+            original: SelectedLines::Ranges(original_lines),
+            modified: SelectedLines::Ranges(current_lines),
+        })
     }
 }

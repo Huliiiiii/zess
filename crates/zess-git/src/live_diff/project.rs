@@ -11,33 +11,8 @@ pub enum ProjectEdit {
     StageDeletion {
         path: String,
         index: IndexIdentity,
+        selection: DeletionSelection,
     },
-}
-
-fn restore_ranges(head: &str, staged: &str, ranges: &[LineChange]) -> Result<String> {
-    let original = head.split_inclusive('\n').collect::<Vec<_>>();
-    let modified = staged.split_inclusive('\n').collect::<Vec<_>>();
-    let mut result = String::new();
-    let mut head_end = 0;
-    let mut index_end = 0;
-    for range in ranges {
-        ensure!(
-            head_end <= range.original.start
-                && range.original.start <= range.original.end
-                && range.original.end <= original.len()
-                && index_end <= range.modified.start
-                && range.modified.start <= range.modified.end
-                && range.modified.end <= modified.len(),
-            "invalid project diff line ranges"
-        );
-        result.extend(modified[index_end..range.modified.start].iter().copied());
-        result.extend(original[range.original.clone()].iter().copied());
-        head_end = range.original.end;
-        index_end = range.modified.end;
-    }
-    result.extend(modified[index_end..].iter().copied());
-    ensure!(result != staged, "No Git changes selected");
-    Ok(result)
 }
 
 impl Repository {
@@ -72,8 +47,10 @@ impl Repository {
                     ProjectEdit::StageDeletion {
                         path,
                         index: expected,
+                        selection,
                     } => {
                         let document = self.path(path)?;
+                        self.ensure_worktree_file_deleted(&document)?;
                         let (root, current, path) = self.index_location(&document, execution)?;
                         ensure!(
                             current == expected.index
@@ -84,7 +61,14 @@ impl Repository {
                                     == expected.entry,
                             "Git index changed; refresh the comparison and select again"
                         );
-                        self.update_stage_zero(&root, index, &path, None, execution)?;
+                        let entry = self.selected_deletion(
+                            &root,
+                            expected,
+                            selection,
+                            stage_changes,
+                            execution,
+                        )?;
+                        self.update_stage_zero(&root, index, &path, entry.as_ref(), execution)?;
                     }
                 }
             }
@@ -113,28 +97,26 @@ impl Repository {
             patch.as_deref() == Some(raw),
             "Git diff changed; refreshed preview, select the changes again"
         );
-        ensure!(!ranges.is_empty(), "No Git changes selected");
         let (root, _, path) = self.index_location(&self.path(&target.path)?, execution)?;
         let header = raw.lines().take_while(|line| !line.starts_with("@@ "));
 
-        // A primary hunk can span just one line of a recreated file. If either
-        // blob is absent, undo the file creation or deletion as a whole.
-        if header
-            .clone()
-            .any(|line| line.starts_with("new file mode "))
+        let text = restore_ranges(&original, &staged, ranges)?;
+        if text.is_empty()
+            && header
+                .clone()
+                .any(|line| line.starts_with("new file mode "))
         {
             return self.update_stage_zero(&root, index, &path, None, execution);
         }
-        let (mode, text) =
-            if let Some(entry) = self.read_index_entry(&root, index, &path, execution)? {
-                (entry.mode, restore_ranges(&original, &staged, ranges)?)
-            } else {
-                let mode = header
-                    .filter_map(|line| line.strip_prefix("deleted file mode "))
-                    .find(|mode| matches!(*mode, "100644" | "100755"))
-                    .context("missing Git file mode")?;
-                (mode.to_owned(), original)
-            };
+        let mode = if let Some(entry) = self.read_index_entry(&root, index, &path, execution)? {
+            entry.mode
+        } else {
+            header
+                .filter_map(|line| line.strip_prefix("deleted file mode "))
+                .find(|mode| matches!(*mode, "100644" | "100755"))
+                .context("missing Git file mode")?
+                .to_owned()
+        };
 
         // Both inputs are repository blobs. Running clean filters here would transform them twice.
         let command = self.live_diff_command(&root, index, &["hash-object", "-w", "--stdin"]);

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::time::Instant;
 
+use crate::documents::select_with_mouse;
 use crate::presentation::{ChangedLineStyle, gutter_width, header_style, line_number_text};
 use crate::statusline::{Target, loading_text};
 use anyhow::Result;
@@ -834,8 +835,7 @@ impl Workbench {
                     && !self.documents.is_reloading(doc.buffer_id)
                 {
                     self.documents.edit(doc.buffer_id, doc.view_id, |text| {
-                        text.select_at(doc.view_id, position, extend);
-                        Ok(TextEffect::default())
+                        select_with_mouse(text, doc.view_id, position, extend)
                     })?;
                     if let Some(command) = command {
                         self.click_command(&command, state, effects)?;

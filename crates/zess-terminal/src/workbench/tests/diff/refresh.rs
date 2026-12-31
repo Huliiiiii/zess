@@ -607,6 +607,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
             baseline: fresh_baseline.clone(),
         },
     );
+    wait_for_file_gutter(&mut workbench, &state, pane);
     command(&mut workbench, &state, "diff.apply-selection");
     let requests = workbench.documents.requests();
     assert!(matches!(
@@ -1066,7 +1067,7 @@ fn resizing_a_pending_section_keeps_the_next_file_interactive() {
     let requests = workbench.documents.requests();
     assert!(
         matches!(requests.as_slice(),
-            [DocumentRequest::Edit { buffer_id: 7, .. }, DocumentRequest::Stage { buffer_id: 8, request, .. }] if request.lines == std::slice::from_ref(&(0..=0))
+            [DocumentRequest::Edit { buffer_id: 7, .. }, DocumentRequest::Stage { buffer_id: 8, request, .. }] if request.changes == [zess_git::LineChange { original: 0..1, modified: 0..1 }]
         ),
         "{requests:?}"
     );

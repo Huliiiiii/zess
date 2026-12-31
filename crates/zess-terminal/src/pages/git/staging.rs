@@ -461,7 +461,7 @@ impl Pages {
                 let entry =
                     single_entry(snapshot, path).filter(|entry| can_predict_status(entry, false));
                 let file_side = entry.and_then(|_| match action {
-                    CommandAction::StageWorktreeDeletion { .. } => Some(DiffSide::Staged),
+                    CommandAction::StageWorktreeDeletion { selection: zess_git::DeletionSelection::File, .. } => Some(DiffSide::Staged),
                     CommandAction::ApplyPagePatch { request, .. } if covers_file == Some(true) => {
                         Some(match request.side {
                             DiffSide::Staged => DiffSide::Unstaged,

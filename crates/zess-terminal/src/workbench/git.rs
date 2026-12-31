@@ -7,7 +7,6 @@ use zess_ui::Frame;
 use super::{presentation::add_subframe, *};
 use crate::pages::live_diff::{
     BASELINE_VIEW, ComparisonLines, Editor as DiffEditor, FileViewport, Layout, SectionSource,
-    has_explicit_selection,
 };
 use crate::statusline::loading_text;
 
@@ -1406,20 +1405,20 @@ impl Workbench {
     }
 
     pub(super) fn git_has_selection(&self, state: &SessionSnapshot) -> bool {
+        if let Some(mode) = self.git_project_selection_mode() {
+            return mode == "select";
+        }
         if self.active_git_comparison()
             && let Some(git) = &self.git
         {
-            return self.active_git_project()
-                && git.project().is_some_and(ProjectDiff::has_text_selection)
-                || git
-                    .active_editor(self.active_pane().unwrap())
-                    .is_some_and(|editor| editor.has_selection(&self.documents));
+            return self
+                .active_pane()
+                .and_then(|pane| git.active_editor(pane))
+                .is_some_and(|editor| editor.in_select_mode(&self.documents));
         }
-        self.active_document(state).is_some_and(|pane| {
-            self.documents
-                .text(pane.buffer_id)
-                .is_some_and(|text| has_explicit_selection(text, pane.view_id))
-        })
+        self.active_document(state)
+            .and_then(|pane| self.documents.mode(pane.buffer_id, pane.view_id))
+            == Some("select")
     }
 
     pub(super) fn git_selection_side(&self, state: &SessionSnapshot) -> Option<DiffSide> {
@@ -1439,6 +1438,9 @@ impl Workbench {
             return editor.selection_side(&self.documents);
         }
         let pane = self.active_document(state)?;
+        if !self.git_gutter_is_ready(pane, state) {
+            return None;
+        }
         self.git_gutter_lines(pane, state)?
             .has_selected_changes(pane, &self.documents)
             .then_some(DiffSide::Unstaged)
@@ -1955,26 +1957,43 @@ impl Workbench {
                 "wait for Git to finish updating this file"
             );
         }
+        let selection = comparison.in_select_mode(&self.documents);
         match name {
+            "git.diff.restore-hunk" if selection => {
+                let changes = comparison.selected_changes(&self.documents)?;
+                project::restore_project_hunk(
+                    &changes,
+                    comparison,
+                    &mut self.documents,
+                    subscription,
+                    effects,
+                )?;
+                if !comparison.is_worktree_deleted() {
+                    self.keep_edited_document(pane);
+                }
+            }
             "diff.apply-selection" | "git.diff.stage-hunk" if comparison.is_worktree_deleted() => {
-                let (path, index) = if name == "git.diff.stage-hunk" {
-                    comparison.deleted_file_hunk()?
-                } else {
-                    comparison.stage_worktree_deletion()?
-                };
+                let (path, index, selection) = comparison
+                    .selected_changes(&self.documents)?
+                    .deletion(comparison)?;
                 let subscription_id = subscription.context("Git sidebar is disconnected")?;
                 effects.push(Effect::Command(CommandAction::StageWorktreeDeletion {
                     subscription_id,
                     path: path.into(),
                     index: index.clone(),
+                    selection,
                 }));
             }
-            "diff.apply-selection" if comparison.target().0 == DiffSide::Unstaged => {
-                comparison.stage(&mut self.documents)?;
-                comparison.prepare_stage_jump(&self.documents);
-            }
-            "git.diff.stage-hunk" => {
-                comparison.stage_hunk(&mut self.documents)?;
+            "diff.apply-selection" | "git.diff.stage-hunk"
+                if comparison.target().0 == DiffSide::Unstaged =>
+            {
+                if selection {
+                    comparison
+                        .selected_changes(&self.documents)?
+                        .stage(comparison, &mut self.documents)?;
+                } else {
+                    comparison.stage_hunk(&mut self.documents)?;
+                }
                 comparison.prepare_stage_jump(&self.documents);
             }
             "git.diff.restore-hunk" if comparison.is_worktree_deleted() => {
@@ -1984,6 +2003,7 @@ impl Workbench {
                     subscription_id,
                     path: path.into(),
                     index: index.clone(),
+                    selection: zess_git::DeletionSelection::File,
                 }));
             }
             "git.diff.restore-hunk" => {
@@ -1991,17 +2011,19 @@ impl Workbench {
                 self.keep_edited_document(pane);
             }
             "diff.apply-selection" | "git.diff.unstage-hunk" => {
-                let request = if name == "git.diff.unstage-hunk" {
-                    comparison.staged_hunk_patch(&self.documents)?
+                let change = if selection {
+                    comparison.unstage_selection(&self.documents)?
                 } else {
-                    comparison.staged_patch(&self.documents)?
+                    zess_protocol::resource::ProjectChange::Patch(
+                        comparison.staged_hunk_patch(&self.documents)?,
+                    )
                 };
                 let subscription_id = subscription.context("Git sidebar is disconnected")?;
                 comparison.cancel_hunk_navigation();
-                effects.push(Effect::Command(CommandAction::ApplyPagePatch {
+                effects.push(Effect::Command(project::project_change_command(
                     subscription_id,
-                    request,
-                }));
+                    vec![change],
+                )));
             }
             "reload" if comparison.active_baseline().is_some() => {
                 anyhow::bail!("buffer is read-only");

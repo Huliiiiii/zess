@@ -155,14 +155,13 @@ impl SectionDiff {
             .extend(pairs.into_iter().map(|(line, change, _)| (line, change)));
     }
 
-    pub(super) fn new(
+    fn project_lines(
+        &mut self,
         original: &TextBuffer,
         current: &TextBuffer,
         changes: &[AlignedChange],
-        combined: bool,
-    ) -> Self {
-        let mut result = Self::default();
-        let mut edits = Vec::new();
+        edits: &mut Vec<LineChange>,
+    ) -> Vec<LineChange> {
         let mut projected = Vec::new();
         for change in changes {
             let group = &change.lines;
@@ -186,7 +185,7 @@ impl SectionDiff {
                 let end = hunk.as_ref().map_or(group.original.end, |hunk| {
                     group.original.start + hunk.before.start as usize
                 });
-                result.align_indentation(original, current, old..end, new, &mut projected);
+                self.align_indentation(original, current, old..end, new, &mut projected);
                 new += end - old;
                 old = end;
                 let Some(hunk) = hunk else { break };
@@ -200,6 +199,27 @@ impl SectionDiff {
                 edits.push(lines);
             }
         }
+        projected
+    }
+
+    pub(super) fn split_changes(
+        original: &TextBuffer,
+        current: &TextBuffer,
+        changes: &[AlignedChange],
+    ) -> Vec<AlignedChange> {
+        let projected = Self::default().project_lines(original, current, changes, &mut Vec::new());
+        AlignedChange::project(alignment::align(original, current, &projected))
+    }
+
+    pub(super) fn new(
+        original: &TextBuffer,
+        current: &TextBuffer,
+        changes: &[AlignedChange],
+        combined: bool,
+    ) -> Self {
+        let mut result = Self::default();
+        let mut edits = Vec::new();
+        let projected = result.project_lines(original, current, changes, &mut edits);
         // A shared blank line can separate a deletion from a rewritten return
         // value. Match words across it without moving the line or its Git marker.
         for group in edits.chunk_by(|a, b| {
@@ -238,12 +258,7 @@ impl SectionDiff {
                 );
             }
         }
-        let mut split = Vec::with_capacity(projected.len());
-        // Bound the total character comparisons across all replacements in this file.
-        let mut remaining = 1_048_576;
-        for change in &projected {
-            alignment::align(original, current, change, &mut remaining, &mut split);
-        }
+        let split = alignment::align(original, current, &projected);
         // The right column visits deletions isolated by line alignment, but
         // skips padding within a replacement that still spans both sources.
         result.split_deletions = AlignedChange::project(

@@ -2196,16 +2196,26 @@ impl TextBuffer {
         lines: std::ops::Range<usize>,
         replacement: String,
     ) -> Result<TextEffect> {
+        self.replace_line_ranges(id, std::iter::once((lines, replacement)))
+    }
+
+    pub fn replace_line_ranges(
+        &mut self,
+        id: u64,
+        replacements: impl Iterator<Item = (std::ops::Range<usize>, String)>,
+    ) -> Result<TextEffect> {
         anyhow::ensure!(!self.readonly, "buffer is read-only");
         self.ensure_view(id);
         let previous = self.version;
         let transaction = Transaction::change(
             &self.rope,
-            std::iter::once((
-                self.rope.line_to_char(lines.start),
-                self.rope.line_to_char(lines.end),
-                (!replacement.is_empty()).then_some(replacement.into()),
-            )),
+            replacements.map(|(lines, replacement)| {
+                (
+                    self.rope.line_to_char(lines.start),
+                    self.rope.line_to_char(lines.end),
+                    (!replacement.is_empty()).then_some(replacement.into()),
+                )
+            }),
         );
         self.apply_as_group(id, transaction)?;
         Ok(TextEffect {

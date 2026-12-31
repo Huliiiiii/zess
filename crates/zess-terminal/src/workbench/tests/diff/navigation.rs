@@ -824,7 +824,7 @@ fn project_diff_shows_an_unavailable_file_and_keeps_other_files_accessible() {
     command(&mut workbench, &state, "diff.apply-selection");
     assert!(matches!(
         workbench.documents.requests().as_slice(),
-        [DocumentRequest::Stage { buffer_id: 7, request, .. }] if request.lines == std::slice::from_ref(&(0..=0))
+        [DocumentRequest::Stage { buffer_id: 7, request, .. }] if request.changes == [zess_git::LineChange { original: 0..1, modified: 0..1 }]
     ));
 }
 
@@ -1391,7 +1391,7 @@ fn unified_project_diff_moves_through_removed_lines_and_preserves_the_target_col
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id: 7, request, .. }]
-            if request.lines == std::slice::from_ref(&(4..=4))
+            if request.changes == [zess_git::LineChange { original: 5..7, modified: 4..5 }]
     ));
 }
 

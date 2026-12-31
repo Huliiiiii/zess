@@ -679,7 +679,7 @@ impl Workbench {
             .map(|index| scopes.remove(index));
         let git_operations_start = scopes.len();
         if self.active_draft().is_none() && matches!(mode, ModeId::NORMAL | ModeId::SELECT) {
-            self.git_operation_key_scopes(state, &mut scopes);
+            self.git_operation_key_scopes(state, mode, &mut scopes);
         }
         let git_operations = git_operations_start..scopes.len();
         scopes.extend(project_scope);
@@ -696,7 +696,14 @@ impl Workbench {
         }
     }
 
-    fn git_operation_key_scopes(&self, state: &SessionSnapshot, scopes: &mut Vec<KeyScopeId>) {
+    fn git_operation_key_scopes(
+        &self,
+        state: &SessionSnapshot,
+        mode: ModeId,
+        scopes: &mut Vec<KeyScopeId>,
+    ) {
+        use git::CursorHunk;
+
         let scope_id = |name: &str| self.pages.identities().intern_scope(name);
         if let Some(git) = self
             .git
@@ -733,16 +740,16 @@ impl Workbench {
         {
             return;
         }
-        if self.git_has_selection(state) {
-            if let Some(side) = self.git_selection_side(state) {
-                scopes.push(scope_id(match side {
-                    DiffSide::Staged => "git-selection-staged",
-                    DiffSide::Unstaged => "git-selection-unstaged",
-                }));
-            }
-        } else if let Some(hunk) = self.git_cursor_hunk(state) {
-            use git::CursorHunk;
-            scopes.push(match hunk {
+        let target = if mode == ModeId::SELECT && !self.active_git_project() {
+            self.git_selection_side(state).map(CursorHunk::Exact)
+        } else {
+            self.git_cursor_hunk(state)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        if mode == ModeId::NORMAL {
+            scopes.push(match target {
                 CursorHunk::Exact(DiffSide::Unstaged) if self.git_hunk_is_file_deletion() => {
                     scope_id("git-hunk-deleted-file")
                 }
@@ -750,6 +757,25 @@ impl Workbench {
                 CursorHunk::Exact(DiffSide::Staged) => scope_id("git-hunk-staged"),
                 CursorHunk::Overlap => scope_id("git-hunk-overlap"),
             });
+            return;
+        }
+        if matches!(
+            target,
+            CursorHunk::Exact(DiffSide::Unstaged) | CursorHunk::Overlap
+        ) {
+            scopes.extend([
+                scope_id("git-hunk-unstaged"),
+                scope_id("git-selection-unstaged"),
+            ]);
+        }
+        if matches!(
+            target,
+            CursorHunk::Exact(DiffSide::Staged) | CursorHunk::Overlap
+        ) {
+            scopes.extend([
+                scope_id("git-hunk-staged"),
+                scope_id("git-selection-staged"),
+            ]);
         }
     }
 

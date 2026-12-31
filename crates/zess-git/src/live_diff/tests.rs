@@ -3,7 +3,8 @@ use std::{fs, path::Path, process::Output};
 use zess_platform::ProcessSpec;
 
 use crate::{
-    ComparisonContent, Execution, IndexSnapshot, LineChange, StagedLines,
+    ComparisonContent, DeletionSelection, Execution, IndexSnapshot, LineChange, ProjectEdit,
+    StagedLines,
     tests::{Execute, Repository},
 };
 
@@ -34,7 +35,14 @@ fn staging_a_worktree_deletion_removes_only_that_index_entry() {
         assert_eq!(snapshot.text, content);
 
         repository
-            .stage_worktree_deletion(&path, &snapshot.index, &Execute)
+            .apply_project_changes(
+                &[ProjectEdit::StageDeletion {
+                    path: "file".into(),
+                    index: snapshot.index,
+                    selection: DeletionSelection::File,
+                }],
+                &Execute,
+            )
             .unwrap();
 
         assert_eq!(
@@ -62,7 +70,14 @@ fn staging_a_worktree_deletion_refuses_a_restored_file() {
     fs::write(&path, "restored but unstaged\n").unwrap();
 
     let error = repository
-        .stage_worktree_deletion(&path, &snapshot.index, &Execute)
+        .apply_project_changes(
+            &[ProjectEdit::StageDeletion {
+                path: "file".into(),
+                index: snapshot.index,
+                selection: DeletionSelection::File,
+            }],
+            &Execute,
+        )
         .unwrap_err();
 
     assert!(error.to_string().contains("no longer deleted"));
@@ -91,20 +106,58 @@ fn restoring_a_worktree_deletion_recreates_only_the_missing_file_from_the_index(
     };
 
     repository
-        .restore_worktree_deletion(&path, &snapshot.index, &Execute)
+        .restore_worktree_deletion(&path, &snapshot.index, &DeletionSelection::File, &Execute)
         .unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), snapshot.text);
     assert_eq!(repo.git(&["ls-files", "--stage"]), indexed);
 
     fs::write(&path, "new worktree contents\n").unwrap();
     let error = repository
-        .restore_worktree_deletion(&path, &snapshot.index, &Execute)
+        .restore_worktree_deletion(&path, &snapshot.index, &DeletionSelection::File, &Execute)
         .unwrap_err();
     assert!(error.to_string().contains("no longer deleted"));
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         "new worktree contents\n"
     );
+}
+
+#[test]
+fn a_partial_worktree_deletion_changes_only_the_selected_lines_on_the_requested_side() {
+    let repo = Repository::new();
+    repo.commit("first\nsecond\nthird\n");
+    let path = repo.0.join("file");
+    fs::remove_file(&path).unwrap();
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let ComparisonContent::Text(snapshot) = repository
+        .deleted_worktree_snapshot(&path, &Execute)
+        .unwrap()
+    else {
+        panic!("expected a text index snapshot");
+    };
+    let selection = DeletionSelection::Lines(vec![LineChange {
+        original: 1..2,
+        modified: 0..0,
+    }]);
+    repository
+        .restore_worktree_deletion(&path, &snapshot.index, &selection, &Execute)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+    assert_eq!(repo.git(&["show", ":file"]), "first\nsecond\nthird\n");
+
+    fs::remove_file(&path).unwrap();
+    repository
+        .apply_project_changes(
+            &[ProjectEdit::StageDeletion {
+                path: "file".into(),
+                index: snapshot.index,
+                selection,
+            }],
+            &Execute,
+        )
+        .unwrap();
+    assert_eq!(repo.git(&["show", ":file"]), "first\nthird\n");
+    assert!(!path.exists());
 }
 
 #[test]
@@ -142,7 +195,10 @@ fn live_document_stages_selected_text_into_the_index_only() {
             &path,
             "FIRST\r\nSECOND\r\nthird\r\n",
             original.index,
-            std::slice::from_ref(&(0..=0)),
+            &[LineChange {
+                original: 0..1,
+                modified: 0..1,
+            }],
             &Execute,
         )
         .unwrap();
@@ -181,7 +237,10 @@ fn staging_selected_lines_adds_only_those_lines_from_an_untracked_file() {
             &path,
             "first\nsecond\n",
             original.index,
-            std::slice::from_ref(&(1..=1)),
+            &[LineChange {
+                original: 0..0,
+                modified: 1..2,
+            }],
             &Execute,
         )
         .unwrap();
@@ -220,7 +279,10 @@ fn a_staged_rename_in_a_nested_workspace_tracks_edits_against_the_original_file(
             &path,
             &edited,
             renamed.index,
-            std::slice::from_ref(&(1..=1)),
+            &[LineChange {
+                original: 1..2,
+                modified: 1..2,
+            }],
             &Execute,
         )
         .unwrap();
@@ -261,7 +323,10 @@ fn a_stage_receipt_uses_the_rename_classification_after_the_write() {
             &path,
             "north\nred\ngreen\nblue\n",
             renamed.index,
-            std::slice::from_ref(&(1..=3)),
+            &[LineChange {
+                original: 1..4,
+                modified: 1..4,
+            }],
             &Execute,
         )
         .unwrap();
@@ -331,7 +396,10 @@ fn a_binary_head_does_not_prevent_comparing_or_staging_a_text_index() {
             &path,
             "edited\n",
             baseline.index,
-            std::slice::from_ref(&(0..=0)),
+            &[LineChange {
+                original: 0..1,
+                modified: 0..1,
+            }],
             &Execute,
         )
         .unwrap();
@@ -354,7 +422,10 @@ fn staging_selected_lines_respects_an_ignored_parent_directory() {
             &path,
             "first\nsecond\n",
             original.index,
-            std::slice::from_ref(&(1..=1)),
+            &[LineChange {
+                original: 0..0,
+                modified: 1..2,
+            }],
             &Execute,
         )
         .unwrap_err();
@@ -408,7 +479,10 @@ fn staging_reports_ignore_query_failure_and_preserves_the_index() {
             &path,
             "editor text\n",
             original.index,
-            std::slice::from_ref(&(0..=0)),
+            &[LineChange {
+                original: 0..0,
+                modified: 0..1,
+            }],
             &UnsupportedIgnoreQuery,
         )
         .unwrap_err()
@@ -437,7 +511,10 @@ fn staging_selected_lines_cannot_replace_a_tracked_ancestor() {
             &path,
             "first\nsecond\n",
             original.index,
-            std::slice::from_ref(&(1..=1)),
+            &[LineChange {
+                original: 0..0,
+                modified: 1..2,
+            }],
             &Execute,
         )
         .unwrap_err();
@@ -467,7 +544,10 @@ fn staging_selected_lines_checks_special_filenames_against_ignore_rules() {
             &ignored,
             "first\nsecond\n",
             original.index,
-            std::slice::from_ref(&(1..=1)),
+            &[LineChange {
+                original: 0..0,
+                modified: 1..2,
+            }],
             &Execute,
         )
         .unwrap_err();
@@ -479,7 +559,10 @@ fn staging_selected_lines_checks_special_filenames_against_ignore_rules() {
             &untracked,
             "first\nsecond\n",
             original.index,
-            std::slice::from_ref(&(1..=1)),
+            &[LineChange {
+                original: 0..0,
+                modified: 1..2,
+            }],
             &Execute,
         )
         .unwrap();
@@ -491,34 +574,28 @@ fn staging_selected_lines_checks_special_filenames_against_ignore_rules() {
 }
 
 #[test]
-fn unequal_replacement_can_only_be_staged_as_a_whole() {
+fn staging_part_of_an_unequal_replacement_preserves_unselected_index_lines() {
     let repo = Repository::new();
-    let disk = "old_a\nold_b\n";
+    let disk = "old_a\nold_b\nold_c\n";
     repo.commit(disk);
     let path = repo.0.join("file");
     let repository = crate::Repository::open(&repo.0).unwrap();
     let original = text_snapshot(&repository, &path);
-    let edited = "new_a\nnew_b\nnew_c\n";
-
-    let result = repository.stage_document_lines(
-        &path,
-        edited,
-        original.index.clone(),
-        std::slice::from_ref(&(1..=1)),
-        &Execute,
-    );
-
-    assert_eq!(repo.git(&["show", ":file"]), disk);
-    assert_eq!(fs::read_to_string(&path).unwrap(), disk);
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        "Cannot stage part of a replacement that changes the line count. Select the whole hunk."
-    );
-
+    let edited = "new_a\nnew_b\nextra\nnew_c\n";
+    let changes = [
+        LineChange {
+            original: 0..1,
+            modified: 0..1,
+        },
+        LineChange {
+            original: 2..2,
+            modified: 2..3,
+        },
+    ];
     repository
-        .stage_document_lines(&path, edited, original.index, &[0..=0, 1..=2], &Execute)
+        .stage_document_lines(&path, edited, original.index, &changes, &Execute)
         .unwrap();
-    assert_eq!(repo.git(&["show", ":file"]), edited);
+    assert_eq!(repo.git(&["show", ":file"]), "new_a\nold_b\nextra\nold_c\n");
     assert_eq!(fs::read_to_string(path).unwrap(), disk);
 }
 
@@ -556,7 +633,10 @@ fn live_document_stage_rejects_an_index_change_during_preparation() {
             &path,
             "editor stage\n",
             original.index,
-            std::slice::from_ref(&(0..=0)),
+            &[LineChange {
+                original: 0..1,
+                modified: 0..1,
+            }],
             &StageDuringHash(&repo),
         )
         .unwrap_err();
@@ -570,7 +650,7 @@ fn live_document_stage_rejects_an_index_change_during_preparation() {
 }
 
 #[test]
-fn staging_a_deletion_at_end_of_file_requires_selecting_the_trailing_row() {
+fn staging_a_deletion_at_end_of_file_rejects_the_unchanged_anchor() {
     let repo = Repository::new();
     let disk = "first\nremoved\n";
     repo.commit(disk);
@@ -583,11 +663,14 @@ fn staging_a_deletion_at_end_of_file_requires_selecting_the_trailing_row() {
         &path,
         edited,
         original.index.clone(),
-        std::slice::from_ref(&(0..=0)),
+        &[LineChange {
+            original: 0..1,
+            modified: 0..1,
+        }],
         &Execute,
     );
 
-    assert_eq!(result.unwrap_err().to_string(), "No Git changes selected");
+    assert!(result.is_err());
     assert_eq!(repo.git(&["show", ":file"]), disk);
 
     repository
@@ -595,7 +678,10 @@ fn staging_a_deletion_at_end_of_file_requires_selecting_the_trailing_row() {
             &path,
             edited,
             original.index,
-            std::slice::from_ref(&(1..=1)),
+            &[LineChange {
+                original: 1..2,
+                modified: 1..1,
+            }],
             &Execute,
         )
         .unwrap();
@@ -605,7 +691,7 @@ fn staging_a_deletion_at_end_of_file_requires_selecting_the_trailing_row() {
 
 #[test]
 fn project_changes_restore_selected_head_lines_and_publish_the_whole_batch_together() {
-    use crate::{DiffSide, DiffTarget, LineChange, PatchRequest, ProjectEdit, patch::RawPatch};
+    use crate::{DiffSide, DiffTarget, PatchRequest, patch::RawPatch};
 
     let repo = Repository::new();
     fs::write(repo.0.join("other"), "other baseline\n").unwrap();
@@ -644,6 +730,7 @@ fn project_changes_restore_selected_head_lines_and_publish_the_whole_batch_toget
         ProjectEdit::StageDeletion {
             path: "deleted".into(),
             index: snapshot.index,
+            selection: DeletionSelection::File,
         },
         ProjectEdit::Unstage {
             target: DiffTarget {
@@ -686,7 +773,7 @@ fn project_changes_restore_selected_head_lines_and_publish_the_whole_batch_toget
 
 #[test]
 fn unstaging_a_project_hunk_restores_file_presence_and_mode_from_head() {
-    use crate::{DiffSide, DiffTarget, LineChange, ProjectEdit};
+    use crate::{DiffSide, DiffTarget};
 
     let repo = Repository::new();
     let deleted = "deleted script";
@@ -702,7 +789,7 @@ fn unstaging_a_project_hunk_restores_file_presence_and_mode_from_head() {
     fs::write(repo.0.join(added), "first\nsecond\nthird").unwrap();
     repo.git(&["add", added]);
     let repository = crate::Repository::open(&repo.0).unwrap();
-    let unstage = |path: &str, original, modified| ProjectEdit::Unstage {
+    let unstage = |path: &str, ranges| ProjectEdit::Unstage {
         target: DiffTarget {
             path: path.into(),
             original_path: None,
@@ -710,9 +797,49 @@ fn unstaging_a_project_hunk_restores_file_presence_and_mode_from_head() {
         raw: repository
             .diff(path, None, Some(DiffSide::Staged), &Execute)
             .unwrap(),
-        ranges: vec![LineChange { original, modified }],
+        ranges,
     };
-    let edits = [unstage(deleted, 1..2, 0..0), unstage(added, 0..0, 1..2)];
+    let edits = [
+        unstage(
+            deleted,
+            vec![LineChange {
+                original: 1..2,
+                modified: 0..0,
+            }],
+        ),
+        unstage(
+            added,
+            vec![LineChange {
+                original: 0..0,
+                modified: 1..2,
+            }],
+        ),
+    ];
+    repository.apply_project_changes(&edits, &Execute).unwrap();
+    assert_eq!(repo.git(&["show", ":deleted script"]), "second\n");
+    assert_eq!(repo.git(&["show", ":added script"]), "first\nthird");
+    let edits = [
+        unstage(
+            deleted,
+            vec![
+                LineChange {
+                    original: 0..1,
+                    modified: 0..0,
+                },
+                LineChange {
+                    original: 2..3,
+                    modified: 1..1,
+                },
+            ],
+        ),
+        unstage(
+            added,
+            vec![LineChange {
+                original: 0..0,
+                modified: 0..2,
+            }],
+        ),
+    ];
     repository.apply_project_changes(&edits, &Execute).unwrap();
     assert_eq!(repo.git(&["ls-files", "--stage"]), baseline);
     assert_eq!(

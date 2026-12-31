@@ -78,7 +78,7 @@ fn push_unmatched(
     }
 }
 
-pub(super) fn align(
+fn align_change(
     original: &TextBuffer,
     current: &TextBuffer,
     change: &LineChange,
@@ -158,4 +158,18 @@ pub(super) fn align(
     }
     push_unmatched(output, old.start..old_end, new.start..new_end, Align::End);
     output[start..].reverse();
+}
+
+pub(super) fn align(
+    original: &TextBuffer,
+    current: &TextBuffer,
+    changes: &[LineChange],
+) -> Vec<LineChange> {
+    let mut split = Vec::with_capacity(changes.len());
+    // Bound the total character comparisons across all replacements in this file.
+    let mut remaining = 1_048_576;
+    for change in changes {
+        align_change(original, current, change, &mut remaining, &mut split);
+    }
+    split
 }

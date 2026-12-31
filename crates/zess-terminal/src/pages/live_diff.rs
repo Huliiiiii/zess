@@ -1,6 +1,6 @@
 use std::{
     cell::{Ref, RefCell},
-    ops::{Range, RangeInclusive},
+    ops::Range,
     path::Path,
     rc::Rc,
     sync::{Arc, mpsc},
@@ -20,7 +20,7 @@ use zess_protocol::{
 use zess_text::{RenderResult, TextBuffer, TextEffect};
 use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, ScrollMode, Span, fit};
 
-use crate::documents::{Documents, OptimisticIndex};
+use crate::documents::{Documents, OptimisticIndex, select_with_mouse};
 use crate::presentation::{
     CHANGE_GUTTER_WIDTH, ChangedLine, ChangedLineStyle, HunkMarker, diff_line_number,
 };
@@ -32,10 +32,12 @@ mod patch;
 mod project;
 mod project_hunks;
 mod section_diff;
+mod selection;
 mod words;
 pub(super) use patch::PatchProjection;
 pub(crate) use project::{CombinedSection, SectionSelection, SectionViewport};
-pub(crate) use project_hunks::ProjectHunks;
+pub(crate) use selection::ProjectHunks;
+use selection::{DiffSelection, SelectedLines};
 #[cfg(test)]
 mod tests;
 
@@ -209,102 +211,56 @@ impl SnapshotSelection {
 }
 
 pub(crate) fn has_explicit_selection(text: &TextBuffer, view: u64) -> bool {
-    match text.selections(view).as_slice() {
-        [] => false,
-        [cursor] => {
-            text.view(view).mode() == "select"
-                || (cursor.row, cursor.column) != (cursor.anchor_row, cursor.anchor_column)
-        }
-        _ => true,
+    let cursors = text.selections(view);
+    !cursors.is_empty() && cursor_line(text, view, &cursors).is_none()
+}
+
+fn cursor_line(text: &TextBuffer, view: u64, cursors: &[zess_text::Cursor]) -> Option<usize> {
+    let [cursor] = cursors else {
+        return None;
+    };
+    (text.view(view).mode() != "select"
+        && (cursor.row, cursor.column) == (cursor.anchor_row, cursor.anchor_column))
+        .then_some(cursor.row)
+}
+
+fn selected_source_lines(text: &TextBuffer, view: u64) -> SelectedLines {
+    let view_state = text.view(view);
+    if view_state.mode() != "select" {
+        return SelectedLines::Cursor(view_state.cursor().0);
     }
+    SelectedLines::Ranges(
+        text.selections(view)
+            .into_iter()
+            .map(|cursor| cursor.row.min(cursor.anchor_row)..=cursor.row.max(cursor.anchor_row))
+            .collect(),
+    )
 }
 
-fn intersects_selection(rows: &Range<usize>, lines: &[RangeInclusive<usize>]) -> bool {
-    lines
-        .iter()
-        .any(|line| *line.start() < rows.end && rows.start <= *line.end())
-}
-
-fn selection_covers(lines: &[RangeInclusive<usize>], mut rows: Range<usize>) -> bool {
-    rows.all(|row| lines.iter().any(|range| range.contains(&row)))
-}
-
-fn selected_worktree_lines(
-    pane: DocumentPane,
-    documents: &Documents,
-) -> Result<Vec<RangeInclusive<usize>>> {
-    let document = documents
-        .text(pane.buffer_id)
-        .context("document has not loaded")?;
-    let lines = selected_source_lines(document, pane.view_id);
-    ensure!(!lines.is_empty(), "select lines in the Git comparison");
-    Ok(lines)
-}
-
-fn selected_source_lines(text: &TextBuffer, view: u64) -> Vec<RangeInclusive<usize>> {
-    text.selections(view)
-        .into_iter()
-        .map(|cursor| cursor.row.min(cursor.anchor_row)..=cursor.row.max(cursor.anchor_row))
-        .collect()
-}
-
-fn stage_worktree_lines(
+pub(crate) fn stage_worktree_changes(
     pane: DocumentPane,
     path: &str,
     index: &IndexIdentity,
     baseline: String,
     documents: &mut Documents,
-    lines: Vec<RangeInclusive<usize>>,
+    changes: Vec<LineChange>,
 ) -> Result<()> {
     documents.stage(
         pane,
         path,
         DocumentStage {
             index: index.clone(),
-            lines,
+            changes,
         },
         baseline,
     )
 }
 
-pub(crate) fn stage_worktree_selection(
-    pane: DocumentPane,
-    path: &str,
-    index: &IndexIdentity,
-    baseline: String,
-    documents: &mut Documents,
-) -> Result<()> {
-    let lines = selected_worktree_lines(pane, documents)?;
-    stage_worktree_lines(pane, path, index, baseline, documents, lines)
-}
-
-fn stage_worktree_change(
-    pane: DocumentPane,
-    path: &str,
-    index: &IndexIdentity,
-    baseline: String,
-    documents: &mut Documents,
-    change: &LineChange,
-) -> Result<()> {
-    let document = documents
-        .text(pane.buffer_id)
-        .context("document has not loaded")?;
-    let lines = change.modified_rows(document.line_count().saturating_sub(1));
-    stage_worktree_lines(
-        pane,
-        path,
-        index,
-        baseline,
-        documents,
-        std::iter::once(lines.start..=lines.end - 1).collect(),
-    )
-}
-
-fn restore_worktree_change(
+pub(crate) fn restore_worktree_changes(
     pane: DocumentPane,
     documents: &mut Documents,
-    lines: Range<usize>,
-    replacement: String,
+    baseline: &str,
+    changes: &[LineChange],
 ) -> Result<()> {
     ensure!(
         !documents.is_staging(pane.buffer_id),
@@ -314,8 +270,40 @@ fn restore_worktree_change(
         !documents.is_reloading(pane.buffer_id),
         "wait for the document to reload"
     );
+    let original = baseline.split_inclusive('\n').collect::<Vec<_>>();
+    let ending = if baseline.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut replacements: Vec<(Range<usize>, String)> = Vec::new();
+    for change in changes {
+        let replacement = original[change.original.clone()].concat();
+        if let Some((rows, value)) = replacements.last_mut()
+            && rows.end == change.modified.start
+        {
+            rows.end = change.modified.end;
+            value.push_str(&replacement);
+        } else {
+            replacements.push((change.modified.clone(), replacement));
+        }
+    }
     documents.edit(pane.buffer_id, pane.view_id, |text| {
-        text.replace_line_range(pane.view_id, lines, replacement)
+        if let Some((rows, replacement)) = replacements.last_mut()
+            && !replacement.is_empty()
+        {
+            let length = text.rope().len_chars();
+            if !replacement.ends_with('\n') && text.line_to_char(rows.end) < length {
+                replacement.push_str(ending);
+            }
+            if rows.start > 0
+                && text.line_to_char(rows.start) == length
+                && text.rope().get_char(length.saturating_sub(1)) != Some('\n')
+            {
+                replacement.insert_str(0, ending);
+            }
+        }
+        text.replace_line_ranges(pane.view_id, replacements.into_iter())
     })?;
     Ok(())
 }
@@ -523,22 +511,36 @@ impl ComparisonLines {
         let Some(changes) = self.completed(text.version()) else {
             return false;
         };
-        let Ok(lines) = selected_worktree_lines(pane, documents) else {
-            return false;
-        };
-        let last = text.line_count().saturating_sub(1);
-        let mut selected = false;
-        for change in changes.as_ref() {
-            let rows = change.lines.modified_rows(last);
-            if !intersects_selection(&rows, &lines) {
-                continue;
-            }
-            if !change.lines.allows_partial_staging() && !selection_covers(&lines, rows) {
-                return false;
-            }
-            selected = true;
-        }
-        selected
+        let lines = selected_source_lines(text, pane.view_id);
+        changes
+            .iter()
+            .any(|change| lines.intersects(&change.lines.modified))
+    }
+
+    pub(crate) fn selected_changes(
+        &self,
+        pane: DocumentPane,
+        baseline: &str,
+        documents: &Documents,
+    ) -> Result<Vec<LineChange>> {
+        let document = documents
+            .text(pane.buffer_id)
+            .context("document has not loaded")?;
+        let changes = self
+            .completed(document.version())
+            .context("wait for the Git comparison to finish")?;
+        let selection = DiffSelection::current(selected_source_lines(document, pane.view_id));
+        let split = section_diff::SectionDiff::split_changes(
+            &TextBuffer::new(baseline),
+            document,
+            &changes,
+        );
+        let selected = selection.changes(&split);
+        ensure!(
+            !selected.is_empty(),
+            "select modified lines to stage or restore"
+        );
+        Ok(selected)
     }
 
     pub(crate) fn stage_hunk(
@@ -551,13 +553,13 @@ impl ComparisonLines {
         let change = self
             .worktree_hunk(pane, documents)
             .map_err(anyhow::Error::msg)?;
-        stage_worktree_change(
+        stage_worktree_changes(
             pane,
             path,
             &baseline.index,
             baseline.text.clone(),
             documents,
-            &change,
+            vec![(*change).clone()],
         )
     }
 
@@ -570,12 +572,7 @@ impl ComparisonLines {
         let change = self
             .worktree_hunk(pane, documents)
             .map_err(anyhow::Error::msg)?;
-        let replacement = index
-            .split_inclusive('\n')
-            .skip(change.original.start)
-            .take(change.original.len())
-            .collect();
-        restore_worktree_change(pane, documents, change.modified.clone(), replacement)
+        restore_worktree_changes(pane, documents, index, std::slice::from_ref(&*change))
     }
 
     pub(crate) fn advance_worktree_hunk(&self, pane: DocumentPane, documents: &mut Documents) {
@@ -893,6 +890,12 @@ struct PublishedDiff {
 }
 
 impl PublishedDiff {
+    fn split_changes(&self) -> &[AlignedChange] {
+        self.section_diff
+            .as_ref()
+            .map_or(&self.changes, |diff| &diff.split)
+    }
+
     fn matches(&self, text: &TextBuffer) -> bool {
         self.current
             .as_ref()
@@ -1243,13 +1246,14 @@ impl Editor {
     }
 
     fn projected_changes(&self, layout: Layout) -> &[AlignedChange] {
-        self.published
-            .section_diff
-            .as_ref()
-            .map_or(&self.published.changes, |diff| match layout {
-                Layout::Split => &diff.split,
-                Layout::Unified => &diff.changes,
-            })
+        match layout {
+            Layout::Split => self.published.split_changes(),
+            Layout::Unified => self
+                .published
+                .section_diff
+                .as_ref()
+                .map_or(&self.published.changes, |diff| &diff.changes),
+        }
     }
 
     fn split_target(&self, source: SectionSource, line: usize) -> SplitTarget {
@@ -1582,45 +1586,35 @@ impl Editor {
             .is_some_and(|text| has_explicit_selection(text, self.pane.view_id))
     }
 
+    pub(crate) fn in_select_mode(&self, documents: &Documents) -> bool {
+        if let Some(baseline) = self.active_baseline() {
+            return baseline.view(BASELINE_VIEW).mode() == "select";
+        }
+        documents
+            .text(self.pane.buffer_id)
+            .is_some_and(|text| text.view(self.pane.view_id).mode() == "select")
+    }
+
     pub(crate) fn selection_side(&self, documents: &Documents) -> Option<DiffSide> {
-        if self.pending_baseline.is_some() {
-            return None;
-        }
-        match self.source {
-            Source::Worktree(_) => (!self.focus.is_baseline()
-                && self
-                    .comparison_lines
-                    .has_selected_changes(self.pane, documents))
-            .then_some(DiffSide::Unstaged),
-            Source::WorktreeDeletion(_) => self
-                .stage_worktree_deletion()
-                .ok()
-                .map(|_| DiffSide::Unstaged),
-            Source::Staged { .. } => self.staged_patch(documents).ok().map(|_| DiffSide::Staged),
-        }
+        let hunks = self.selected_changes(documents).ok()?;
+        (!hunks.is_empty()).then_some(self.target().0)
     }
 
-    fn selected_lines(&self, documents: &Documents) -> Result<Vec<RangeInclusive<usize>>> {
-        ensure!(
-            !self.focus.is_baseline(),
-            "select lines on the new side of the Git comparison"
-        );
-        selected_worktree_lines(self.pane, documents)
-    }
-
-    pub(crate) fn stage(&self, documents: &mut Documents) -> Result<()> {
-        let lines = self.selected_lines(documents)?;
-        self.stage_selected_worktree_lines(documents, lines)
+    pub(crate) fn unstage_selection(
+        &self,
+        documents: &Documents,
+    ) -> Result<zess_protocol::resource::ProjectChange> {
+        self.selected_changes(documents)?.unstage(self, documents)
     }
 
     pub(crate) fn worktree_path(&self) -> &str {
         &self.target.path
     }
 
-    pub(crate) fn stage_selected_worktree_lines(
+    pub(crate) fn stage_selected_changes(
         &self,
         documents: &mut Documents,
-        lines: Vec<RangeInclusive<usize>>,
+        changes: Vec<LineChange>,
     ) -> Result<()> {
         let Source::Worktree(index) = &self.source else {
             anyhow::bail!("use the unstage-hunk command in a staged comparison");
@@ -1629,13 +1623,13 @@ impl Editor {
             self.baseline_confirmed() && self.section_layout_ready(documents),
             "wait for the Git comparison to finish"
         );
-        stage_worktree_lines(
+        stage_worktree_changes(
             self.pane,
             self.worktree_path(),
             index,
             self.published.index.text(),
             documents,
-            lines,
+            changes,
         )
     }
 
@@ -1676,13 +1670,13 @@ impl Editor {
             .comparison_lines
             .worktree_hunk_at(self.pane, source, line, documents)
             .map_err(anyhow::Error::msg)?;
-        stage_worktree_change(
+        stage_worktree_changes(
             self.pane,
             self.worktree_path(),
             index,
             self.published.index.text(),
             documents,
-            &change,
+            vec![(*change).clone()],
         )
     }
 
@@ -1713,10 +1707,12 @@ impl Editor {
     }
 
     fn restore_change(&self, change: &LineChange, documents: &mut Documents) -> Result<()> {
-        let start = self.published.index.line_to_char(change.original.start);
-        let end = self.published.index.line_to_char(change.original.end);
-        let replacement = self.published.index.rope().slice(start..end).to_string();
-        restore_worktree_change(self.pane, documents, change.modified.clone(), replacement)
+        restore_worktree_changes(
+            self.pane,
+            documents,
+            &self.published.index.text(),
+            std::slice::from_ref(change),
+        )
     }
 
     pub(crate) fn restore_hunk(&mut self, documents: &mut Documents) -> Result<()> {
@@ -1740,31 +1736,6 @@ impl Editor {
         Ok((&self.target.path, index))
     }
 
-    pub(crate) fn stage_worktree_deletion(&self) -> Result<(&str, &IndexIdentity)> {
-        let Source::WorktreeDeletion(index) = &self.source else {
-            anyhow::bail!("open a deletion comparison to stage a deleted file");
-        };
-        if has_explicit_selection(&self.published.index, BASELINE_VIEW) {
-            let last = self.published.index.line_count().saturating_sub(1);
-            let last = if self.published.index.line_to_char(last)
-                == self.published.index.rope().len_chars()
-            {
-                last.saturating_sub(1)
-            } else {
-                last
-            };
-            let ranges = self.published.index.selections(BASELINE_VIEW);
-            ensure!(
-                (0..=last).all(|line| ranges.iter().any(|range| {
-                    (range.row.min(range.anchor_row)..=range.row.max(range.anchor_row))
-                        .contains(&line)
-                })),
-                "select the entire deletion or clear the selection"
-            );
-        }
-        Ok((&self.target.path, index))
-    }
-
     pub(crate) fn covers_staged_hunks(&self, patch: &PagePatch) -> Option<bool> {
         let Source::Staged {
             patch_revision,
@@ -1777,52 +1748,6 @@ impl Editor {
             return None;
         }
         Some(hunks.iter().all(|hunk| patch.rows.contains(&hunk.rows)))
-    }
-
-    pub(crate) fn staged_patch(&self, documents: &Documents) -> Result<PagePatch> {
-        let lines = self.selected_lines(documents)?;
-        self.staged_patch_for_lines(documents, &lines)
-    }
-
-    pub(crate) fn staged_patch_for_lines(
-        &self,
-        documents: &Documents,
-        lines: &[RangeInclusive<usize>],
-    ) -> Result<PagePatch> {
-        let Source::Staged {
-            patch_revision,
-            hunks,
-        } = &self.source
-        else {
-            anyhow::bail!("open a staged comparison to unstage a hunk");
-        };
-        let revision = patch_revision.context("No staged text hunks to unstage")?;
-        let explicit = self.has_selection(documents);
-        let last = documents
-            .line_count(self.pane.buffer_id)
-            .context("wait for the Git comparison to finish")?
-            .saturating_sub(1);
-        let mut rows = Vec::new();
-        for hunk in hunks {
-            let hunk_lines = hunk.change.modified_rows(last);
-            if !intersects_selection(&hunk_lines, lines) {
-                continue;
-            }
-            if explicit {
-                ensure!(
-                    selection_covers(lines, hunk_lines),
-                    "select the entire staged hunk or clear the selection"
-                );
-            }
-            rows.push(hunk.rows.clone());
-        }
-        ensure!(!rows.is_empty(), "select a staged hunk to unstage");
-        Ok(PagePatch {
-            revision,
-            side: DiffSide::Staged,
-            target: self.target.clone(),
-            rows,
-        })
     }
 
     fn staged_hunk_at(
@@ -2569,9 +2494,7 @@ impl Editor {
             } else if !extend || self.baseline_hit.dragging {
                 self.focus_side(SectionSource::Baseline, documents);
                 if let Some(position) = self.baseline_hit.position(event) {
-                    self.published
-                        .index
-                        .select_at(BASELINE_VIEW, position, extend);
+                    select_with_mouse(&mut self.published.index, BASELINE_VIEW, position, extend)?;
                     self.baseline_hit.dragging = true;
                 }
             }
@@ -2600,8 +2523,7 @@ impl Editor {
         {
             if let Some(position) = self.worktree.position(event) {
                 documents.edit(buffer_id, view_id, |text| {
-                    text.select_at(view_id, position, extend);
-                    Ok(TextEffect::default())
+                    select_with_mouse(text, view_id, position, extend)
                 })?;
                 self.worktree.dragging = true;
             }

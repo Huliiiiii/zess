@@ -494,17 +494,17 @@ fn an_exact_index_to_live_change_skips_unstage_and_stages_the_live_text() {
         panic!("the cursor hunk should produce a single stage request");
     };
     assert_eq!(
-        zess_git::select_lines(index, live, &request.lines).unwrap(),
+        zess_git::stage_changes(index, live, &request.changes).unwrap(),
         "working\ncontext\nlast\n"
     );
 }
 
 #[test]
-fn selecting_either_line_of_a_partially_staged_hunk_applies_the_requested_direction() {
+fn stage_and_unstage_follow_the_selected_line_in_a_partially_staged_hunk() {
     for (keys, line, stage) in [
-        (&["space", "g", "a"][..], "indexed", true),
-        (&["space", "g", "u"], "working", false),
-        (&["space", "a"], "indexed", true),
+        (&["space", "g", "a"][..], "working", true),
+        (&["space", "g", "u"], "indexed", false),
+        (&["space", "a"], "indexed", false),
     ] {
         let (mut workbench, state, subscription) = open_combined_project_diff();
         let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
@@ -557,10 +557,12 @@ fn selecting_either_line_of_a_partially_staged_hunk_applies_the_requested_direct
                 },
             ] = requests.as_slice()
             else {
-                panic!("staging the hunk should include the second line, got {requests:?}");
+                panic!(
+                    "the selected worktree line should produce one stage request, got {requests:?}"
+                );
             };
             assert_eq!(
-                zess_git::select_lines(index, live, &request.lines).unwrap(),
+                zess_git::stage_changes(index, live, &request.changes).unwrap(),
                 live
             );
         } else {
@@ -633,7 +635,7 @@ fn toggling_a_cross_file_selection_chooses_the_direction_for_each_file() {
         panic!("only alpha.txt should have a stage request, got {requests:?}");
     };
     assert_eq!(
-        zess_git::select_lines(index, live, &request.lines).unwrap(),
+        zess_git::stage_changes(index, live, &request.changes).unwrap(),
         "old first\nkeep\nnew second\n"
     );
     assert_first_hunk_unstaged(&effects, subscription, &beta.3);
@@ -793,7 +795,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id: 7, request, .. }]
-            if request.lines == std::slice::from_ref(&(2..=2)) && request.index == index_snapshot("note.txt", &"a".repeat(40), index).index
+            if request.changes == [zess_git::LineChange { original: 2..3, modified: 2..3 }] && request.index == index_snapshot("note.txt", &"a".repeat(40), index).index
     ));
 
     mouse(
@@ -1386,24 +1388,21 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
         command(&mut workbench, &state, "delete").as_slice(),
         [Effect::Notice(message)] if message == "buffer is read-only"
     ));
-    assert!(
-        workbench
-            .native("diff.apply-selection", Value::Null, &state, &mut Vec::new())
-            .is_err()
-    );
     assert!(workbench.documents.requests().is_empty());
     assert_eq!(
         workbench.documents.text(pane.buffer_id).unwrap().text(),
         "intro\n+after\ncontext\nlast\n"
     );
     let frame = workbench.render(&state, 100, 18).unwrap();
-    hit(&frame, "before");
-    mouse(&mut workbench, &state, &frame, MouseKind::Press, "fter");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "before");
+    workbench.key("v", &state, 100).unwrap();
     command(&mut workbench, &state, "diff.apply-selection");
     assert!(matches!(
         workbench.documents.requests().as_slice(),
-        [DocumentRequest::Stage { request, .. }] if request.lines == std::slice::from_ref(&(1..=1))
+        [DocumentRequest::Stage { request, .. }] if request.changes == [zess_git::LineChange { original: 1..2, modified: 1..2 }]
     ));
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "fter");
     command(&mut workbench, &state, "focus-left");
     let frame = workbench.render(&state, 100, 18).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "context");

@@ -5,7 +5,7 @@ use zess_protocol::resource::{GitComparison, GitComparisonOutcome};
 
 use super::*;
 use crate::documents::{OptimisticIndex, workspace_relative_document_path};
-use crate::pages::live_diff::{ComparisonLines, stage_worktree_selection};
+use crate::pages::live_diff::{ComparisonLines, stage_worktree_changes};
 
 #[derive(Clone, PartialEq, Eq)]
 struct File {
@@ -442,16 +442,41 @@ impl Workbench {
             );
         }
         match name {
-            "diff.apply-selection" => {
-                stage_worktree_selection(
+            "diff.apply-selection" | "git.diff.stage-hunk" | "git.diff.restore-hunk"
+                if self
+                    .documents
+                    .text(pane.buffer_id)
+                    .is_some_and(|text| text.view(pane.view_id).mode() == "select") =>
+            {
+                let changes = comparison.lines.selected_changes(
                     pane,
-                    &path,
-                    &comparison.baseline.index,
-                    comparison.baseline.text.clone(),
-                    &mut self.documents,
+                    &comparison.baseline.text,
+                    &self.documents,
                 )?;
+                if name == "git.diff.restore-hunk" {
+                    ensure!(
+                        gutter.cache[&pane.buffer_id].revision == gutter.revision,
+                        "wait for the Git comparison to finish"
+                    );
+                    crate::pages::live_diff::restore_worktree_changes(
+                        pane,
+                        &mut self.documents,
+                        &comparison.baseline.text,
+                        &changes,
+                    )?;
+                    self.keep_edited_document(pane);
+                } else {
+                    stage_worktree_changes(
+                        pane,
+                        &path,
+                        &comparison.baseline.index,
+                        comparison.baseline.text.clone(),
+                        &mut self.documents,
+                        changes,
+                    )?;
+                }
             }
-            "git.diff.stage-hunk" => {
+            "git.diff.stage-hunk" | "diff.apply-selection" => {
                 comparison.lines.stage_hunk(
                     pane,
                     &path,

@@ -788,11 +788,13 @@ pub enum CommandAction {
         subscription_id: u64,
         path: String,
         index: zess_git::IndexIdentity,
+        selection: zess_git::DeletionSelection,
     },
     RestoreWorktreeDeletion {
         subscription_id: u64,
         path: String,
         index: zess_git::IndexIdentity,
+        selection: zess_git::DeletionSelection,
     },
     PagePrompt {
         subscription_id: u64,

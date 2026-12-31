@@ -598,7 +598,7 @@ impl BuiltinPlugins {
         for (command, description, scopes) in [
             (
                 "git.diff.stage-hunk",
-                "Stage hunk",
+                "Stage hunk or selected lines",
                 &[
                     "git-project-diff",
                     "git-hunk-unstaged",
@@ -607,13 +607,13 @@ impl BuiltinPlugins {
             ),
             (
                 "git.diff.unstage-hunk",
-                "Unstage hunk",
+                "Unstage hunk or selected lines",
                 &["git-project-diff", "git-hunk-staged"],
             ),
             (
                 "git.diff.restore-hunk",
-                "Discard hunk changes",
-                &["git-hunk-unstaged"],
+                "Discard hunk or selected lines",
+                &["git-hunk-unstaged", "git-hunk-overlap"],
             ),
         ] {
             register_action_command(
@@ -647,6 +647,18 @@ impl BuiltinPlugins {
     }
 
     fn register_git_mutation_keys(registry: &mut dyn PluginRegistrar) {
+        for (scope, label, key) in [
+            ("git-selection-unstaged", "Selected unstaged changes", "a"),
+            ("git-selection-staged", "Selected staged changes", "u"),
+        ] {
+            registry.scope(scope, label);
+            registry.binding(
+                scope,
+                "normal",
+                &["space", "g", key],
+                "diff.apply-selection",
+            );
+        }
         for (scope, label, bindings) in [
             (
                 "git-sidebar-unstaged",
@@ -664,18 +676,8 @@ impl BuiltinPlugins {
                 &[("u", "git.sidebar.unstage")],
             ),
             (
-                "git-selection-unstaged",
-                "Selected unstaged changes",
-                &[("a", "diff.apply-selection")],
-            ),
-            (
-                "git-selection-staged",
-                "Selected staged changes",
-                &[("u", "diff.apply-selection")],
-            ),
-            (
                 "git-hunk-unstaged",
-                "Unstaged hunk",
+                "Unstaged changes",
                 &[("a", "git.diff.stage-hunk"), ("r", "git.diff.restore-hunk")],
             ),
             (
@@ -688,13 +690,13 @@ impl BuiltinPlugins {
             ),
             (
                 "git-hunk-staged",
-                "Staged hunk",
+                "Staged changes",
                 &[("u", "git.diff.unstage-hunk")],
             ),
             (
                 "git-hunk-overlap",
                 "Overlapping staged and working changes",
-                &[],
+                &[("r", "git.diff.restore-hunk")],
             ),
         ] {
             registry.scope(scope, label);

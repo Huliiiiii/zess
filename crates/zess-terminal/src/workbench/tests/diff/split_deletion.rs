@@ -178,6 +178,32 @@ fn clicking_the_blank_half_of_a_deletion_visits_the_original_line() {
 }
 
 #[test]
+fn dragging_on_the_blank_half_of_a_deletion_selects_the_original_text() {
+    let (mut workbench, state, frame) = split();
+    let (column, _) = hit(&frame, "current");
+    let (_, row) = hit(&frame, "removed Ω");
+    for (kind, column) in [
+        (MouseKind::Press, column),
+        (MouseKind::Drag, column + 6),
+        (MouseKind::Release, column + 6),
+    ] {
+        workbench
+            .mouse(
+                &MouseEvent { kind, column, row },
+                &state,
+                frame.width,
+                frame.height,
+            )
+            .unwrap();
+    }
+    assert_eq!(workbench.key_context(&state).mode, ModeId::SELECT);
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "removed"
+    )));
+}
+
+#[test]
 fn a_selection_from_the_current_side_copies_only_current_text_and_pure_deletions() {
     let (mut workbench, state, _) = split();
     for key in ["v", "j", "j", "j", "j"] {
@@ -252,7 +278,7 @@ fn stage_hunk_after_moving_to_an_aligned_deletion_uses_the_whole_replacement() {
         panic!("the deletion should stage one replacement");
     };
     assert_eq!(
-        zess_git::select_lines(index, current, &request.lines).unwrap(),
+        zess_git::stage_changes(index, current, &request.changes).unwrap(),
         "first(new)\nxxxx\nsecond(new)\ncontext\nold tail\n"
     );
 }
@@ -445,7 +471,7 @@ fn stage_hunk_after_clicking_wrap_padding_uses_the_change_on_that_row() {
         panic!("clicking the second change should stage a single hunk");
     };
     assert_eq!(
-        zess_git::select_lines(&index, current, &request.lines).unwrap(),
+        zess_git::stage_changes(&index, current, &request.changes).unwrap(),
         "first(old)\ncontext\nsecond(new)\n"
     );
 }

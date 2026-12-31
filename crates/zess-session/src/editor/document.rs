@@ -161,15 +161,15 @@ impl Session {
         buffer: BufferId,
         request: DocumentStage,
     ) -> Result<zess_services::DocumentStageTask> {
-        let Some(Buffer::Text(text)) = self.buffers.get(&buffer) else {
-            bail!("staging requires an editable text buffer");
-        };
+        let text = self
+            .document(buffer)
+            .context("the stage target is closed")?;
         let path = text.path().context("staging requires a file buffer")?;
         self.services.borrow().start_document_stage(
             path.to_owned(),
             text.text(),
             request.index,
-            request.lines,
+            request.changes,
         )
     }
 

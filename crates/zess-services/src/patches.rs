@@ -1,7 +1,7 @@
-use std::{ops::RangeInclusive, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
-use zess_git::{IndexIdentity, IndexSnapshot, PatchRequest};
+use zess_git::{DeletionSelection, IndexIdentity, IndexSnapshot, LineChange, PatchRequest};
 
 use crate::{
     GitWrite,
@@ -91,33 +91,17 @@ impl crate::NativeServices {
         })
     }
 
-    pub fn start_worktree_deletion(
-        &self,
-        relative: PathBuf,
-        index: IndexIdentity,
-    ) -> Result<PatchTask> {
-        let relative_path = relative
-            .to_str()
-            .context("Git comparison path is not UTF-8")?;
-        let affected = vec![zess_platform::slash_separated_path(relative_path)];
-        self.start_patch_worker(Some(affected), move |workspace, repository, execution| {
-            let path = workspace
-                .filesystem
-                .workspace_path(&workspace.root, &relative)?;
-            repository.stage_worktree_deletion(&path, &index, execution)
-        })
-    }
-
     pub fn start_restore_worktree_deletion(
         &self,
         relative: PathBuf,
         index: IndexIdentity,
+        selection: DeletionSelection,
     ) -> Result<PatchTask> {
         self.start_patch_worker(None, move |workspace, repository, execution| {
             let path = workspace
                 .filesystem
                 .workspace_path(&workspace.root, &relative)?;
-            repository.restore_worktree_deletion(&path, &index, execution)
+            repository.restore_worktree_deletion(&path, &index, &selection, execution)
         })
     }
 
@@ -126,7 +110,7 @@ impl crate::NativeServices {
         path: PathBuf,
         contents: String,
         index: IndexIdentity,
-        lines: Vec<RangeInclusive<usize>>,
+        changes: Vec<LineChange>,
     ) -> Result<DocumentStageTask> {
         let workspace = self.workspace.clone();
         let execution = Cancellation::new(workspace.processes.clone());
@@ -148,7 +132,7 @@ impl crate::NativeServices {
                         Some(&affected),
                         |repository| {
                             repository
-                                .write_document_index(&path, &contents, index, &lines, &execution)
+                                .write_document_index(&path, &contents, index, &changes, &execution)
                         },
                         |repository, written, status| {
                             written.snapshot(repository, status, &execution)

@@ -423,7 +423,68 @@ impl HunkAction {
     }
 }
 
-fn restore_project_hunk(
+#[derive(Default)]
+struct ProjectPatch<'a> {
+    documents: Vec<(&'a DiffEditor, ProjectHunks)>,
+    changes: Vec<ProjectChange>,
+}
+
+impl<'a> ProjectPatch<'a> {
+    fn selected(git: &'a GitWorkspace, action: HunkAction, documents: &Documents) -> Result<Self> {
+        let project = git.project().expect("the Project Diff owns the comparison");
+        let mut patch = Self::default();
+        for file in project.patch_files() {
+            let hunks = project.selected_hunks(file, documents)?;
+            if hunks.is_empty() {
+                continue;
+            }
+            let entry = &project.files[file];
+            ensure!(
+                !git.pages.git_path_pending(&entry.path),
+                "wait for Git to finish updating this file"
+            );
+            if let Some(editor) = entry.editor(DiffSide::Unstaged, &project.editors) {
+                ensure!(
+                    !documents.is_staging(editor.pane.buffer_id),
+                    "wait for Git to finish staging this file"
+                );
+            }
+            let Some(side) = action.side(&hunks) else {
+                continue;
+            };
+            let editor = entry
+                .editor(side, &project.editors)
+                .context("wait for the Git comparison to finish")?;
+            if side == DiffSide::Staged {
+                patch.changes.push(hunks.unstage(editor, documents)?);
+                continue;
+            }
+            if action != HunkAction::Restore && editor.is_worktree_deleted() {
+                let (file_path, index, selection) = hunks.deletion(editor)?;
+                patch.changes.push(ProjectChange::StageDeletion {
+                    path: file_path.into(),
+                    index: index.clone(),
+                    selection,
+                });
+            } else {
+                if action == HunkAction::Restore {
+                    ensure!(
+                        !documents.is_reloading(editor.pane.buffer_id)
+                            && editor.baseline_confirmed(),
+                        "wait for the Git comparison to finish"
+                    );
+                } else {
+                    documents.check_stage(editor.pane.buffer_id)?;
+                }
+                patch.documents.push((editor, hunks));
+            }
+        }
+
+        Ok(patch)
+    }
+}
+
+pub(super) fn restore_project_hunk(
     hunks: &ProjectHunks,
     editor: &DiffEditor,
     documents: &mut Documents,
@@ -431,11 +492,12 @@ fn restore_project_hunk(
     effects: &mut Vec<Effect>,
 ) -> Result<()> {
     if editor.is_worktree_deleted() {
-        let (path, index) = hunks.deletion(editor)?;
+        let (path, index, selection) = hunks.deletion(editor)?;
         effects.push(Effect::Command(CommandAction::RestoreWorktreeDeletion {
             subscription_id: subscription_id.context("Git sidebar is disconnected")?,
             path: path.into(),
             index: index.clone(),
+            selection,
         }));
     } else {
         hunks.restore(editor, documents)?;
@@ -443,7 +505,10 @@ fn restore_project_hunk(
     Ok(())
 }
 
-fn project_change_command(subscription_id: u64, mut changes: Vec<ProjectChange>) -> CommandAction {
+pub(super) fn project_change_command(
+    subscription_id: u64,
+    mut changes: Vec<ProjectChange>,
+) -> CommandAction {
     if changes.len() == 1 {
         match changes.pop().unwrap() {
             ProjectChange::Patch(request) => {
@@ -452,11 +517,16 @@ fn project_change_command(subscription_id: u64, mut changes: Vec<ProjectChange>)
                     request,
                 };
             }
-            ProjectChange::StageDeletion { path, index } => {
+            ProjectChange::StageDeletion {
+                path,
+                index,
+                selection,
+            } => {
                 return CommandAction::StageWorktreeDeletion {
                     subscription_id,
                     path,
                     index,
+                    selection,
                 };
             }
             change @ ProjectChange::Unstage { .. } => changes.push(change),
@@ -938,6 +1008,18 @@ impl ProjectDiff {
         }
     }
 
+    fn patch_files(&self) -> std::ops::RangeInclusive<usize> {
+        if self
+            .text_selection
+            .as_ref()
+            .is_some_and(|selection| selection.mode == zess_text::TextMode::Select)
+        {
+            self.selected_files()
+        } else {
+            self.active..=self.active
+        }
+    }
+
     fn selected_hunks(&self, file: usize, documents: &Documents) -> Result<ProjectHunks> {
         ensure!(
             self.section_fresh(file),
@@ -946,7 +1028,11 @@ impl ProjectDiff {
         let editor = self
             .editor(file)
             .context("wait for the Git comparison to finish")?;
-        let selection = if self.has_text_selection() {
+        let selection = if self
+            .text_selection
+            .as_ref()
+            .is_some_and(|selection| selection.mode == zess_text::TextMode::Select)
+        {
             Some(
                 self.section_selection(file, documents)
                     .context("wait for the selected comparison to finish")?,
@@ -954,7 +1040,17 @@ impl ProjectDiff {
         } else {
             None
         };
-        editor.project_selection(documents, selection.as_ref())
+        let combined = if self.combined_editor(file).is_some() {
+            let source = |side| {
+                self.files[file]
+                    .editor(side, &self.editors)
+                    .context("wait for the Git comparison to finish")
+            };
+            Some((source(DiffSide::Staged)?, source(DiffSide::Unstaged)?))
+        } else {
+            None
+        };
+        editor.project_selection(documents, selection.as_ref(), combined)
     }
 
     pub(super) fn selection_side(&self, documents: &Documents) -> Option<DiffSide> {
@@ -963,12 +1059,20 @@ impl ProjectDiff {
     }
 
     pub(super) fn cursor_hunk(&self, documents: &Documents) -> Option<CursorHunk> {
-        let hunks = self.selected_hunks(self.active, documents).ok()?;
-        match (hunks.can_stage(), hunks.can_unstage()) {
-            (true, true) => Some(CursorHunk::Overlap),
-            (true, false) => Some(CursorHunk::Exact(DiffSide::Unstaged)),
-            (false, true) => Some(CursorHunk::Exact(DiffSide::Staged)),
-            (false, false) => None,
+        let mut can_stage = false;
+        let mut can_unstage = false;
+        for file in self.patch_files() {
+            let hunks = self.selected_hunks(file, documents).ok()?;
+            can_stage |= hunks.can_stage();
+            can_unstage |= hunks.can_unstage();
+            if can_stage && can_unstage {
+                return Some(CursorHunk::Overlap);
+            }
+        }
+        if can_stage {
+            Some(CursorHunk::Exact(DiffSide::Unstaged))
+        } else {
+            can_unstage.then_some(CursorHunk::Exact(DiffSide::Staged))
         }
     }
 
@@ -3001,7 +3105,7 @@ impl ProjectDiff {
                         self.text_selection = Some(ProjectSelection::new(
                             anchor,
                             head,
-                            zess_text::TextMode::Normal,
+                            zess_text::TextMode::Select,
                         ));
                         self.move_selection_head(documents, head);
                         self.execute_at_head(documents, TextCommand::Escape)?;
@@ -3717,43 +3821,13 @@ impl Workbench {
             );
         }
         if let Some(selection) = &project.text_selection {
-            ensure!(
-                action != HunkAction::Restore,
-                "clear the selection before restoring a hunk"
-            );
             project.ensure_selection_head_ready(selection)?;
         }
-        let project = git.project().unwrap();
-        let mut documents_to_stage = Vec::new();
-        let mut changes = Vec::new();
-        let mut advance = action == HunkAction::Stage;
-        for file in project.selected_files() {
-            let hunks = project.selected_hunks(file, &self.documents)?;
-            if hunks.is_empty() {
-                continue;
-            }
-            let entry = &project.files[file];
-            ensure!(
-                !git.pages.git_path_pending(&entry.path),
-                "wait for Git to finish updating this file"
-            );
-            if let Some(editor) = entry.editor(DiffSide::Unstaged, &project.editors) {
-                ensure!(
-                    !self.documents.is_staging(editor.pane.buffer_id),
-                    "wait for Git to finish staging this file"
-                );
-            }
-            let Some(side) = action.side(&hunks) else {
-                continue;
-            };
-            let editor = entry
-                .editor(side, &project.editors)
-                .context("wait for the Git comparison to finish")?;
-            if side == DiffSide::Staged {
-                changes.push(hunks.unstage(editor, &self.documents)?);
-                continue;
-            }
-            if action == HunkAction::Restore {
+        let ProjectPatch { documents, changes } =
+            ProjectPatch::selected(git, action, &self.documents)?;
+        if action == HunkAction::Restore {
+            ensure!(!documents.is_empty(), "select unstaged changes to restore");
+            for (editor, hunks) in documents {
                 restore_project_hunk(
                     &hunks,
                     editor,
@@ -3761,22 +3835,19 @@ impl Workbench {
                     git.pages.subscription(),
                     effects,
                 )?;
-                return Ok(true);
             }
-            advance = true;
-            if editor.is_worktree_deleted() {
-                let (path, index) = hunks.deletion(editor)?;
-                changes.push(ProjectChange::StageDeletion {
-                    path: path.into(),
-                    index: index.clone(),
-                });
-            } else {
-                self.documents.check_stage(editor.pane.buffer_id)?;
-                documents_to_stage.push((editor, hunks));
-            }
+            let project = git.project_mut().unwrap();
+            project.clear_text_selection(&mut self.documents)?;
+            project.cancel_hunk_jump();
+            return Ok(true);
         }
 
-        if documents_to_stage.is_empty() && changes.is_empty() && !advance {
+        let advance = !documents.is_empty()
+            || (action == HunkAction::Stage && !selected)
+            || changes
+                .iter()
+                .any(|change| matches!(change, ProjectChange::StageDeletion { .. }));
+        if documents.is_empty() && changes.is_empty() && !advance {
             ensure!(action == HunkAction::Unstage, "select a Git change");
             self.cancel_git_project_hunk_jump();
             return Ok(true);
@@ -3792,7 +3863,7 @@ impl Workbench {
             Some(project_change_command(subscription_id, changes))
         };
         let mut pending = Vec::new();
-        for (editor, hunks) in documents_to_stage {
+        for (editor, hunks) in documents {
             hunks.stage(editor, &mut self.documents)?;
             pending.push(PatchSource::Document(editor.pane.buffer_id));
         }
@@ -3806,7 +3877,7 @@ impl Workbench {
         if advance {
             let ready = pending.is_empty();
             project.prepare_patch_jump(&self.documents, pending);
-            if selected {
+            if selected || project.has_text_selection() {
                 project.drag = None;
                 project.text_selection = None;
                 if let Some((source, offset)) = project.active_source(&self.documents)

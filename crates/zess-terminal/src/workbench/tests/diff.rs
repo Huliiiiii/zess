@@ -437,18 +437,36 @@ fn project_diff_bindings(registry: &mut Registry<()>) {
 
 fn text_bindings(workbench: &mut Workbench) {
     let mut registry = Registry::<()>::default();
-    for (key, command) in [("a", "git.diff.stage-hunk"), ("u", "git.diff.unstage-hunk")] {
+    for (key, command, scopes) in [
+        (
+            "a",
+            "git.diff.stage-hunk",
+            &["git-project-diff", "git-hunk-unstaged"][..],
+        ),
+        (
+            "u",
+            "git.diff.unstage-hunk",
+            &["git-project-diff", "git-hunk-staged"],
+        ),
+        (
+            "r",
+            "git.diff.restore-hunk",
+            &["git-hunk-unstaged", "git-hunk-overlap"],
+        ),
+    ] {
         registry.command(
             command,
             command,
-            zess_plugin::CommandScope::focused(&["git-project-diff"]),
+            zess_plugin::CommandScope::focused(scopes),
             HostRequest::Action {
                 name: command.into(),
                 argument: Value::Null,
             },
         );
-        for mode in ["normal", "select"] {
-            registry.binding("git-project-diff", mode, &["space", "g", key], command);
+        for scope in scopes {
+            for mode in ["normal", "select"] {
+                registry.binding(scope, mode, &["space", "g", key], command);
+            }
         }
     }
     registry.register_builtin_outline(());
@@ -465,18 +483,6 @@ fn text_bindings(workbench: &mut Workbench) {
     }
     for mode in ["normal", "select"] {
         registry.binding("text", mode, &["space", "o"], "outline");
-        registry.binding(
-            "git-selection-unstaged",
-            mode,
-            &["space", "g", "a"],
-            "diff.apply-selection",
-        );
-        registry.binding(
-            "git-selection-staged",
-            mode,
-            &["space", "g", "u"],
-            "diff.apply-selection",
-        );
         for motion in HunkMotion::ALL {
             registry.binding("git-diff-editor", mode, &motion.keys(), motion.id());
         }

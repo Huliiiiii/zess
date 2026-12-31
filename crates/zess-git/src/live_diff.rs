@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
     io::ErrorKind,
-    ops::{Range, RangeInclusive},
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -120,7 +120,7 @@ impl StagedLines {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct LineChange {
     pub original: Range<usize>,
     pub modified: Range<usize>,
@@ -150,10 +150,6 @@ impl LineChange {
             self.modified.clone()
         }
     }
-
-    pub fn allows_partial_staging(&self) -> bool {
-        self.original.is_empty() || self.original.len() == self.modified.len()
-    }
 }
 
 pub fn compare_lines(original: &str, modified: &str) -> Vec<LineChange> {
@@ -168,56 +164,88 @@ pub fn compare_lines(original: &str, modified: &str) -> Vec<LineChange> {
         .collect()
 }
 
-pub fn select_lines(
-    original: &str,
-    modified: &str,
-    selection: &[RangeInclusive<usize>],
-) -> Result<String> {
-    let changes = compare_lines(original, modified);
-    let old_lines = original.split_inclusive('\n').collect::<Vec<_>>();
-    let has_trailing_empty_line = modified.ends_with('\n');
-    let modified = modified.split_inclusive('\n').collect::<Vec<_>>();
-    let last_line = if has_trailing_empty_line {
-        modified.len()
-    } else {
-        modified.len().saturating_sub(1)
-    };
-    let selected = |line| selection.iter().any(|range| range.contains(&line));
-
-    let mut result = String::new();
-    let mut start = 0;
+pub fn stage_changes(original: &str, modified: &str, changes: &[LineChange]) -> Result<String> {
+    ensure!(!changes.is_empty(), "No Git changes selected");
+    let hunks = compare_lines(original, modified);
     for change in changes {
-        if change.modified.is_empty() {
-            if selected(change.modified_rows(last_line).start) {
-                result.extend(old_lines[start..change.original.start].iter().copied());
-                start = change.original.end;
-            }
-            continue;
-        }
-
-        if change.original.len() == change.modified.len() {
-            for (old, new) in change.original.zip(change.modified) {
-                if selected(new) {
-                    result.extend(old_lines[start..old].iter().copied());
-                    result.push_str(modified[new]);
-                    start = old + 1;
-                }
-            }
-        } else if change.modified.clone().any(selected) {
-            ensure!(
-                change.allows_partial_staging() || change.modified.clone().all(selected),
-                "Cannot stage part of a replacement that changes the line count. Select the whole hunk."
-            );
-            result.extend(old_lines[start..change.original.start].iter().copied());
-            for new in change.modified.filter(|&line| selected(line)) {
-                result.push_str(modified[new]);
-            }
-            start = change.original.end;
-        }
+        let end = hunks.partition_point(|hunk| {
+            hunk.original.start <= change.original.start
+                && hunk.modified.start <= change.modified.start
+        });
+        ensure!(
+            hunks[..end]
+                .last()
+                .is_some_and(|hunk| change.original.end <= hunk.original.end
+                    && change.modified.end <= hunk.modified.end),
+            "Selected lines fall outside the current Git changes"
+        );
     }
-    result.extend(old_lines[start..].iter().copied());
-    ensure!(result != original, "No Git changes selected");
+    apply_changes(
+        original,
+        modified,
+        changes
+            .iter()
+            .map(|change| (&change.original, &change.modified)),
+    )
+}
+
+fn restore_ranges(original: &str, modified: &str, ranges: &[LineChange]) -> Result<String> {
+    apply_changes(
+        modified,
+        original,
+        ranges
+            .iter()
+            .map(|change| (&change.modified, &change.original)),
+    )
+}
+
+fn apply_changes<'a>(
+    before: &str,
+    after: &str,
+    changes: impl Iterator<Item = (&'a Range<usize>, &'a Range<usize>)>,
+) -> Result<String> {
+    let original = before.split_inclusive('\n').collect::<Vec<_>>();
+    let modified = after.split_inclusive('\n').collect::<Vec<_>>();
+    let mut result = String::new();
+    let separator = if before.contains("\r\n") || after.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut append = |lines: &[&str]| {
+        if !lines.is_empty() && !result.is_empty() && !result.ends_with('\n') {
+            result.push_str(separator);
+        }
+        result.extend(lines.iter().copied());
+    };
+    let mut original_end = 0;
+    let mut modified_end = 0;
+    for (old, new) in changes {
+        ensure!(
+            original_end <= old.start
+                && old.start <= old.end
+                && old.end <= original.len()
+                && modified_end <= new.start
+                && new.start <= new.end
+                && new.end <= modified.len()
+                && !(old.is_empty() && new.is_empty()),
+            "Invalid Git change ranges"
+        );
+        append(&original[original_end..old.start]);
+        append(&modified[new.clone()]);
+        original_end = old.end;
+        modified_end = new.end;
+    }
+    append(&original[original_end..]);
+    ensure!(result != before, "No Git changes selected");
     Ok(result)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletionSelection {
+    File,
+    Lines(Vec<LineChange>),
 }
 
 struct DocumentStagePlan {
@@ -886,7 +914,7 @@ impl Repository {
         document: &Path,
         contents: &str,
         expected: IndexIdentity,
-        selection: &[RangeInclusive<usize>],
+        changes: &[LineChange],
         execution: &impl Execution,
     ) -> Result<DocumentStagePlan> {
         ensure!(!contents.contains('\0'), "Git document is binary");
@@ -924,13 +952,44 @@ impl Repository {
         else {
             bail!("Git index file is binary");
         };
-        let staged = select_lines(&original, contents, selection)?;
+        let staged = stage_changes(&original, contents, changes)?;
         let mode = self.stage_mode(&root, &expected, document, execution)?;
         Ok(DocumentStagePlan {
             root,
             expected,
             staged,
             mode,
+        })
+    }
+
+    fn hash_worktree_text(
+        &self,
+        root: &Path,
+        expected: &IndexIdentity,
+        mode: String,
+        text: &str,
+        execution: &impl Execution,
+    ) -> Result<IndexEntry> {
+        let command = self.live_diff_command(
+            root,
+            &expected.index,
+            &[
+                "hash-object",
+                "-w",
+                &format!("--path={}", expected.path),
+                "--stdin",
+            ],
+        );
+        let output = execution.output_mutation(&command, text.as_bytes())?;
+        ensure!(
+            output.status.success(),
+            "git hash-object: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let oid = commit_oid(std::str::from_utf8(&output.stdout)?.trim_end_matches('\n'))?;
+        Ok(IndexEntry {
+            mode,
+            oid: oid.into(),
         })
     }
 
@@ -944,27 +1003,7 @@ impl Repository {
         }: DocumentStagePlan,
         execution: &impl Execution,
     ) -> Result<FilteredIndexEntry> {
-        let command = self.live_diff_command(
-            &root,
-            &expected.index,
-            &[
-                "hash-object",
-                "-w",
-                &format!("--path={}", expected.path),
-                "--stdin",
-            ],
-        );
-        let output = execution.output_mutation(&command, staged.as_bytes())?;
-        ensure!(
-            output.status.success(),
-            "git hash-object: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        let oid = commit_oid(std::str::from_utf8(&output.stdout)?.trim_end_matches('\n'))?;
-        let entry = IndexEntry {
-            mode,
-            oid: oid.into(),
-        };
+        let entry = self.hash_worktree_text(&root, &expected, mode, &staged, execution)?;
         let index = IndexIdentity {
             index: expected.index.clone(),
             path: expected.path.clone(),
@@ -984,11 +1023,11 @@ impl Repository {
         document: &Path,
         contents: &str,
         expected: IndexIdentity,
-        selection: &[RangeInclusive<usize>],
+        changes: &[LineChange],
         execution: &impl Execution,
     ) -> Result<IndexSnapshot> {
         let written =
-            self.write_document_index(document, contents, expected, selection, execution)?;
+            self.write_document_index(document, contents, expected, changes, execution)?;
         Ok(written.snapshot(self, None, execution))
     }
 
@@ -998,33 +1037,48 @@ impl Repository {
         document: &Path,
         contents: &str,
         expected: IndexIdentity,
-        selection: &[RangeInclusive<usize>],
+        changes: &[LineChange],
         execution: &impl Execution,
     ) -> Result<FilteredIndexEntry> {
-        let plan =
-            self.prepare_document_stage(document, contents, expected, selection, execution)?;
+        let plan = self.prepare_document_stage(document, contents, expected, changes, execution)?;
         self.write_document_stage(plan, execution)
     }
 
-    pub fn stage_worktree_deletion(
+    fn selected_deletion(
         &self,
-        document: &Path,
+        root: &Path,
         expected: &IndexIdentity,
+        selection: &DeletionSelection,
+        select: fn(&str, &str, &[LineChange]) -> Result<String>,
         execution: &impl Execution,
-    ) -> Result<()> {
-        self.ensure_worktree_file_deleted(document)?;
-        let (root, index, path) = self.index_location(document, execution)?;
-        ensure!(
-            index == expected.index && path == expected.path && expected.entry.is_some(),
-            "Git comparison belongs to a different document"
-        );
-        self.write_stage_zero(&root, expected, None, execution)
+    ) -> Result<Option<IndexEntry>> {
+        let DeletionSelection::Lines(changes) = selection else {
+            return Ok(None);
+        };
+        let ComparisonContent::Text(text) = self.filtered_index_text(root, expected, execution)?
+        else {
+            bail!("Git index file is binary");
+        };
+        let selected = select(&text, "", changes)?;
+        if selected.is_empty() || selected == text {
+            return Ok(None);
+        }
+        let mode = expected
+            .entry
+            .as_ref()
+            .context("Missing Git index entry")?
+            .mode
+            .clone();
+        Ok(Some(self.hash_worktree_text(
+            root, expected, mode, &selected, execution,
+        )?))
     }
 
     pub fn restore_worktree_deletion(
         &self,
         document: &Path,
         expected: &IndexIdentity,
+        selection: &DeletionSelection,
         execution: &impl Execution,
     ) -> Result<()> {
         self.ensure_worktree_file_deleted(document)?;
@@ -1038,6 +1092,19 @@ impl Repository {
             self.read_index_entry(&root, &index, &path, execution)? == expected.entry,
             "Git index changed; refresh the comparison and select again"
         );
+        let temporary;
+        let index = if let Some(entry) =
+            self.selected_deletion(&root, expected, selection, restore_ranges, execution)?
+        {
+            temporary = tempfile::Builder::new()
+                .prefix(INDEX_STAGING_PREFIX)
+                .tempdir_in(index.parent().context("Git index has no parent")?)?;
+            let private = temporary.path().join("index");
+            self.update_stage_zero(&root, &private, &path, Some(&entry), execution)?;
+            private
+        } else {
+            index
+        };
         let command = self.live_diff_command(&root, &index, &["checkout-index", "--", &path]);
         let output = execution.output_mutation(&command, &[])?;
         ensure!(

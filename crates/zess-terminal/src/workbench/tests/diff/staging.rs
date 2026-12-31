@@ -108,7 +108,7 @@ fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
                     },
                 ],
                 primary: 1,
-                mode: "normal".into(),
+                mode: "select".into(),
                 scroll: 0,
                 horizontal_scroll: 0,
                 wrapped_anchor: None,
@@ -118,15 +118,34 @@ fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
     for key in ["space", "g", "a"] {
         workbench.key(key, &state, 100).unwrap();
     }
-    assert!(matches!(
-        workbench.documents.requests().as_slice(),
-        [DocumentRequest::Stage { buffer_id: 7, request, .. }]
-            if request.lines == [0..=0, 4..=4]
-    ));
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id: 7,
+            request,
+            ..
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("the disjoint selections should produce one stage request");
+    };
+    assert_eq!(
+        request.changes,
+        [
+            zess_git::LineChange {
+                original: 0..1,
+                modified: 0..1
+            },
+            zess_git::LineChange {
+                original: 4..5,
+                modified: 4..5
+            },
+        ]
+    );
 }
 
 #[test]
-fn selecting_a_shifted_line_stages_the_whole_replacement_in_a_combined_diff() {
+fn selecting_a_shifted_line_stages_only_its_aligned_replacement_in_a_combined_diff() {
     let mut state = SessionSnapshot::default();
     state.editor_options.mouse = true;
     let mut workbench = Workbench {
@@ -145,7 +164,8 @@ fn selecting_a_shifted_line_stages_the_whole_replacement_in_a_combined_diff() {
         &[],
     );
     let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
-    // Only the combined view spends its alignment budget on these staged edits.
+    // These staged edits consume the combined view's shared alignment budget
+    // before it reaches the selected replacement.
     let prefix = |value: &str| {
         let pair = format!("{}\n", value.repeat(255)).repeat(2);
         let mut text = String::new();
@@ -183,8 +203,8 @@ fn selecting_a_shifted_line_stages_the_whole_replacement_in_a_combined_diff() {
         panic!("the selected line should stage one replacement");
     };
     assert_eq!(
-        zess_git::select_lines(&index, &current, &request.lines).unwrap(),
-        current
+        zess_git::stage_changes(&index, &current, &request.changes).unwrap(),
+        format!("{}context\nfirst(old)\npadding\nsecond(new)\n", prefix("b"))
     );
 }
 
@@ -261,8 +281,13 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
     else {
         panic!("expected a stage request for the reindented hunk")
     };
-    assert_eq!(request.lines.len(), 1);
-    assert_eq!(request.lines[0], 0..=2);
+    assert_eq!(
+        request.changes,
+        [zess_git::LineChange {
+            original: 0..4,
+            modified: 0..3
+        }]
+    );
 }
 
 #[test]
@@ -631,9 +656,15 @@ fn selecting_current_lines_after_a_deletion_only_stages_the_selected_addition() 
     else {
         panic!("the selection should produce a single stage request");
     };
-    assert_eq!(request.lines, std::slice::from_ref(&(2..=2)));
+    assert_eq!(
+        request.changes,
+        [zess_git::LineChange {
+            original: 3..3,
+            modified: 2..3
+        }]
+    );
     repository
-        .stage_document_lines(&path, current, request.index, &request.lines, &Execute)
+        .stage_document_lines(&path, current, request.index, &request.changes, &Execute)
         .unwrap();
     assert_eq!(
         git(&["show", ":note.txt"]),
@@ -942,6 +973,7 @@ fn delayed_comparisons_and_replayed_stage_receipts_keep_the_current_index_baseli
     assert!(retried.1 > earlier.1);
 
     command(&mut workbench, &state, "focus-right");
+    wait_for_file_gutter(&mut workbench, &state, pane);
     command(&mut workbench, &state, "diff.apply-selection");
     let requests = workbench.documents.requests();
     let [
@@ -977,6 +1009,7 @@ fn delayed_comparisons_and_replayed_stage_receipts_keep_the_current_index_baseli
         )
         .unwrap();
 
+    wait_for_file_gutter(&mut workbench, &state, pane);
     command(&mut workbench, &state, "diff.apply-selection");
     assert!(matches!(
         workbench.documents.requests().as_slice(),
@@ -1148,7 +1181,8 @@ fn project_diff_stages_the_selected_document_version_before_later_edits() {
         request.index,
         index_snapshot("note.txt", &"a".repeat(40), "").index
     );
-    assert_eq!(request.lines, std::slice::from_ref(&(0..=0)));
+    let expected = zess_git::compare_lines("baseline\n", "Xworking\n");
+    assert_eq!(request.changes, expected);
     assert!(workbench.documents.requests().is_empty());
     assert!(workbench.documents.text(7).unwrap().text().contains('Y'));
 
@@ -1268,11 +1302,15 @@ fn project_diff_can_copy_and_stage_a_deleted_files_index_text() {
     for key in ["space", "g"] {
         workbench.key(key, &state, 100).unwrap();
     }
-    assert!(
-        matches!(workbench.key("a", &state, 100).unwrap().as_slice(),
-        [Effect::Command(CommandAction::StageWorktreeDeletion { subscription_id, path, index })]
-        if *subscription_id == subscription && path == "deleted.txt" && *index == baseline.index)
-    );
+    assert!(matches!(
+        workbench.key("a", &state, 100).unwrap().as_slice(),
+        [Effect::Command(CommandAction::StageWorktreeDeletion {
+            subscription_id,
+            path,
+            index,
+            selection: zess_git::DeletionSelection::File,
+        })] if *subscription_id == subscription && path == "deleted.txt" && *index == baseline.index
+    ));
     assert_eq!(workbench.documents.text(8).unwrap().text(), "");
 }
 

@@ -516,11 +516,21 @@ fn staging_keys_follow_the_focused_git_scope() {
             ),
             (
                 "git-selection-unstaged",
-                [Some("diff.apply-selection"), None, None, None],
+                [
+                    (mode == "normal").then_some("diff.apply-selection"),
+                    None,
+                    None,
+                    None,
+                ],
             ),
             (
                 "git-selection-staged",
-                [None, Some("diff.apply-selection"), None, None],
+                [
+                    None,
+                    (mode == "normal").then_some("diff.apply-selection"),
+                    None,
+                    None,
+                ],
             ),
             (
                 "git-hunk-unstaged",
@@ -544,7 +554,10 @@ fn staging_keys_follow_the_focused_git_scope() {
                 "git-hunk-staged",
                 [None, Some("git.diff.unstage-hunk"), None, None],
             ),
-            ("git-hunk-overlap", [None, None, None, None]),
+            (
+                "git-hunk-overlap",
+                [None, None, Some("git.diff.restore-hunk"), None],
+            ),
         ] {
             let scopes = ["global", scope];
             assert!(matches!(

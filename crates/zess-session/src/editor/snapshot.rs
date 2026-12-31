@@ -439,15 +439,24 @@ impl Session {
                 subscription_id,
                 path,
                 index,
+                selection,
             } => self
-                .stage_worktree_deletion(*subscription_id, path, index.clone())
+                .apply_project_changes(
+                    *subscription_id,
+                    &[zess_protocol::resource::ProjectChange::StageDeletion {
+                        path: path.clone(),
+                        index: index.clone(),
+                        selection: selection.clone(),
+                    }],
+                )
                 .map(|()| CommandOutcome::Applied),
             CommandAction::RestoreWorktreeDeletion {
                 subscription_id,
                 path,
                 index,
+                selection,
             } => self
-                .restore_worktree_deletion(*subscription_id, path, index.clone())
+                .restore_worktree_deletion(*subscription_id, path, index.clone(), selection.clone())
                 .map(|()| CommandOutcome::Applied),
             CommandAction::PagePrompt {
                 subscription_id,

@@ -295,6 +295,7 @@ pub enum ProjectChange {
     StageDeletion {
         path: String,
         index: zess_git::IndexIdentity,
+        selection: zess_git::DeletionSelection,
     },
 }
 
@@ -311,7 +312,7 @@ impl ProjectChange {
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct DocumentStage {
     pub index: zess_git::IndexIdentity,
-    pub lines: Vec<std::ops::RangeInclusive<usize>>,
+    pub changes: Vec<zess_git::LineChange>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

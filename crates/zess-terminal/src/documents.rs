@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use zess_git::{
-    IndexIdentity, IndexSnapshot, LineChange, StagedLines, compare_lines, select_lines,
+    IndexIdentity, IndexSnapshot, LineChange, StagedLines, compare_lines, stage_changes,
 };
 use zess_plugin::CommandCount;
 use zess_protocol::{
@@ -22,6 +22,7 @@ use zess_protocol::{
 };
 use zess_text::{
     DocumentStep, InsertHistory, Registers, RenderResult, TextBuffer, TextCommand, TextEffect,
+    TextMode,
 };
 
 use crate::pages::live_diff::ComparisonLines;
@@ -441,6 +442,22 @@ pub(crate) struct Documents {
     stream: DocumentStream,
     registers: Registers,
     history: InsertHistory,
+}
+
+pub(crate) fn select_with_mouse(
+    text: &mut TextBuffer,
+    view: u64,
+    position: usize,
+    extend: bool,
+) -> Result<TextEffect> {
+    let mode = text.view(view).text_mode();
+    if extend && mode != TextMode::Select {
+        text.set_text_mode(view, TextMode::Select)?;
+    } else if !extend && mode == TextMode::Select {
+        text.set_text_mode(view, TextMode::Normal)?;
+    }
+    text.select_at(view, position, extend);
+    Ok(TextEffect::default())
 }
 
 pub(crate) fn workspace_relative_document_path<'a>(
@@ -1334,11 +1351,11 @@ impl Documents {
                     changed = true;
                     let baseline = std::mem::take(baseline);
                     let contents = std::mem::take(contents);
-                    let selection = request.lines.clone();
+                    let changes = request.changes.clone();
                     let (tx, rx) = mpsc::channel();
                     *prediction = StagePrediction::Running(rx);
                     thread::spawn(move || {
-                        let Ok(text) = select_lines(&baseline, &contents, &selection) else {
+                        let Ok(text) = stage_changes(&baseline, &contents, &changes) else {
                             return;
                         };
                         let staged =

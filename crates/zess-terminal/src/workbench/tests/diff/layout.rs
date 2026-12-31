@@ -981,7 +981,7 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id: 8, request, .. }]
-            if request.lines == std::slice::from_ref(&(0..=1))
+            if request.changes == [zess_git::LineChange { original: 0..1, modified: 0..2 }]
     ));
     command(&mut workbench, &state, "move-up");
     assert!(workbench.active_git_baseline().is_some());

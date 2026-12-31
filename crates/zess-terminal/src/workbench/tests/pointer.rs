@@ -95,6 +95,18 @@ fn pressing_or_double_clicking_text_starts_a_drag_that_ends_on_release() {
         terminal.mouse(MouseKind::Release, cell(&frame, "e"));
         terminal.mouse(MouseKind::Drag, cell(&frame, "f"));
         assert_eq!(terminal.selection(), (1, 4));
+        assert_eq!(
+            terminal.workbench.key_context(&terminal.state).mode,
+            ModeId::SELECT
+        );
+
+        terminal.mouse(MouseKind::Press, cell(&frame, "c"));
+        terminal.mouse(MouseKind::Release, cell(&frame, "c"));
+        assert_eq!(terminal.selection(), (2, 2));
+        assert_eq!(
+            terminal.workbench.key_context(&terminal.state).mode,
+            ModeId::NORMAL
+        );
     }
 }
 

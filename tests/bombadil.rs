@@ -206,8 +206,8 @@ impl Fixture {
                 r#"configure
   editor
     theme "zed-one-dark"
-  keys git-selection-staged (normal select)
-    ("space" "g" "?") "diff.apply-selection"
+  keys git-hunk-staged normal
+    ("space" "g" "?") "git.diff.show-staged"
 "#
             }
             "alignment" => "configure\n  editor\n    theme \"zed-one-dark\"\n",

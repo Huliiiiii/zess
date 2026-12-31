@@ -193,10 +193,7 @@ impl SectionFolds {
         let overrides = self.overrides(anchor);
         self.folds.clear();
         let changes = comparison.changes.as_ref();
-        let projected = comparison
-            .section_diff
-            .as_ref()
-            .map_or(changes, |diff| &diff.split);
+        let projected = comparison.split_changes();
         let old_lines = comparison.index.line_count();
         let current_lines = document.line_count();
         let old_end = if let Some(last) = changes.last() {
@@ -1932,9 +1929,7 @@ impl Editor {
             let extend = event.kind == MouseKind::Drag;
             if !extend || self.baseline_hit.dragging {
                 self.focus_side(SectionSource::Baseline, documents);
-                self.published
-                    .index
-                    .select_at(BASELINE_VIEW, position, extend);
+                select_with_mouse(&mut self.published.index, BASELINE_VIEW, position, extend)?;
                 self.baseline_hit.dragging = true;
                 self.follow_split_deletion();
             }

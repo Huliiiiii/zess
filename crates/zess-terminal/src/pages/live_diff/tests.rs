@@ -621,7 +621,13 @@ fn a_hunk_under_the_old_side_cursor_can_be_staged_and_restored_in_either_layout(
         let [DocumentRequest::Stage { request, .. }] = requests.as_slice() else {
             panic!("expected a stage request for the hunk, got {requests:?}");
         };
-        assert_eq!(request.lines, std::slice::from_ref(&(1..=2)));
+        assert_eq!(
+            request.changes,
+            [LineChange {
+                original: 1..3,
+                modified: 1..3
+            }]
+        );
         assert!(editor.restore_hunk(&mut documents).is_err());
         assert_eq!(documents.text(pane.buffer_id).unwrap().text(), current);
 
@@ -987,7 +993,9 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
 }
 
 #[test]
-fn unstaging_a_cursor_hunk_uses_the_whole_hunk_even_with_a_partial_selection() {
+fn unstage_uses_the_selected_lines_in_select_mode_and_the_cursor_hunk_in_normal_mode() {
+    use zess_protocol::resource::ProjectChange;
+
     let pane = DocumentPane {
         buffer_id: 7,
         view_id: 1,
@@ -1024,6 +1032,7 @@ fn unstaging_a_cursor_hunk_uses_the_whole_hunk_even_with_a_partial_selection() {
         history: zess_protocol::document::DocumentHistory::default(),
     }));
 
+    editor.poll_section(&documents);
     let mut selection = DocumentViewState {
         ranges: vec![TextRange { anchor: 0, head: 4 }],
         primary: 0,
@@ -1039,28 +1048,36 @@ fn unstaging_a_cursor_hunk_uses_the_whole_hunk_even_with_a_partial_selection() {
         editor.staged_hunk_patch(&documents).unwrap().rows,
         std::slice::from_ref(&rows)
     );
-    assert!(
-        editor
-            .staged_patch(&documents)
-            .unwrap_err()
-            .to_string()
-            .contains("select the entire staged hunk")
+    let ProjectChange::Unstage { ranges, .. } = editor.unstage_selection(&documents).unwrap()
+    else {
+        panic!("the selection only covers the first line");
+    };
+    assert_eq!(
+        ranges,
+        [LineChange {
+            original: 0..1,
+            modified: 0..1
+        }]
     );
 
     selection.mode = "normal".into();
     documents
         .restore_view(pane.buffer_id, pane.view_id, &selection)
         .unwrap();
-    assert!(editor.staged_patch(&documents).is_err());
+    let ProjectChange::Patch(patch) = editor.unstage_selection(&documents).unwrap() else {
+        panic!("normal mode should unstage the whole hunk");
+    };
+    assert_eq!(patch.rows, std::slice::from_ref(&rows));
 
+    selection.mode = "select".into();
     selection.ranges[0].head = 13;
     documents
         .restore_view(pane.buffer_id, pane.view_id, &selection)
         .unwrap();
-    assert_eq!(
-        editor.staged_patch(&documents).unwrap().rows,
-        std::slice::from_ref(&rows)
-    );
+    let ProjectChange::Patch(patch) = editor.unstage_selection(&documents).unwrap() else {
+        panic!("the selection covers both lines of the staged hunk");
+    };
+    assert_eq!(patch.rows, std::slice::from_ref(&rows));
 
     editor.focus = DiffFocus::Baseline;
     editor.published.index.goto_line(BASELINE_VIEW, 1);
@@ -1221,6 +1238,104 @@ fn project_with_intervening_insertion(
 }
 
 #[test]
+fn a_combined_hunk_changes_only_the_visible_lines_of_a_larger_index_replacement() {
+    for (head, index, current, staged_text, unstaged_text) in [
+        ("a\nb\n", "A\nB\n", "x\nb\n", "x\nB\n", "a\nB\n"),
+        ("", "x\ny\nz\n", "m\nz\n", "m\nz\n", ""),
+        ("", "x\ny\n", "m\n", "m\n", "x\ny\n"),
+        ("a\n", "x\ny\n", "m\n", "m\n", "x\ny\n"),
+    ] {
+        let visible = compare_lines(head, current);
+        let comparison = |before, after| {
+            let (mut editor, documents) = staged_comparison(before, after);
+            editor.published.section_diff = Some(Rc::new(section_diff::SectionDiff::new(
+                &editor.published.index,
+                documents.text(editor.pane.buffer_id).unwrap(),
+                &editor.published.changes,
+                false,
+            )));
+            editor.published
+        };
+        let staged = comparison(head, index);
+        let unstaged = comparison(index, current);
+        let selected = DiffSelection::current(SelectedLines::Cursor(0)).on_index(
+            visible.iter(),
+            &staged,
+            &unstaged,
+        );
+        assert_eq!(
+            zess_git::stage_changes(index, current, &selected.unstaged).unwrap(),
+            staged_text
+        );
+        if unstaged_text == index {
+            assert!(!selected.can_unstage());
+            continue;
+        }
+        let revert = selected
+            .staged
+            .iter()
+            .map(|change| LineChange {
+                original: change.modified.clone(),
+                modified: change.original.clone(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            zess_git::stage_changes(index, head, &revert).unwrap(),
+            unstaged_text
+        );
+    }
+}
+
+#[test]
+fn restoring_disjoint_deletions_preserves_line_boundaries_when_either_side_lacks_a_final_newline() {
+    let pane = DocumentPane {
+        buffer_id: 7,
+        view_id: 1,
+    };
+    for (index, current, changes, expected) in [
+        (
+            "a\nb",
+            "x\n",
+            vec![LineChange {
+                original: 1..2,
+                modified: 0..0,
+            }],
+            "b\nx\n",
+        ),
+        (
+            "a\nb\nc\nd",
+            "a",
+            vec![
+                LineChange {
+                    original: 1..2,
+                    modified: 1..1,
+                },
+                LineChange {
+                    original: 3..4,
+                    modified: 1..1,
+                },
+            ],
+            "a\nb\nd",
+        ),
+    ] {
+        let mut documents = Documents::default();
+        documents.open(pane.buffer_id);
+        documents.receive(DocumentEvent::Snapshot(DocumentSnapshot {
+            buffer_id: pane.buffer_id,
+            version: 1,
+            modified: false,
+            readonly: false,
+            language: None,
+            path: None,
+            text: current.into(),
+            history: zess_protocol::document::DocumentHistory::default(),
+        }));
+        restore_worktree_changes(pane, &mut documents, index, &changes).unwrap();
+        assert_eq!(documents.text(pane.buffer_id).unwrap().text(), expected);
+    }
+}
+
+#[test]
 fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replacement() {
     use zess_protocol::resource::ProjectChange;
 
@@ -1230,8 +1345,8 @@ fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replaceme
     let (section, staged, unstaged, mut documents) =
         project_with_intervening_insertion(head, index, live);
 
-    // A single selected character on either side of the HEAD comparison
-    // touches the same unstaged insertion. The earlier deletion shifts Index coordinates.
+    // A single character selected on either side maps to the corresponding
+    // new text line in the Index. The earlier deletion shifts Index coordinates.
     for (source, offset, original, modified) in [
         (
             SectionSource::Baseline,
@@ -1252,7 +1367,7 @@ fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replaceme
         };
         let selected = section
             .editor
-            .project_selection(&documents, Some(&selection))
+            .project_selection(&documents, Some(&selection), Some((&staged, &unstaged)))
             .unwrap();
         let ProjectChange::Unstage { ranges, .. } = selected.unstage(&staged, &documents).unwrap()
         else {
@@ -1267,12 +1382,25 @@ fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replaceme
     };
     let selected = section
         .editor
-        .project_selection(&documents, Some(&selection))
+        .project_selection(&documents, Some(&selection), Some((&staged, &unstaged)))
         .unwrap();
-    let ProjectChange::Patch(patch) = selected.unstage(&staged, &documents).unwrap() else {
-        panic!("both selected hunks cover the full staged replacement");
+    let ProjectChange::Unstage { ranges, .. } = selected.unstage(&staged, &documents).unwrap()
+    else {
+        panic!("the modified side does not select the deleted bridge");
     };
-    assert_eq!(patch.rows, [PatchRow(5)..=PatchRow(9)]);
+    assert_eq!(
+        ranges,
+        [
+            LineChange {
+                original: 2..3,
+                modified: 3..4
+            },
+            LineChange {
+                original: 4..5,
+                modified: 4..5
+            },
+        ]
+    );
 
     selected.stage(&unstaged, &mut documents).unwrap();
     let requests = documents.requests();
@@ -1280,7 +1408,7 @@ fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replaceme
         panic!("the shared insertion should produce one staging request");
     };
     assert_eq!(
-        zess_git::select_lines(index, live, &request.lines).unwrap(),
+        zess_git::stage_changes(index, live, &request.changes).unwrap(),
         "prefix\nextra\nsep\nnew one\nbridge\nnew two\nend\ntail\n"
     );
 }

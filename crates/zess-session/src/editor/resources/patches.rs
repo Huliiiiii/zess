@@ -43,9 +43,14 @@ impl PublishedPatches {
                     ranges: ranges.clone(),
                 }
             }
-            ProjectChange::StageDeletion { path, index } => ProjectEdit::StageDeletion {
+            ProjectChange::StageDeletion {
+                path,
+                index,
+                selection,
+            } => ProjectEdit::StageDeletion {
                 path: path.clone(),
                 index: index.clone(),
+                selection: selection.clone(),
             },
         })
     }
@@ -145,39 +150,12 @@ impl Session {
         Ok(())
     }
 
-    pub(in crate::editor) fn stage_worktree_deletion(
-        &mut self,
-        id: u64,
-        path: &str,
-        index: zess_git::IndexIdentity,
-    ) -> Result<()> {
-        let page = self
-            .client_state
-            .resources
-            .active
-            .get(&id)
-            .context("page subscription is closed")?;
-        anyhow::ensure!(
-            page.source.kind.as_str() == "git-sidebar",
-            "staging a deleted file requires a Git comparison"
-        );
-        self.start_git_patch_task(
-            git_patch::PatchTarget::Subscription {
-                buffer: page.buffer,
-            },
-            vec![path.into()],
-            "Git index updated",
-            |services| services.start_worktree_deletion(path.into(), index),
-        )?;
-        self.render_patch_progress(id);
-        Ok(())
-    }
-
     pub(in crate::editor) fn restore_worktree_deletion(
         &mut self,
         id: u64,
         path: &str,
         index: zess_git::IndexIdentity,
+        selection: zess_git::DeletionSelection,
     ) -> Result<()> {
         let page = self
             .client_state
@@ -195,7 +173,7 @@ impl Session {
             },
             vec![path.into()],
             "Restored deleted file from the index",
-            |services| services.start_restore_worktree_deletion(path.into(), index),
+            |services| services.start_restore_worktree_deletion(path.into(), index, selection),
         )?;
         self.render_patch_progress(id);
         Ok(())
