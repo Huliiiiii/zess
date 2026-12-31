@@ -469,8 +469,13 @@ impl Server {
         pending: PendingRequest,
     ) -> Result<()> {
         let id = self.send_request(method, params)?;
+        let timeout = if matches!(pending.target, Request::SymbolName(..)) {
+            self.timeout.min(Duration::from_millis(750))
+        } else {
+            self.timeout
+        };
         self.requests
-            .insert(id, (pending, Instant::now() + self.timeout));
+            .insert(id, (pending, Instant::now() + timeout));
         Ok(())
     }
 

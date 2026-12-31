@@ -2,6 +2,7 @@ mod actions;
 mod formatting;
 mod hints;
 mod server;
+mod symbol;
 mod transport;
 mod workspace_edit;
 
@@ -268,6 +269,7 @@ struct PendingRequest {
 
 enum Request {
     Navigation(Source, NavigationTarget),
+    SymbolName(Source, symbol::SymbolCopy),
     Actions(CodeActionMenuId, usize),
     Resolve {
         operation: String,
@@ -820,6 +822,9 @@ impl Session {
                 Request::Navigation(source, target) => {
                     changed |= self.complete_navigation(&source, target, result, encoding);
                 }
+                Request::SymbolName(source, copy) => {
+                    self.complete_symbol_name(&source, copy, result);
+                }
                 Request::Hints {
                     view_id,
                     source,
@@ -910,7 +915,9 @@ impl Session {
     pub(crate) fn detach_language_requests(&mut self) {
         self.detach_code_actions();
         self.cancel_formatting();
-        self.cancel_language_requests(|target| matches!(target, Request::Hints { .. }));
+        self.cancel_language_requests(|target| {
+            matches!(target, Request::Hints { .. } | Request::SymbolName(..))
+        });
         self.client_state.lsp.messages.clear();
     }
 }

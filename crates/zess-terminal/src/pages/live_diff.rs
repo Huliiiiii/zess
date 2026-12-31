@@ -1301,6 +1301,18 @@ impl Editor {
             .then_some(&mut self.published.index)
     }
 
+    pub(crate) fn focused_snapshot_mut(
+        &mut self,
+        documents: &Documents,
+    ) -> Option<(SectionSource, &mut TextBuffer)> {
+        if self.focus.is_baseline() {
+            return Some((SectionSource::Baseline, &mut self.published.index));
+        }
+        self.retained_text(documents)?;
+        let current = self.published.current.as_mut()?;
+        Some((SectionSource::Current, &mut current.displayed))
+    }
+
     pub(crate) const fn focus(&self) -> DiffFocus {
         self.focus
     }

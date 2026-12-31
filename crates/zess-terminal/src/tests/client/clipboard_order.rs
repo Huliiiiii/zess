@@ -77,6 +77,103 @@ fn device(phase: Arc<Phase>) -> Device {
 }
 
 #[test]
+fn a_late_symbol_name_cannot_overwrite_a_new_word_copy() {
+    let mut registry = Registry::<()>::default();
+    for (key, command) in [("s", "copy-symbol-name"), ("w", "copy-word")] {
+        registry.register_action(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
+        registry.binding("text", "normal", &[key], command);
+    }
+    let mut state = view_state(
+        BufferKind::Text {
+            path: Some("main.cc".into()),
+        },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    state.buffers[0].language.symbol_name = true;
+    let ServerMessage::Document(DocumentEvent::Snapshot(mut document)) = document_contents() else {
+        unreachable!()
+    };
+    document.path = Some("main.cc".into());
+    document.text = "save".into();
+    let phase = Arc::new(Phase::default());
+    let stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (
+                0,
+                vec![
+                    attached(),
+                    snapshot_with_bindings(1, state, registry.binding_catalog()),
+                    ServerMessage::Document(DocumentEvent::Snapshot(document)),
+                ],
+            ),
+            (
+                4,
+                vec![ServerMessage::SymbolName {
+                    id: 1,
+                    name: Some("api::User::save".into()),
+                }],
+            ),
+            (8, vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    let output = stream.output.clone();
+    let mut provider = device(phase.clone());
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: [
+            key(KeyCode::Char('s')),
+            None,
+            key(KeyCode::Char('w')),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]
+        .into(),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([stream])),
+        &[],
+        &mut terminal,
+        &mut provider,
+    )
+    .unwrap();
+    let requests = messages(&output)
+        .into_iter()
+        .filter_map(|message| match message {
+            ClientMessage::CopySymbolName { id, position } => Some((id, position)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requests,
+        [(
+            1,
+            zess_protocol::SymbolPosition {
+                buffer_id: 7,
+                version: 1,
+                row: 0,
+                column: 0
+            },
+        )]
+    );
+    assert_eq!(*provider.calls.lock().unwrap(), ["write:save"]);
+}
+
+#[test]
 fn clipboard_replies_follow_received_writes_and_reads_in_order() {
     let phase = Arc::new(Phase::default());
     let stream = ScriptedStream::new(

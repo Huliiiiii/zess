@@ -86,6 +86,10 @@ pub(super) enum Effect {
     Command(CommandAction),
     IndexWriteFailed,
     CodeActions(CodeActionQuery),
+    CopySymbolName {
+        position: zess_protocol::SymbolPosition,
+        word: String,
+    },
     FormatDocument(LanguageSource),
     ReloadDocument {
         buffer_id: u64,
@@ -404,6 +408,7 @@ impl Workbench {
 
         LanguageCapabilities {
             definition: workspace && buffer.language.definition,
+            symbol_name: workspace && buffer.language.symbol_name,
             references: workspace && buffer.language.references,
             code_action: editable && buffer.language.code_action,
             format: editable && buffer.language.format,
@@ -2187,6 +2192,10 @@ impl Workbench {
             "Copying source information requires a text buffer"
         );
         let git_path = if self.active_git_comparison() {
+            if matches!(command, SourceCopyCommand::RelativePathWithLineRange) {
+                self.cancel_active_command(state);
+                return self.copy_git_line_range(effects);
+            }
             Some(
                 self.git_file_reference_path()
                     .context("Wait for the Git comparison to finish")?
@@ -2195,14 +2204,14 @@ impl Workbench {
         } else {
             None
         };
-        if let Some((text, pane)) = self.active_git_baseline_mut() {
-            let effect = text.copy_source(BASELINE_VIEW, command, git_path.as_deref())?;
-            self.text_effect(TextTarget::GitBaseline(pane), effect, effects);
+        if let Some((target, view, text)) = self.git_copy_snapshot() {
+            let effect = text.copy_source(view, command, git_path.as_deref())?;
+            self.text_effect(target, effect, effects);
         } else {
             let pane = self
                 .active_document(state)
                 .context("Copying source information requires a text buffer")?;
-            let effect = self.documents.edit(pane.buffer_id, pane.view_id, |text| {
+            let mut effect = self.documents.edit(pane.buffer_id, pane.view_id, |text| {
                 let document_path = text.path().and_then(std::path::Path::to_str);
                 let relative_path = git_path.or_else(|| {
                     let path = document_path?;
@@ -2214,6 +2223,22 @@ impl Workbench {
                 });
                 text.copy_source(pane.view_id, command, relative_path.as_deref())
             })?;
+            if matches!(command, SourceCopyCommand::SymbolName)
+                && self.language_commands(pane, state).symbol_name
+                && let Some(version) = self.documents.synchronized_version(pane.buffer_id)
+                && let Some((row, column)) = self.documents.position(pane.buffer_id, pane.view_id)
+                && let Some(word) = effect.clipboard.take()
+            {
+                effects.push(Effect::CopySymbolName {
+                    position: zess_protocol::SymbolPosition {
+                        buffer_id: pane.buffer_id,
+                        version,
+                        row,
+                        column,
+                    },
+                    word,
+                });
+            }
             self.text_effect(pane, effect, effects);
         }
         Ok(())
@@ -2858,7 +2883,7 @@ impl Workbench {
             return Ok(());
         }
         if let Some(command) = SourceCopyCommand::from_command(name) {
-            return self.copy_source(command, state, effects);
+            return self.copy_source(command.with_argument(Some(arg)), state, effects);
         }
         if name == "copy-session-id" {
             effects.push(Effect::CopySessionId);

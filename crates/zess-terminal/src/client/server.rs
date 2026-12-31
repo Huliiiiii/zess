@@ -141,6 +141,7 @@ impl<C: Clipboard> ClientSession<C> {
                         self.detach.complete(disposition, &mut connection)?,
                     ));
                 }
+                ServerMessage::SymbolName { id, name } => self.clipboard.symbol_name(id, name),
                 ServerMessage::ClipboardWrite { text } => self.clipboard.copy(false, text),
                 ServerMessage::ClipboardWritePrimary { text } => self.clipboard.copy(true, text),
                 ServerMessage::ClipboardRead { id, primary } => {

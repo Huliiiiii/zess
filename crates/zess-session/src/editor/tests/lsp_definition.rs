@@ -124,6 +124,9 @@ configure
   language-server linter
     command "python3"
     args : array "server.py" "linter"
+  language-server clangd
+    command "python3"
+    args : array "server.py" "clangd"
 "#
         ),
     );
@@ -155,6 +158,77 @@ fn wait_for_completion(fixture: &Fixture, session: &mut Session, id: &str) -> Co
     let (operation, outcome) = results.pop().unwrap();
     assert_eq!(operation, id);
     outcome
+}
+
+#[test]
+fn symbol_copy_returns_a_qualified_name_only_for_a_single_target() {
+    use zess_protocol::{ServerMessage, SymbolPosition};
+
+    let fixture = Fixture::new();
+    let (mut session, buffer) = language_server_session(
+        &fixture,
+        "save\n🦀u.save(1)\n",
+        r#""clangd""#,
+        r#"
+document = open_document(definitionProvider=True, positionEncoding="utf-16")
+target = {"name": "save", "containerName": "api::User::", "usr": "c:@N@api@S@User@F@save#I#"}
+request = expect("textDocument/symbolInfo")
+assert request["params"] == {"textDocument": {"uri": document["uri"]}, "position": {"line": 0, "character": 0}}
+respond(request, [target])
+request = expect("textDocument/symbolInfo")
+assert request["params"]["position"] == {"line": 1, "character": 5}
+respond(request, {**target, "containerName": "api::User"})
+request = expect("textDocument/symbolInfo")
+respond(request, [target, {**target, "usr": "c:@N@api@S@User@F@save#d#"}])
+"#,
+    );
+    wait_for_server(&fixture, &mut session, |session| {
+        session
+            .snapshot()
+            .buffers
+            .iter()
+            .any(|summary| summary.id == buffer && summary.language.symbol_name)
+    });
+    let catalog = session.binding_catalog();
+    assert!(matches!(
+        catalog.implementation("copy-word"),
+        Some(zess_plugin::BindingCommand::Request(HostRequest::Action { name, .. }))
+            if name == "copy-symbol-name"
+    ));
+    session.input("C-y");
+    session.input("w");
+    assert_eq!(
+        std::mem::take(&mut session.client_state.clipboard_writes),
+        ["save"]
+    );
+    session.input("C-y");
+    session.input("C-s");
+    wait_for_server(&fixture, &mut session, |session| {
+        !session.client_state.clipboard_writes.is_empty()
+    });
+    assert_eq!(
+        std::mem::take(&mut session.client_state.clipboard_writes),
+        ["api::User::save"]
+    );
+
+    let position = SymbolPosition {
+        buffer_id: buffer,
+        version: session.document(buffer).unwrap().document_version(),
+        row: 1,
+        column: 4,
+    };
+    for (id, expected) in [(1, Some("api::User::save")), (2, None)] {
+        session.request_symbol_name(id, position.clone());
+        let mut replies = Vec::new();
+        wait_for_server(&fixture, &mut session, |session| {
+            replies.extend(session.take_language_server_messages());
+            !replies.is_empty()
+        });
+        assert!(matches!(
+            replies.as_slice(),
+            [ServerMessage::SymbolName { id: reply, name }] if *reply == id && name.as_deref() == expected
+        ));
+    }
 }
 
 #[test]

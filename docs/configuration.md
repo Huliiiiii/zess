@@ -206,6 +206,10 @@ configure
 
 普通 `space-y` 使用 `+` 系统剪贴板。Linux 上的 `*` 使用本机 PRIMARY selection。Windows 上的 `*` 保存在当前 Zess 客户端内，重连和切换会话时保留，退出客户端时清除。
 
+在文本来源中，按 `Ctrl-y n` 复制带扩展名的文件名。按 `Ctrl-y W` 复制光标下连续的非空白文本，例如 `crate::Thing`，光标位于空白处时不复制内容。按 `Ctrl-y r` 或 `Ctrl-y Ctrl-r` 复制工作区相对路径及连续选区的源文件行号，例如 `src/main.rs:42-58`。单行使用 `src/main.rs:42` 格式。在 Diff 中，选区必须位于同一文件的同一侧。跨文件或混选新旧两侧时，剪贴板保持不变。
+
+按 `Ctrl-y w` 直接复制光标下的单词。按 `Ctrl-y s` 时，如果来源是已同步的真实文档，且配置名为 `clangd` 的语言服务器已就绪，Zess 会尝试复制限定名，例如 `api::User::save`。缺少支持、返回多个结果、信息不完整、超时或来源是只读基线时，复制原单词。也可以保持 Ctrl 按下，使用 `Ctrl-y Ctrl-w` 或 `Ctrl-y Ctrl-s`。
+
 Linux 终端普通复制通过 OSC 52 交给终端，需终端支持并允许该操作。读取使用本机 provider：Wayland 使用 `wl-paste`，X11 使用 `xclip` 或 `xsel`。读取或写入失败时界面显示错误。远程会话使用客户端机器的剪贴板和 provider。
 
 ## Git 差异

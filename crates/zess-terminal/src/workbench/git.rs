@@ -225,8 +225,16 @@ impl GitWorkspace {
     }
 }
 
+struct GitSourceSelection<'a> {
+    text: &'a zess_text::TextBuffer,
+    view: u64,
+    source: SourceRevision,
+    projected: Option<std::ops::Range<usize>>,
+    target: TextTarget,
+}
+
 impl Workbench {
-    pub(super) fn git_selected_lines(&self) -> Result<SelectedLines> {
+    fn git_source_selection(&self) -> Result<GitSourceSelection<'_>> {
         let git = self.git.as_ref().context("No active Git comparison")?;
         let pane = self.active_pane().context("No active Git pane")?;
         let editor = git
@@ -243,8 +251,8 @@ impl Workbench {
         let project = git
             .project()
             .filter(|project| project.visible && project.view_id == pane.view_id);
-        let (source, range) = if let Some(project) = project {
-            project.quote_selection(editor, &self.documents)?
+        let (source, projected) = if let Some(project) = project {
+            project.source_selection(editor, &self.documents)?
         } else {
             ensure!(
                 matches!(git.query, ComparisonQuery::Idle),
@@ -255,7 +263,7 @@ impl Workbench {
         let text = editor
             .section_source(&self.documents, source)
             .context("No text on the selected side of the comparison")?;
-        let (view, source) = match source {
+        let (target, view, source) = match source {
             SectionSource::Baseline => {
                 let head = project.and_then(ProjectDiff::combined_head);
                 let target = head.unwrap_or(target);
@@ -272,7 +280,7 @@ impl Workbench {
                         representation: IndexRepresentation::Worktree,
                     }
                 };
-                (BASELINE_VIEW, source)
+                (TextTarget::GitBaseline(editor.pane), BASELINE_VIEW, source)
             }
             SectionSource::Current => {
                 let path = target.path.clone().into();
@@ -283,10 +291,37 @@ impl Workbench {
                     },
                     DiffSide::Unstaged => SourceRevision::Document { path },
                 };
-                (editor.pane.view_id, source)
+                (
+                    TextTarget::Document(editor.pane),
+                    editor.pane.view_id,
+                    source,
+                )
             }
         };
-        text.selected_lines(view, source, range)
+        Ok(GitSourceSelection {
+            text,
+            view,
+            source,
+            projected,
+            target,
+        })
+    }
+
+    pub(super) fn git_selected_lines(&self) -> Result<SelectedLines> {
+        let selection = self.git_source_selection()?;
+        selection
+            .text
+            .selected_lines(selection.view, selection.source, selection.projected)
+    }
+
+    pub(super) fn copy_git_line_range(&mut self, effects: &mut Vec<Effect>) -> Result<()> {
+        let selection = self.git_source_selection()?;
+        let path = selection.source.path().to_string_lossy();
+        let effect = selection
+            .text
+            .copy_line_range(selection.view, &path, selection.projected)?;
+        self.text_effect(selection.target, effect, effects);
+        Ok(())
     }
 
     pub(super) fn git_patch_covers_file(&self, action: &CommandAction) -> Option<bool> {
@@ -732,6 +767,22 @@ impl Workbench {
         let comparison = self.git.as_mut()?.active_editor_mut(pane)?;
         let pane = comparison.pane;
         Some((comparison.active_baseline_mut()?, pane))
+    }
+
+    pub(super) fn git_copy_snapshot(
+        &mut self,
+    ) -> Option<(TextTarget, u64, &mut zess_text::TextBuffer)> {
+        if !self.active_git_comparison() {
+            return None;
+        }
+        let pane = self.active_pane()?;
+        let editor = self.git.as_mut()?.active_editor_mut(pane)?;
+        let pane = editor.pane;
+        let (side, text) = editor.focused_snapshot_mut(&self.documents)?;
+        match side {
+            SectionSource::Baseline => Some((TextTarget::GitBaseline(pane), BASELINE_VIEW, text)),
+            SectionSource::Current => Some((TextTarget::Document(pane), pane.view_id, text)),
+        }
     }
 
     pub(super) fn render_git_comparison(

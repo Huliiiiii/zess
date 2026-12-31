@@ -1363,6 +1363,9 @@ impl<'a> SessionServer<'a> {
             ClientMessage::DismissCodeActions { menu } => {
                 self.session.dismiss_code_actions(menu);
             }
+            ClientMessage::CopySymbolName { id, position } => {
+                self.session.request_symbol_name(id, position);
+            }
             ClientMessage::InlayHints { view_id, request } => {
                 self.session.request_inlay_hints(view_id, request);
             }

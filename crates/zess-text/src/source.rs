@@ -1,7 +1,12 @@
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use helix_core::{LineEnding, RopeSlice, chars::char_is_word};
+use helix_core::{
+    LineEnding, RopeSlice,
+    chars::char_is_word,
+    textobject::{TextObject, textobject_word},
+};
 use helix_stdx::rope::RopeSliceExt;
 use unicode_width::UnicodeWidthStr;
 use zess_plugin::{SelectedLines, SourceRevision};
@@ -13,16 +18,26 @@ mod tests;
 
 #[derive(Clone, Copy)]
 pub enum SourceCopyCommand {
+    Word,
     SymbolName,
+    LongWord,
+    FileName,
     RelativePath,
     RelativePathWithLocation,
+    RelativePathWithLineRange,
 }
 
 impl SourceCopyCommand {
-    pub const ALL: [Self; 3] = [
+    pub const WORD_ARGUMENT: &'static str = "word";
+
+    pub const ALL: [Self; 7] = [
+        Self::Word,
         Self::SymbolName,
+        Self::LongWord,
+        Self::FileName,
         Self::RelativePath,
         Self::RelativePathWithLocation,
+        Self::RelativePathWithLineRange,
     ];
 
     pub fn from_command(name: &str) -> Option<Self> {
@@ -31,19 +46,34 @@ impl SourceCopyCommand {
             .find(|command| command.command() == name)
     }
 
+    pub fn with_argument(self, argument: Option<&str>) -> Self {
+        match (self, argument) {
+            (Self::SymbolName, Some(Self::WORD_ARGUMENT)) => Self::Word,
+            _ => self,
+        }
+    }
+
     pub const fn command(self) -> &'static str {
         match self {
+            Self::Word => "copy-word",
             Self::SymbolName => "copy-symbol-name",
+            Self::LongWord => "copy-long-word",
+            Self::FileName => "copy-file-name",
             Self::RelativePath => "copy-relative-path",
             Self::RelativePathWithLocation => "copy-location",
+            Self::RelativePathWithLineRange => "copy-range",
         }
     }
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::SymbolName => "Copy symbol name",
+            Self::Word => "Copy word",
+            Self::SymbolName => "Copy qualified symbol name",
+            Self::LongWord => "Copy long word",
+            Self::FileName => "Copy file name",
             Self::RelativePath => "Copy relative path",
             Self::RelativePathWithLocation => "Copy relative path with location",
+            Self::RelativePathWithLineRange => "Copy relative path with line range",
         }
     }
 }
@@ -72,8 +102,18 @@ pub(super) fn cell_width(grapheme: RopeSlice<'_>, column: usize, tab_width: usiz
     }
 }
 
+impl TextEffect {
+    fn source_copy(value: String) -> Self {
+        Self {
+            clipboard: Some(value),
+            message: Some("Clipboard write requested".into()),
+            ..Self::default()
+        }
+    }
+}
+
 impl TextBuffer {
-    pub fn selected_line_range(&self, view: u64) -> Result<std::ops::RangeInclusive<usize>> {
+    pub fn selected_line_range(&self, view: u64) -> Result<RangeInclusive<usize>> {
         let view = self.views.get(&view).context("No active text selection")?;
         let text = self.rope.slice(..);
         view.check_visible_selection(text)?;
@@ -103,19 +143,26 @@ impl TextBuffer {
         self.selected_lines(view, source, None)
     }
 
+    fn source_line_range(
+        &self,
+        view: u64,
+        projected: Option<Range<usize>>,
+    ) -> Result<RangeInclusive<usize>> {
+        let Some(range) = projected else {
+            return self.selected_line_range(view);
+        };
+        let (first, last) =
+            helix_core::Range::new(range.start, range.end).line_range(self.rope.slice(..));
+        Ok(first..=last)
+    }
+
     pub fn selected_lines(
         &self,
         view: u64,
         source: SourceRevision,
         projected: Option<Range<usize>>,
     ) -> Result<SelectedLines> {
-        let lines = if let Some(range) = projected {
-            let (first, last) =
-                helix_core::Range::new(range.start, range.end).line_range(self.rope.slice(..));
-            first..=last
-        } else {
-            self.selected_line_range(view)?
-        };
+        let lines = self.source_line_range(view, projected)?;
         let start = self.line_to_char(*lines.start());
         let end = self.line_to_char(*lines.end() + 1);
         let code = self.rope.slice(start..end);
@@ -133,46 +180,90 @@ impl TextBuffer {
         Ok(quote)
     }
 
+    pub fn copy_line_range(
+        &self,
+        view: u64,
+        path: &str,
+        projected: Option<Range<usize>>,
+    ) -> Result<TextEffect> {
+        let lines = self.source_line_range(view, projected)?;
+        let first = lines.start() + 1;
+        let last = lines.end() + 1;
+        let value = if first == last {
+            format!("{path}:{first}")
+        } else {
+            format!("{path}:{first}-{last}")
+        };
+        Ok(TextEffect::source_copy(value))
+    }
+
+    pub fn word_at(&self, line: usize, column: usize) -> Option<String> {
+        let line = self.rope.get_line(line)?;
+        if column >= line.len_chars() {
+            return None;
+        }
+        let suffix = line
+            .chars_at(column)
+            .take_while(|&ch| char_is_word(ch))
+            .count();
+        if suffix == 0 {
+            return None;
+        }
+        let prefix = line
+            .chars_at(column)
+            .reversed()
+            .take_while(|&ch| char_is_word(ch))
+            .count();
+        Some(line.slice(column - prefix..column + suffix).to_string())
+    }
+
     pub fn copy_source(
         &mut self,
-        view: u64,
+        id: u64,
         command: SourceCopyCommand,
         relative_path: Option<&str>,
     ) -> Result<TextEffect> {
-        self.ensure_view(view);
-        self.cancel_pending_command(view);
-        self.view(view)
-            .check_visible_selection(self.rope.slice(..))?;
-        let (line, column) = self.view(view).cursor();
+        self.ensure_view(id);
+        self.cancel_pending_command(id);
+        let view = self.view(id);
+        let text = self.rope.slice(..);
+        view.check_visible_selection(text)?;
+        let (line, column) = view.cursor();
+        let workspace_path =
+            || relative_path.context("The focused source has no workspace-relative path");
         let value = match command {
-            SourceCopyCommand::SymbolName => {
-                let line = self.rope.line(line);
-                let suffix = line
-                    .chars_at(column)
-                    .take_while(|&ch| char_is_word(ch))
-                    .count();
-                anyhow::ensure!(suffix != 0, "No symbol name under the cursor");
-                let prefix = line
-                    .chars_at(column)
-                    .reversed()
-                    .take_while(|&ch| char_is_word(ch))
-                    .count();
-                line.slice(column - prefix..column + suffix).to_string()
+            SourceCopyCommand::Word | SourceCopyCommand::SymbolName => {
+                self.word_at(line, column)
+                    .context("No symbol name under the cursor")?
             }
-            SourceCopyCommand::RelativePath => relative_path
-                .context("The focused source has no workspace-relative path")?
-                .to_owned(),
+            SourceCopyCommand::LongWord => {
+                let range = view.selection().primary();
+                ensure!(
+                    text.get_char(range.cursor(text))
+                        .is_some_and(|ch| !ch.is_whitespace()),
+                    "No long word under the cursor"
+                );
+                textobject_word(text, range, TextObject::Inside, 1, true)
+                    .fragment(text)
+                    .into_owned()
+            }
+            SourceCopyCommand::FileName => relative_path
+                .map(Path::new)
+                .or_else(|| self.path())
+                .and_then(Path::file_name)
+                .context("The focused source has no file name")?
+                .to_string_lossy()
+                .into_owned(),
+            SourceCopyCommand::RelativePath => workspace_path()?.to_owned(),
             SourceCopyCommand::RelativePathWithLocation => {
-                let path =
-                    relative_path.context("The focused source has no workspace-relative path")?;
+                let path = workspace_path()?;
                 format!("{path}:{}:{}", line + 1, column + 1)
             }
+            SourceCopyCommand::RelativePathWithLineRange => {
+                return self.copy_line_range(id, workspace_path()?, None);
+            }
         };
-        Ok(TextEffect {
-            clipboard: Some(value),
-            message: Some("Clipboard write requested".into()),
-            ..TextEffect::default()
-        })
+        Ok(TextEffect::source_copy(value))
     }
 
     pub fn tab_width(&self) -> usize {

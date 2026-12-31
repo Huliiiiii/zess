@@ -236,6 +236,13 @@ fn buffer_summary_advertises_only_supported_language_capabilities() {
             },
         ),
         (
+            Some("symbol_name_supported"),
+            LanguageCapabilities {
+                symbol_name: true,
+                ..Default::default()
+            },
+        ),
+        (
             Some("references_supported"),
             LanguageCapabilities {
                 references: true,

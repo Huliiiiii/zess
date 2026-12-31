@@ -1,6 +1,37 @@
 use std::path::Path;
 
+use super::SourceCopyCommand::RelativePathWithLineRange;
 use super::*;
+
+#[test]
+fn copying_a_long_word_preserves_the_selection_and_stops_at_whitespace() {
+    let mut text = TextBuffer::new("x crate::Thing\ty");
+    let selection = crate::Selection::single(0, 8);
+    text.restore_selection(1, selection.clone());
+    let effect = text
+        .copy_source(1, SourceCopyCommand::LongWord, None)
+        .unwrap();
+    assert_eq!(effect.clipboard.as_deref(), Some("crate::Thing"));
+    assert_eq!(text.view(1).selection(), &selection);
+
+    text.restore_selection(1, crate::Selection::point(14));
+    assert!(
+        text.copy_source(1, SourceCopyCommand::LongWord, None)
+            .is_err()
+    );
+}
+
+#[test]
+fn copying_a_projected_range_uses_source_lines_beyond_the_quote_limit() {
+    let mut text = TextBuffer::new(&format!(
+        "skip\n{}\nend\n",
+        "x".repeat(SelectedLines::MAX_BYTES)
+    ));
+    text.ensure_view(1);
+    let projected = text.line_to_char(1)..text.line_to_char(3);
+    let copy = text.copy_line_range(1, "file", Some(projected)).unwrap();
+    assert_eq!(copy.clipboard.as_deref(), Some("file:2-3"));
+}
 
 #[test]
 fn reversed_selections_expand_to_whole_source_lines() {
@@ -8,7 +39,13 @@ fn reversed_selections_expand_to_whole_source_lines() {
     let source = SourceRevision::Document {
         path: "src/file".into(),
     };
-    text.restore_selection(1, crate::Selection::single(15, 7));
+    let selection = crate::Selection::single(15, 7);
+    text.restore_selection(1, selection.clone());
+    let copy = text
+        .copy_source(1, RelativePathWithLineRange, Some("src/file"))
+        .unwrap();
+    assert_eq!(copy.clipboard.as_deref(), Some("src/file:2-3"));
+    assert_eq!(text.view(1).selection(), &selection);
     assert_eq!(
         text.selected_lines(1, source.clone(), None).unwrap(),
         SelectedLines {
@@ -20,6 +57,10 @@ fn reversed_selections_expand_to_whole_source_lines() {
     );
 
     text.restore_selection(1, crate::Selection::point(16));
+    let copy = text
+        .copy_source(1, RelativePathWithLineRange, Some("src/file"))
+        .unwrap();
+    assert_eq!(copy.clipboard.as_deref(), Some("src/file:4"));
     assert_eq!(
         text.selected_lines(1, source.clone(), None).unwrap(),
         SelectedLines {
@@ -40,6 +81,10 @@ fn disjoint_selections_have_no_continuous_source_range() {
         path: "file".into(),
     };
     assert!(text.selected_lines(1, source, None).is_err());
+    assert!(
+        text.copy_source(1, RelativePathWithLineRange, Some("file"))
+            .is_err()
+    );
 }
 
 #[test]

@@ -356,6 +356,9 @@ impl<C: Clipboard> ClientSession<C> {
                 workbench::Effect::ClipboardWrite { primary, text } => {
                     self.clipboard.copy(primary, text);
                 }
+                workbench::Effect::CopySymbolName { position, word } => {
+                    self.clipboard.copy_symbol_name(position, word);
+                }
                 workbench::Effect::CopySessionId => {
                     if let Some(remote) = &self.remote {
                         self.clipboard.copy(false, remote.session_id.0.clone());

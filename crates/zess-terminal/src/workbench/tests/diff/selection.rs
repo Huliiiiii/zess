@@ -22,6 +22,11 @@ fn unified_selection_includes_deletions_between_current_lines_and_blocks_edits()
     let mut effects = Vec::new();
     assert!(
         workbench
+            .native("copy-range", Value::Null, &state, &mut effects)
+            .is_err()
+    );
+    assert!(
+        workbench
             .native("delete", Value::Null, &state, &mut effects)
             .is_err()
     );
@@ -178,6 +183,11 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
     let (column, row) = hit(&frame, "Ω");
     assert_eq!(span_at(&frame, column, row).style, "selection");
     assert!(workbench.selected_lines(&state).is_err());
+    assert!(
+        workbench
+            .native("copy-range", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
 
     let effects = workbench.key("y", &state, 100).unwrap();
     assert!(effects.iter().any(|effect| matches!(effect,

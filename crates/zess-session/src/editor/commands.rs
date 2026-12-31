@@ -136,7 +136,35 @@ const COUNT_COMMANDS: &[(u8, &str, &str)] = &[
     (9, "data.count-9", "Append count digit 9"),
 ];
 
-pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'static str)> {
+pub(super) fn register_commands(runtime: &mut zess_script::ScriptRuntime) {
+    for (id, description) in command_infos() {
+        runtime.register_native_action(id, description, native_scope(id));
+    }
+    for (id, description) in command_line_infos() {
+        runtime.register_native_command(id, description, native_scope(id));
+    }
+    for command in SourceCopyCommand::ALL {
+        let id = command.command();
+        let description = command.description();
+        let scope = native_scope(id);
+        if matches!(command, SourceCopyCommand::Word) {
+            zess_plugin::PluginRegistrar::command(
+                runtime,
+                id,
+                description,
+                scope,
+                HostRequest::Action {
+                    name: SourceCopyCommand::SymbolName.command().into(),
+                    argument: json!({"argument": SourceCopyCommand::WORD_ARGUMENT}),
+                },
+            );
+        } else {
+            runtime.register_native_command(id, description, scope);
+        }
+    }
+}
+
+fn command_line_infos() -> impl Iterator<Item = (&'static str, &'static str)> {
     EDITOR_COMMANDS
         .iter()
         .copied()
@@ -163,14 +191,13 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
                 .filter(|(id, _)| TextCommand::parse(id).is_some_and(stack_edit_command)),
         )
         .chain(HunkMotion::ALL.map(|motion| (motion.id(), motion.description())))
-        .chain(SourceCopyCommand::ALL.map(|command| (command.command(), command.description())))
         .chain(
             DiagnosticDirection::ALL
                 .map(|direction| (direction.command(), direction.description())),
         )
 }
 
-pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static str)> {
+fn command_infos() -> impl Iterator<Item = (&'static str, &'static str)> {
     EDITOR_COMMANDS
         .iter()
         .copied()
@@ -188,7 +215,6 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
                 .copied(),
         )
         .chain(DiffSelectionCommand::action_infos())
-        .chain(SourceCopyCommand::ALL.map(|command| (command.command(), command.description())))
         .chain(
             DiagnosticDirection::ALL
                 .map(|direction| (direction.command(), direction.description())),
@@ -283,7 +309,7 @@ const fn stack_edit_command(command: TextCommand) -> bool {
     )
 }
 
-pub(super) fn native_scope(id: &str) -> CommandScope {
+fn native_scope(id: &str) -> CommandScope {
     let action =
         NativeAction::resolve(id).expect("registered native actions should have a handler");
     let scopes = match action {
@@ -442,6 +468,7 @@ impl Session {
                 Ok(())
             }
             NativeAction::SourceCopy(command) => {
+                let command = command.with_argument(argument["argument"].as_str());
                 let buffer = self.client_state.views[&origin].location.buffer;
                 let text = self
                     .buffers
@@ -453,7 +480,19 @@ impl Session {
                     .and_then(|path| path.strip_prefix(&self.workspace).ok())
                     .and_then(Path::to_str)
                     .map(str::to_owned);
-                let effect = text.copy_source(origin, command, relative_path.as_deref())?;
+                let mut effect = text.copy_source(origin, command, relative_path.as_deref())?;
+                if matches!(command, SourceCopyCommand::SymbolName)
+                    && let Some(word) = effect.clipboard.take()
+                {
+                    let (row, column) = text.view(origin).cursor();
+                    let position = zess_protocol::SymbolPosition {
+                        buffer_id: buffer,
+                        version: text.document_version(),
+                        row,
+                        column,
+                    };
+                    self.copy_symbol_name(position, word);
+                }
                 self.text_effect_for(origin, effect)
             }
             NativeAction::DiffSelection(command) => {

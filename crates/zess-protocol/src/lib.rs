@@ -283,6 +283,12 @@ pub struct LanguageCapabilities {
     )]
     pub definition: bool,
     #[serde(
+        rename = "symbol_name_supported",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub symbol_name: bool,
+    #[serde(
         rename = "references_supported",
         default,
         skip_serializing_if = "std::ops::Not::not"
@@ -388,6 +394,14 @@ pub use DocumentRanges as ProjectDocumentEdit;
 pub enum ProjectHistoryDirection {
     Undo,
     Redo,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SymbolPosition {
+    pub buffer_id: u64,
+    pub version: u64,
+    pub row: usize,
+    pub column: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -996,6 +1010,10 @@ pub enum ClientMessage {
     DismissCodeActions {
         menu: CodeActionMenuId,
     },
+    CopySymbolName {
+        id: u64,
+        position: SymbolPosition,
+    },
     InlayHints {
         view_id: u64,
         /// None cancels the outstanding request for this view.
@@ -1113,6 +1131,10 @@ pub enum ServerMessage {
     },
     RefreshCodeActions {
         buffer_id: u64,
+    },
+    SymbolName {
+        id: u64,
+        name: Option<String>,
     },
     InlayHints {
         view_id: u64,

@@ -1380,7 +1380,7 @@ impl ProjectDiff {
         self.files[self.active].staged.as_ref()
     }
 
-    pub(super) fn quote_selection(
+    pub(super) fn source_selection(
         &self,
         editor: &DiffEditor,
         documents: &Documents,
@@ -1396,7 +1396,7 @@ impl ProjectDiff {
         self.ensure_selection_head_ready(selection)?;
         ensure!(
             selection.anchor.file == self.active && selection.head.file == self.active,
-            "Select lines in a single file to comment"
+            "Select lines in a single file"
         );
         ensure!(
             selection.sources.get(&self.active).copied()

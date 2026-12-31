@@ -1,7 +1,11 @@
-use std::{collections::VecDeque, io::Write};
+use std::{
+    collections::VecDeque,
+    io::Write,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
-use zess_protocol::ServerInstanceId;
+use zess_protocol::{ClientMessage, ServerInstanceId, SymbolPosition};
 
 use crate::{
     ClientConnection, Clipboard, ClipboardRead, ClipboardReadJob, ClipboardWriteJob,
@@ -17,6 +21,12 @@ enum Action {
         primary: bool,
         text: String,
     },
+    Symbol {
+        id: u64,
+        position: Option<SymbolPosition>,
+        word: String,
+        deadline: Instant,
+    },
     Read {
         instance: ServerInstanceId,
         id: u64,
@@ -30,6 +40,7 @@ pub(super) struct ClipboardActions<R, W> {
     local_result: Option<(u64, Result<String>)>,
     writes: ClipboardWrites<W>,
     queue: VecDeque<Action>,
+    next_symbol_id: u64,
 }
 
 impl<R: ClipboardReadJob, W: ClipboardWriteJob> ClipboardActions<R, W> {
@@ -40,6 +51,7 @@ impl<R: ClipboardReadJob, W: ClipboardWriteJob> ClipboardActions<R, W> {
             local_result: None,
             writes: ClipboardWrites::new(),
             queue: VecDeque::new(),
+            next_symbol_id: 0,
         }
     }
 
@@ -51,7 +63,51 @@ impl<R: ClipboardReadJob, W: ClipboardWriteJob> ClipboardActions<R, W> {
     }
 
     pub(super) fn copy(&mut self, primary: bool, text: String) {
+        if !primary {
+            self.cancel_symbol_copy();
+        }
         self.queue.push_back(Action::Copy { primary, text });
+    }
+
+    fn cancel_symbol_copy(&mut self) {
+        self.queue
+            .retain(|action| !matches!(action, Action::Symbol { .. }));
+    }
+
+    pub(super) fn copy_symbol_name(&mut self, position: SymbolPosition, word: String) {
+        self.cancel_symbol_copy();
+        self.next_symbol_id += 1;
+        self.queue.push_back(Action::Symbol {
+            id: self.next_symbol_id,
+            position: Some(position),
+            word,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+    }
+
+    pub(super) fn symbol_name(&mut self, id: u64, name: Option<String>) {
+        let Some(front) = self.queue.front_mut() else {
+            return;
+        };
+        let Action::Symbol {
+            id: current,
+            word,
+            deadline,
+            ..
+        } = front
+        else {
+            return;
+        };
+        if *current != id {
+            return;
+        }
+        let text = name
+            .filter(|_| Instant::now() < *deadline)
+            .unwrap_or_else(|| std::mem::take(word));
+        *front = Action::Copy {
+            primary: false,
+            text,
+        };
     }
 
     pub(super) fn read(&mut self, instance: ServerInstanceId, id: u64, primary: bool) {
@@ -103,6 +159,28 @@ impl<R: ClipboardReadJob, W: ClipboardWriteJob> ClipboardActions<R, W> {
                 return Ok(failure);
             };
             match action {
+                Action::Symbol {
+                    id,
+                    position,
+                    word,
+                    deadline,
+                } => {
+                    if let Some(active) = connection.synchronized_mut()
+                        && Instant::now() < deadline
+                    {
+                        if let Some(position) = position {
+                            active.send(&ClientMessage::CopySymbolName { id, position })?;
+                        }
+                        self.queue.push_front(Action::Symbol {
+                            id,
+                            position: None,
+                            word,
+                            deadline,
+                        });
+                        return Ok(failure);
+                    }
+                    self.writes.copy(false, word);
+                }
                 Action::ReadForEditor { id, primary } => match provider.read(primary) {
                     Ok(job) => self.local_read = Some((id, job)),
                     Err(error) => {

@@ -789,6 +789,7 @@ impl Session {
             deleted: self.file_deleted(id),
             language: zess_protocol::LanguageCapabilities {
                 definition: self.language_servers.supports_definition(id),
+                symbol_name: self.language_servers.supports_symbol_name(id),
                 references: self.language_servers.supports_references(id),
                 code_action: self.language_servers.supports_code_action(id),
                 format: self.language_servers.supports_format(id),

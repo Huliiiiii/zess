@@ -1131,11 +1131,11 @@ fn inserting_a_newline_preserves_the_last_displayed_inline_edit_until_refresh() 
         command(&mut workbench, &state, layout);
         modal_diff_bindings(&mut workbench);
         workbench.render(&state, 100, 12).unwrap();
-        for key in ["i", "#"] {
+        for key in ["i", "x"] {
             workbench.key(key, &state, 100).unwrap();
         }
         let edited = workbench.render(&state, 100, 12).unwrap();
-        hit(&edited, "#new opening");
+        hit(&edited, "xnew opening");
         assert!(edited.cursor.is_some());
         assert!(workbench.git_cursor_hunk(&state).is_none());
         command(&mut workbench, &state, "insert-newline");
@@ -1145,11 +1145,17 @@ fn inserting_a_newline_preserves_the_last_displayed_inline_edit_until_refresh() 
                 .text(7)
                 .unwrap()
                 .text()
-                .starts_with("#\nnew opening")
+                .starts_with("x\nnew opening")
         );
         let waiting = workbench.render(&state, 100, 12).unwrap();
-        assert_eq!(hit(&waiting, "#new opening"), hit(&edited, "#new opening"));
+        assert_eq!(hit(&waiting, "xnew opening"), hit(&edited, "xnew opening"));
         assert_eq!(waiting.cursor, edited.cursor);
         assert!(workbench.git_cursor_hunk(&state).is_none());
+        for name in ["copy-word", "copy-symbol-name", "copy-long-word"] {
+            let effects = command(&mut workbench, &state, name);
+            assert!(effects.iter().any(|effect| matches!(effect,
+                Effect::ClipboardWrite { primary: false, text } if text == "xnew"
+            )));
+        }
     }
 }

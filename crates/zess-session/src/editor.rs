@@ -2390,6 +2390,7 @@ impl Session {
 
     fn text_effect_for(&mut self, origin: ViewId, effect: TextEffect) -> Result<()> {
         if let Some(text) = effect.clipboard {
+            self.cancel_symbol_copy();
             self.client_state.clipboard_writes.push(text);
         }
         if let Some(text) = effect.primary_clipboard {

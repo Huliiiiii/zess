@@ -67,12 +67,7 @@ impl Session {
             self.identities.clone(),
             self.services.borrow().file_system(),
         )?;
-        for (id, description) in commands::command_infos() {
-            runtime.register_native_action(id, description, commands::native_scope(id));
-        }
-        for (id, description) in commands::command_line_infos() {
-            runtime.register_native_command(id, description, commands::native_scope(id));
-        }
+        commands::register_commands(&mut runtime);
         for (after, values) in GitCommand::completions() {
             runtime.set_command_argument_completions_after("git", after, values);
         }
