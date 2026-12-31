@@ -4,7 +4,7 @@ pub use identity::{BufferKindId, BufferKindName, IdentityRegistry, KeyScopeId, M
 mod command;
 pub use command::{
     CommandCatalog, CommandContext, CommandImplementation, CommandInfo, CommandInvocation,
-    CommandLineEntry, CommandScope, CommandSurface,
+    CommandLineEntry, CommandScope, CommandSurface, ConfirmableAction,
 };
 
 pub mod command_menu;
@@ -172,6 +172,8 @@ pub trait PluginRegistrar {
         scope: CommandScope,
         request: HostRequest,
     );
+
+    fn register_confirmation(&mut self, action: ConfirmableAction);
 
     /// Exposes a previously registered action as `:<name>`.
     fn register_command(&mut self, id: &str, name: &str);

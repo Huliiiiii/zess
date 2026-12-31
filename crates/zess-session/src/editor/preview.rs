@@ -894,15 +894,15 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn begin_diff_search(&mut self, forward: bool) {
+    pub(super) fn begin_diff_search(&mut self, forward: bool) -> Result<()> {
         let view = &self.client_state.views[&self.client_state.focus];
         if !matches!(
             self.buffers[&view.location.buffer],
             Buffer::PreviewDiff { .. }
         ) {
-            return;
+            return Ok(());
         }
-        self.client_state.prompt = Some(Prompt {
+        self.open_prompt(Prompt {
             kind: PromptKind::DiffSearch(diff::Search {
                 forward,
                 selection: view.location.diff_selection.clone(),
@@ -918,7 +918,7 @@ impl Session {
             completion: None,
             cursor: 0,
             error: None,
-        });
+        })
     }
 
     pub(super) fn search_diff(&mut self, origin: ViewId, forward: bool) -> Result<()> {

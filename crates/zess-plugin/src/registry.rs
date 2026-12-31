@@ -9,8 +9,8 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::{
     BindingCatalog, BindingCommand, BufferKindId, BufferKindName, BufferPluginHandle, CliHandler,
-    CommandCatalog, CommandImplementation, EditorOptions, HostRequest, IdentityRegistry,
-    KeySequence, Keymap, ModeId, OUTLINE, OutlineAction, PluginRegistrar,
+    CommandCatalog, CommandImplementation, ConfirmableAction, EditorOptions, HostRequest,
+    IdentityRegistry, KeySequence, Keymap, ModeId, OUTLINE, OutlineAction, PluginRegistrar,
 };
 
 const OUTLINE_SYMBOLS: &str = "text.symbols";
@@ -387,6 +387,26 @@ impl<H> Registry<H> {
         &self.modes
     }
 
+    pub fn set_action_confirmation(&mut self, id: &str, confirm: bool) -> Result<()> {
+        let action = self
+            .catalog
+            .action_mut(id)
+            .with_context(|| format!("unknown action {id}"))?;
+        let enabled = action
+            .confirm
+            .as_mut()
+            .with_context(|| format!("action {id} does not support confirmation"))?;
+        *enabled = confirm;
+        Ok(())
+    }
+
+    pub fn requires_confirmation(&self, action: ConfirmableAction) -> bool {
+        self.catalog
+            .resolve(action.id)
+            .and_then(|command| command.confirm)
+            .expect("a confirmable action must be registered with its confirmation setting")
+    }
+
     pub fn view_options_with_overrides(
         &self,
         kind: &str,
@@ -610,6 +630,14 @@ impl<H> PluginRegistrar for Registry<H> {
 
     fn register_command(&mut self, id: &str, name: &str) {
         self.register_command_line(id, name);
+    }
+
+    fn register_confirmation(&mut self, action: ConfirmableAction) {
+        let command = self
+            .catalog
+            .action_mut(action.id)
+            .expect("confirmation is registered after the action");
+        command.confirm = Some(action.default_confirm);
     }
 
     fn command_alias(&mut self, alias: &str, name: &str) {

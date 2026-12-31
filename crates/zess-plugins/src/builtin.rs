@@ -5,7 +5,7 @@ use serde_json::Value;
 use zess_plugin::{CommandScope, HostRequest, HunkMotion, ModeId, ProjectDiffFoldCommand};
 use zess_services::NativeServices;
 
-use zess_plugin::{BufferPluginHandle, PluginRegistrar};
+use zess_plugin::{BufferPluginHandle, ConfirmableAction, PluginRegistrar};
 
 mod browser;
 mod file_actions;
@@ -17,6 +17,19 @@ mod schedule;
 mod search;
 
 type Services = Rc<RefCell<NativeServices>>;
+
+pub const GIT_PUSH: ConfirmableAction = ConfirmableAction {
+    id: "git.push",
+    default_confirm: true,
+};
+pub const GIT_AMEND_NO_EDIT: ConfirmableAction = ConfirmableAction {
+    id: "git.amend-no-edit",
+    default_confirm: true,
+};
+pub const FILES_DELETE: ConfirmableAction = ConfirmableAction {
+    id: "files.delete",
+    default_confirm: true,
+};
 
 fn command_namespace(kind: &str) -> &str {
     match kind {
@@ -169,7 +182,7 @@ impl Event {
 
 pub struct BuiltinPlugins {
     pub review: Rc<RefCell<Review>>,
-    files: BufferPluginHandle,
+    files: Rc<RefCell<files::Files>>,
     git_sidebar: BufferPluginHandle,
     git_gutter: BufferPluginHandle,
     history: BufferPluginHandle,
@@ -188,6 +201,13 @@ impl BuiltinPlugins {
             commit_files: Rc::new(RefCell::new(git::GitCommitFiles::new(services.clone()))),
             search: Rc::new(RefCell::new(search::Search::new(services))),
         }
+    }
+
+    pub fn pending_file_operations(
+        &self,
+        buffer: zess_plugin::BufferId,
+    ) -> Option<Rc<Vec<zess_services::FileOperation>>> {
+        self.files.borrow().pending(buffer)
     }
 
     pub fn register(&self, registry: &mut dyn PluginRegistrar) {
@@ -260,8 +280,9 @@ impl BuiltinPlugins {
         ] {
             registry.scope(scope, label);
         }
+        let files: BufferPluginHandle = self.files.clone();
         for (kind, backend) in [
-            ("files", self.files.clone()),
+            ("files", files),
             ("git-sidebar", self.git_sidebar.clone()),
             ("git-history", self.history.clone()),
             ("git-commit-files", self.commit_files.clone()),
@@ -367,13 +388,13 @@ impl BuiltinPlugins {
             ("A", "git.amend", "Amend last commit", "commit --amend"),
             (
                 "X",
-                "git.amend-no-edit",
+                GIT_AMEND_NO_EDIT.id,
                 "Amend without editing",
                 "commit --amend --no-edit",
             ),
             ("f", "git.fetch", "Fetch", "fetch"),
             ("p", "git.pull", "Pull", "pull"),
-            ("P", "git.push", "Push", "push"),
+            ("P", GIT_PUSH.id, "Push", "push"),
         ] {
             registry.register_action(
                 id,
@@ -390,6 +411,9 @@ impl BuiltinPlugins {
                 }
             }
         }
+
+        registry.register_confirmation(GIT_AMEND_NO_EDIT);
+        registry.register_confirmation(GIT_PUSH);
 
         registry.command(
             "git.sidebar.history",
@@ -491,6 +515,7 @@ impl BuiltinPlugins {
         ] {
             browser::bind_event(registry, "files", event, description, &keys);
         }
+        registry.register_confirmation(FILES_DELETE);
         registry.mode("files", "find");
         registry.buffer_command("files.toggle", "Toggle directory", "files", "toggle");
         browser::bind_event(registry, "files", "find", "Find files recursively", &["f"]);

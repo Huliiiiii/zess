@@ -6,7 +6,8 @@ pub(super) struct PendingSave {
     buffers: BTreeSet<u64>,
     models: BTreeSet<PageId>,
     documents: BTreeMap<u64, u64>,
-    pages: BTreeSet<PageId>,
+    queued_pages: BTreeSet<PageId>,
+    saving_page: Option<PageId>,
     failed: bool,
 }
 
@@ -115,13 +116,10 @@ impl Workbench {
             }
         }
 
-        let mut pages = BTreeSet::new();
-        for (&model, &modified) in &models {
-            if modified {
-                pages.insert(model);
-                effects.push(Effect::Command(CommandAction::SavePage { model }));
-            }
-        }
+        let queued_pages = models
+            .iter()
+            .filter_map(|(&model, &modified)| modified.then_some(model))
+            .collect();
 
         self.stack.saving = Some(PendingSave {
             ids,
@@ -129,7 +127,8 @@ impl Workbench {
             buffers: buffers.into_keys().collect(),
             models: models.into_keys().collect(),
             documents,
-            pages,
+            queued_pages,
+            saving_page: None,
             failed: false,
         });
         self.finish_stack_save(state, effects)
@@ -145,10 +144,13 @@ impl Workbench {
 
     pub(crate) fn stack_page_saved(&mut self, model: PageId, success: bool) {
         if let Some(save) = &mut self.stack.saving
-            && save.pages.remove(&model)
+            && save.saving_page == Some(model)
         {
+            save.saving_page = None;
             if success {
                 self.pages.mark_stack_page_saved(model);
+            } else if save.documents.is_empty() {
+                self.stack.saving = None;
             } else {
                 save.failed = true;
             }
@@ -170,7 +172,14 @@ impl Workbench {
             save.failed |= !pending;
             pending
         });
-        if !save.documents.is_empty() || !save.pages.is_empty() {
+        if !save.failed
+            && save.saving_page.is_none()
+            && let Some(model) = save.queued_pages.pop_first()
+        {
+            save.saving_page = Some(model);
+            effects.push(Effect::Command(CommandAction::SavePage { model }));
+        }
+        if !save.documents.is_empty() || save.saving_page.is_some() {
             return Ok(());
         }
 

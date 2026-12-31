@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    rc::Rc,
+};
 use zess_plugin::PathFilter;
 
 use anyhow::{Context, Result, bail};
@@ -32,7 +35,7 @@ mod file_yank;
 
 #[derive(Default)]
 struct Model {
-    pending: Vec<Operation>,
+    pending: Rc<Vec<Operation>>,
     directories: BTreeMap<String, Vec<Entry>>,
 }
 
@@ -498,6 +501,10 @@ pub(super) struct Files {
 }
 
 impl Files {
+    pub(super) fn pending(&self, buffer: BufferId) -> Option<Rc<Vec<Operation>>> {
+        Some(Rc::clone(&self.models.get(&buffer)?.pending))
+    }
+
     pub(super) const fn new(services: Services) -> Self {
         Self {
             services,

@@ -89,6 +89,20 @@ configure
 
 这个选项使用会话的配置，重载后从下次打开目录起生效。仅指定 `--workspace`、打开文件或恢复会话时，Zess 不会根据这个选项切换页面。按 `Space e` 或执行 `:files` 仍可打开文件树。
 
+在文件树中，`d` 只标记删除。用 `:w`、`:wq` 或 Stack Manager 应用包含递归删除目录的计划前，Zess 默认要求确认。取消后，计划、磁盘内容和页面保持不变。普通文件删除不会因此额外询问。确认提示使用 `keys confirmation prompt` 的键位，默认按 `Enter` 确认，按 `Esc` 取消。
+
+可以在 `configure` 下按 Action 关闭确认，例如同时关闭目录删除和推送确认。
+
+```wisp
+configure
+  action files.delete
+    confirm #f
+  action git.push
+    confirm #f
+```
+
+`git.amend-no-edit` 也可以单独设置。支持确认的 Action 才接受 `confirm` 布尔值，这三个 Action 默认都为 `#t`，同一 Action 的所有入口共享设置。也可以用 `action (git.push git.amend-no-edit)` 批量选择，声明只合并显式设置的字段。
+
 文本缓冲区默认开启软换行，并用 `↪ ` 标记续行。长行会随窗口宽度折行显示，文件内容保持不变。`wrap-indicator` 可设为其他可打印文本，空字符串 `""` 会隐藏标记但保留软换行。设置 `soft-wrap #f` 可关闭软换行。
 
 续行标记使用 `ui.virtual.wrap` 主题角色，可在当前主题中调整其前景色。
@@ -197,6 +211,8 @@ Linux 终端普通复制通过 OSC 52 交给终端，需终端支持并允许该
 ## Git 差异
 
 按 `Space g g` 打开 Git 侧栏和项目差异，再按一次关闭侧栏。侧栏已显示时，可用 `:git.sidebar.focus` 将焦点移回侧栏。按 `Space g h` 浏览提交历史。
+
+按 `Space g P` 或执行 `:git push` 推送时，默认需要确认。`:git push` 也支持 `-u` 或 `--set-upstream`。按 `Space g X` 或执行 `:git commit --amend --no-edit` 时也默认需要确认。普通 `--amend` 仍会打开提交消息编辑。这两项确认可分别通过 `git.push` 和 `git.amend-no-edit` Action 配置，并使用与文件树相同的 `keys confirmation prompt` 键位。
 
 在侧栏按 `J`、`K` 向下、向上滚动关联的项目差异，按 `H`、`L` 向左、向右滚动超出窗口宽度的内容。按键前可输入滚动行数或列数。滚动时焦点和选中的文件保持不变。
 

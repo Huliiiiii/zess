@@ -787,6 +787,82 @@ fn configuration_reload_keeps_the_git_gutter_open() {
 }
 
 #[test]
+fn write_quit_requires_the_current_directory_deletion_plan_before_closing() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("dir")).unwrap();
+    let child = fixture.write("dir/child", "content");
+    let mut session = fixture.session(&[]);
+    let mut input = page_input();
+    let published = |updates: &[ResourceUpdate]| {
+        updates.iter().any(|update| {
+            update
+                .output
+                .workspace_files
+                .as_ref()
+                .and_then(|tree| tree.entries.get(""))
+                .is_some_and(|entries| entries.iter().any(|entry| entry.path == "dir"))
+        })
+    };
+    let updates = subscribe(&mut session, 1, 1, "files", input.clone());
+    if !published(&updates) {
+        wait_until(&mut session, |session| {
+            published(&session.take_resource_updates())
+        });
+    }
+    input.selection = ItemSelection {
+        primary: Some("dir".into()),
+        selected: vec!["dir".into()],
+        anchor: Some("dir".into()),
+    };
+    assert_eq!(
+        invoke(&mut session, 1, &input, "files.delete"),
+        Some(CommandOutcome::Applied)
+    );
+    assert_eq!(invoke(&mut session, 1, &input, "write-quit"), None);
+    assert!(prompt_text(&mut session).contains("dir"));
+    let target = PageCommandInput {
+        generation: input.generation,
+        selection: input.selection.clone(),
+        item_source_revision: None,
+        register: None,
+    };
+    session
+        .submit_page_prompt(1, &target, "create", None, "late", false)
+        .unwrap();
+    session.input_result("Enter").unwrap();
+    assert!(
+        matches!(session.take_operation_completions().as_slice(), [(id, CommandOutcome::Failed { .. })] if id == "write-quit")
+    );
+    assert!(child.exists());
+    assert!(!fixture.0.join("late").exists());
+    assert!(session.modified());
+
+    let model = PageId {
+        context_epoch: 0,
+        sequence: 1,
+    };
+    assert_eq!(
+        session.begin_operation("stack-save", &CommandAction::SavePage { model }),
+        None
+    );
+    session.input_result("Esc").unwrap();
+    assert!(
+        matches!(session.take_operation_completions().as_slice(), [(id, CommandOutcome::Message { .. })] if id == "stack-save")
+    );
+    assert!(child.exists());
+    assert!(!fixture.0.join("late").exists());
+    assert!(session.modified());
+
+    assert_eq!(invoke(&mut session, 1, &input, "write-quit"), None);
+    session.input_result("Enter").unwrap();
+    assert!(matches!(session.take_operation_completions().as_slice(),
+        [(id, CommandOutcome::PageApplied { subscription_id: 1, navigation, .. })] if id == "write-quit" && navigation == &[Navigation::Back]));
+    assert!(!fixture.0.join("dir").exists());
+    assert!(fixture.0.join("late").is_file());
+    assert!(!session.modified());
+}
+
+#[test]
 fn native_file_drafts_survive_reload_and_prevent_changing_their_backend() {
     let root = Fixture::new();
     let config = root.write("init.w", "");

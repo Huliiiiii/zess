@@ -38,6 +38,7 @@ use zess_ui::{Display, DisplayRow, ScrollMode};
 mod bindings;
 mod commands;
 mod configuration;
+mod confirmation;
 mod context;
 mod diff;
 mod document;
@@ -461,6 +462,10 @@ impl FilterCheckpoint {
 )]
 enum PromptKind {
     Command,
+    Confirm {
+        command: confirmation::PendingCommand,
+        operation_id: Option<String>,
+    },
     WorkspaceSearch,
     Text(TextPromptKind),
     DiffSearch(diff::Search),
@@ -499,13 +504,18 @@ struct Prompt {
 }
 
 impl Prompt {
+    const fn is_command_confirmation(&self) -> bool {
+        matches!(self.kind, PromptKind::Confirm { .. })
+    }
+
     const fn is_confirmation(&self) -> bool {
         matches!(
             self.kind,
-            PromptKind::MiniBuffer {
-                confirmation: Some(_),
-                ..
-            }
+            PromptKind::Confirm { .. }
+                | PromptKind::MiniBuffer {
+                    confirmation: Some(_),
+                    ..
+                }
         )
     }
 
@@ -1827,6 +1837,19 @@ impl Session {
         self.client_state.views.activate_preview(view);
     }
 
+    fn open_prompt(&mut self, prompt: Prompt) -> Result<()> {
+        if self
+            .client_state
+            .prompt
+            .as_ref()
+            .is_some_and(Prompt::is_command_confirmation)
+        {
+            bail!("confirm or cancel the pending command first");
+        }
+        self.client_state.prompt = Some(prompt);
+        Ok(())
+    }
+
     fn prompts(&self) -> impl Iterator<Item = &Prompt> {
         self.client_state.prompt.iter().chain(
             self.client_state
@@ -1854,6 +1877,7 @@ impl Session {
                 Some(Buffer::PreviewDiff { .. })
             ),
             PromptKind::Command
+            | PromptKind::Confirm { .. }
             | PromptKind::WorkspaceSearch
             | PromptKind::Filter { .. }
             | PromptKind::MiniBuffer { .. } => true,
@@ -1894,7 +1918,7 @@ impl Session {
             && self.prompt_target_exists(&prompt)
         {
             prompt.error = Some(format!("{error:#}"));
-            self.client_state.prompt = Some(prompt);
+            self.open_prompt(prompt)?;
         }
         result
     }
@@ -1934,6 +1958,7 @@ impl Session {
                 layer_result(purpose, &prompt.text, true, confirmation.as_deref()),
             ),
             PromptKind::Command
+            | PromptKind::Confirm { .. }
             | PromptKind::WorkspaceSearch
             | PromptKind::Text(_)
             | PromptKind::DiffSearch(_) => Ok(()),
@@ -1998,7 +2023,7 @@ impl Session {
             if let Some(help) = &mut self.client_state.help {
                 help.suspended = Some(prompt);
             } else {
-                self.client_state.prompt = Some(prompt);
+                self.open_prompt(prompt)?;
             }
         }
         result
@@ -2027,6 +2052,10 @@ impl Session {
 
     fn restore_prompt(&mut self, prompt: &Prompt) {
         match &prompt.kind {
+            PromptKind::Confirm {
+                command,
+                operation_id,
+            } => self.finish_command_status(operation_id.clone(), command.cancelled().into()),
             PromptKind::Text(kind) => {
                 if let Some(text) = self
                     .buffers
@@ -2387,7 +2416,7 @@ impl Session {
             self.client_state.status = message.into();
         }
         if let Some(prompt) = effect.prompt {
-            self.client_state.prompt = Some(Prompt {
+            self.open_prompt(Prompt {
                 kind: PromptKind::Text(prompt),
                 text: String::new(),
                 target: PromptTarget {
@@ -2397,7 +2426,7 @@ impl Session {
                 completion: None,
                 error: None,
                 cursor: 0,
-            });
+            })?;
         }
         if effect.changed {
             self.refresh_context_plugins()?;
@@ -2797,11 +2826,15 @@ impl Session {
             );
             if let Err(error) = &result {
                 prompt.error = Some(format!("{error:#}"));
-                self.client_state.prompt = Some(prompt);
+                self.open_prompt(prompt)?;
             }
             return result;
         }
-        match &prompt.kind {
+        match prompt.kind {
+            PromptKind::Confirm {
+                command,
+                operation_id,
+            } => self.submit_confirmation(command, operation_id),
             PromptKind::Command => {
                 self.execute_command_line(&prompt.text, Some(&prompt))?;
             }
@@ -2813,7 +2846,7 @@ impl Session {
                     .get_mut(&buffer)
                     .and_then(Buffer::text)
                     .context("prompt has no text buffer")?
-                    .submit_prompt(prompt.target.view, *kind, &prompt.text);
+                    .submit_prompt(prompt.target.view, kind, &prompt.text);
                 let effect = match effect {
                     Ok(effect) => effect,
                     Err(error) => {
@@ -2824,7 +2857,7 @@ impl Session {
                 };
                 self.text_effect(effect)?;
             }
-            PromptKind::DiffSearch(search) => {
+            PromptKind::DiffSearch(ref search) => {
                 let view = self
                     .client_state
                     .views
@@ -2856,15 +2889,14 @@ impl Session {
                     .location
                     .filter
                     .query();
-                if applied.kind != *kind || applied.text != prompt.text {
+                if applied.kind != kind || applied.text != prompt.text {
                     self.client_state.prompt = Some(prompt);
-                } else {
-                    self.cancel_prompt_effects(&prompt).inspect_err(|error| {
-                        if self.prompt_target_exists(&prompt) {
-                            prompt.error = Some(format!("{error:#}"));
-                            self.client_state.prompt = Some(prompt);
-                        }
-                    })?;
+                } else if let Err(error) = self.cancel_prompt_effects(&prompt) {
+                    if self.prompt_target_exists(&prompt) {
+                        prompt.error = Some(format!("{error:#}"));
+                        self.open_prompt(prompt)?;
+                    }
+                    return Err(error);
                 }
             }
             PromptKind::MiniBuffer { .. } => unreachable!(),
@@ -2908,12 +2940,30 @@ impl Session {
     }
 
     fn set_mode(&mut self, view: ViewId, mode: ModeId) -> Result<()> {
-        self.client_state.key_sequence.clear();
         self.cancel_prompt_for_view(view)?;
         let buffer = self.client_state.views[&view].location.buffer;
         if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
             text.set_mode(view, &self.identities.mode_name(mode))?;
         }
+        let is_filter = mode == ModeId::FILTER;
+        if is_filter {
+            let location = &self.client_state.views[&view].location;
+            let query = location.filter.query();
+            let text = query.text.clone();
+            self.open_prompt(Prompt {
+                kind: PromptKind::Filter {
+                    kind: query.kind,
+                    checkpoint: FilterCheckpoint::capture(location),
+                },
+                cursor: text.len(),
+                text,
+                target: PromptTarget { view, buffer },
+                completion: None,
+                error: None,
+            })?;
+        }
+
+        self.client_state.key_sequence.clear();
         let target = self.client_state.views.get_mut(&view).unwrap();
         target.jump = None;
         target.count.clear();
@@ -2925,22 +2975,6 @@ impl Session {
             .memories
             .entry(self.identities.mode_name(mode).to_string())
             .or_insert_with(|| json!({}));
-        let is_filter = target.location.mode == ModeId::FILTER;
-        if is_filter {
-            let query = target.location.filter.query();
-            let text = query.text.clone();
-            self.client_state.prompt = Some(Prompt {
-                kind: PromptKind::Filter {
-                    kind: query.kind,
-                    checkpoint: FilterCheckpoint::capture(&target.location),
-                },
-                cursor: text.len(),
-                text,
-                target: PromptTarget { view, buffer },
-                completion: None,
-                error: None,
-            });
-        }
         if was_filter || is_filter {
             self.dispatch(view, "mode_changed", Value::Null)?;
         }
@@ -3291,6 +3325,9 @@ impl Session {
         reason = "The request dispatch keeps each plugin operation next to the owning page, view, or buffer it can change, including preview and prompt focus."
     )]
     fn request(&mut self, view: ViewId, request: HostRequest) -> Result<()> {
+        if self.blocks_script_confirmation(&request) {
+            return Ok(());
+        }
         let page = self.client_state.views.page_id(view);
         match request {
             HostRequest::Navigate { navigation } => self.navigate(view, navigation)?,
@@ -3338,6 +3375,17 @@ impl Session {
                 if !matches!(&self.buffers[&self.client_state.views[&target].location.buffer], Buffer::Data {kind:current,..} if *current==kind)
                 {
                     bail!("command requires a {kind} buffer");
+                }
+                if event == "save"
+                    && self.defer_file_save(
+                        self.client_state.views[&target].location.buffer,
+                        resources::SaveTarget::View {
+                            origin: target,
+                            close: false,
+                        },
+                    )?
+                {
+                    return Ok(());
                 }
                 self.dispatch(target, &event, argument)?;
             }
@@ -3419,7 +3467,7 @@ impl Session {
                 let input = mode
                     .initial_query()
                     .map_or(MiniBufferInput::Text, MiniBufferInput::Query);
-                self.client_state.prompt = Some(Prompt {
+                self.open_prompt(Prompt {
                     kind: PromptKind::MiniBuffer {
                         purpose,
                         confirmation,
@@ -3436,7 +3484,7 @@ impl Session {
                     },
                     completion: None,
                     error: None,
-                });
+                })?;
                 self.client_state.key_sequence.clear();
             }
             HostRequest::Preview {

@@ -394,7 +394,8 @@ impl Session {
             .scripts
             .as_mut()
             .unwrap()
-            .event_effect(name, &argument)?;
+            .event_effect(name, &argument)?
+            .filter(|request| !self.blocks_script_confirmation(request));
         Ok(match effect {
             Some(HostRequest::Message { text }) => CommandOutcome::Message { message: text },
             Some(request) => CommandOutcome::ClientRequest { request },

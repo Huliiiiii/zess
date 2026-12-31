@@ -703,6 +703,10 @@ impl ScriptRuntime {
         self.registry.borrow().plugins.view_options(kind)
     }
 
+    pub fn requires_confirmation(&self, action: zess_plugin::ConfirmableAction) -> bool {
+        self.registry.borrow().plugins.requires_confirmation(action)
+    }
+
     pub fn view_options_with_overrides(
         &self,
         kind: &str,
@@ -1036,6 +1040,13 @@ impl PluginRegistrar for ScriptRuntime {
 
     fn register_command(&mut self, id: &str, name: &str) {
         self.register_command_line(id, name);
+    }
+
+    fn register_confirmation(&mut self, action: zess_plugin::ConfirmableAction) {
+        self.registry
+            .borrow_mut()
+            .plugins
+            .register_confirmation(action);
     }
 
     fn command_alias(&mut self, alias: &str, name: &str) {

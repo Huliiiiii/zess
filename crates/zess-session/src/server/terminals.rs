@@ -127,6 +127,7 @@ impl Terminals {
             return false;
         };
         session.select_client(client, None);
+        session.cancel_command_confirmation();
         session.cancel_commit_editor();
         session.cancel_review_jump();
         let workspace_view = self.clients[client].workspace_view.as_ref();

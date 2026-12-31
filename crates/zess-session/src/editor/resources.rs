@@ -11,10 +11,13 @@ use zess_services::QueryTask;
 
 mod cache;
 mod documents;
+mod file_save;
 mod patches;
 mod project_symbols;
 mod results;
 mod symbol_navigation;
+
+pub(super) use file_save::{FileSave, SaveTarget};
 
 const fn page_query(kind: FilterKind, text: String) -> Query {
     Query {
@@ -860,6 +863,9 @@ impl Session {
         }
         let mut document = None;
         for request in requests {
+            if self.blocks_script_confirmation(&request) {
+                continue;
+            }
             match self.page_document_request(request)? {
                 documents::PageEffect::Request(request) => output.requests.push(request),
                 documents::PageEffect::Document(opened) => {
@@ -1110,7 +1116,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn save_page(&mut self, model: PageId) -> Result<()> {
+    fn page_save_target(&self, model: PageId) -> Result<(ResourceDispatch, BufferId)> {
         let resources = &self.client_state.resources;
         let (dispatch, buffer) = if let Some((&id, page)) = resources
             .active
@@ -1126,6 +1132,18 @@ impl Session {
                 .context("page model is closed")?;
             (ResourceDispatch::Inactive(page.page_id), page.buffer)
         };
+        Ok((dispatch, buffer))
+    }
+
+    pub(super) fn save_page(&mut self, model: PageId) -> Result<()> {
+        let (dispatch, buffer) = self.page_save_target(model)?;
+        if self.defer_file_save(buffer, SaveTarget::Model(model))? {
+            return Ok(());
+        }
+        self.write_model(dispatch, buffer)
+    }
+
+    fn write_model(&mut self, dispatch: ResourceDispatch, buffer: BufferId) -> Result<()> {
         self.dispatch_page_event(dispatch, "save", Value::Null, None, None)?;
         anyhow::ensure!(
             !self
@@ -1136,6 +1154,14 @@ impl Session {
             "page still has unsaved changes"
         );
         Ok(())
+    }
+
+    fn write_page(&mut self, subscription_id: u64) -> Result<bool> {
+        self.dispatch_page(subscription_id, "save", Value::Null)?;
+        let resources = &self.client_state.resources;
+        Ok(!resources
+            .modified_buffers
+            .contains(&resources.active[&subscription_id].buffer))
     }
 
     pub(super) fn submit_page_prompt(
@@ -1178,17 +1204,32 @@ impl Session {
                     page.source.kind.as_str() == kind,
                     "command requires a {kind} buffer"
                 );
+                if event == "save"
+                    && self.defer_file_save(
+                        page.buffer,
+                        SaveTarget::Page {
+                            subscription_id,
+                            page_id: page.page_id,
+                            close: false,
+                        },
+                    )?
+                {
+                    return Ok(());
+                }
                 self.dispatch_page_buffer_event(subscription_id, input, &kind, &event, argument)
             }
             HostRequest::Action { name, .. } if matches!(name.as_str(), "write" | "write-quit") => {
-                self.dispatch_page(subscription_id, "save", Value::Null)?;
-                if name == "write-quit"
-                    && !self
-                        .client_state
-                        .resources
-                        .modified_buffers
-                        .contains(&self.client_state.resources.active[&subscription_id].buffer)
-                {
+                if self.defer_file_save(
+                    page.buffer,
+                    SaveTarget::Page {
+                        subscription_id,
+                        page_id: page.page_id,
+                        close: name == "write-quit",
+                    },
+                )? {
+                    return Ok(());
+                }
+                if self.write_page(subscription_id)? && name == "write-quit" {
                     self.page_request(subscription_id, input, HostRequest::Close)?;
                 }
                 Ok(())

@@ -95,8 +95,7 @@ fn a_default_pull_refuses_to_merge_diverged_branches() {
     );
 }
 
-#[test]
-fn a_script_bound_to_a_key_can_push_and_set_the_upstream() {
+fn repository_with_push_target() -> (Fixture, Fixture) {
     let (local, _) = repository();
     git(&local, &["branch", "-M", "main"]);
     let remote = Fixture::new();
@@ -105,6 +104,12 @@ fn a_script_bound_to_a_key_can_push_and_set_the_upstream() {
         &local,
         &["remote", "add", "origin", remote.0.to_str().unwrap()],
     );
+    (local, remote)
+}
+
+#[test]
+fn a_script_bound_to_a_key_pushes_and_sets_the_upstream_after_confirmation() {
+    let (local, remote) = repository_with_push_target();
     let config = local.write(
         "config.w",
         r#"require "zess/ui"
@@ -112,6 +117,9 @@ register-command "publish-main" 'workspace "Push main"
   lambda : argument
     request-action "git" : obj 'argument "push -u origin main"
 configure
+  keys confirmation prompt
+    "Enter" #f
+    "v" "prompt.submit"
   keys text (normal select)
     "X" "publish-main"
 "#,
@@ -120,6 +128,10 @@ configure
     assert!(session.generation > 0, "{}", session.client_state.status);
 
     session.input_result("X").unwrap();
+    session.input("Enter");
+    assert_eq!(prompt_text(&mut session), "Run git push -u origin main?");
+    assert!(session.client_state.git_command.is_none());
+    session.input_result("v").unwrap();
     assert!(session.client_state.git_command.is_some());
     wait_until(&mut session, |session| {
         session.client_state.git_command.is_none()
@@ -137,6 +149,152 @@ configure
     assert_eq!(
         git(&local, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
         "origin/main"
+    );
+}
+
+#[test]
+fn a_plugin_request_batch_cannot_confirm_its_own_push() {
+    let local = Fixture::new();
+    let config = local.write(
+        "config.w",
+        r#"require "zess/buffer"
+require "zess/ui"
+register-buffer "publish-view"
+  lambda : input
+    buffer-result null null null
+      buffer-output
+        buffer-display "Publish" "" '() #f ""
+        . #f
+        if (equal? (input-event input) "publish")
+          list
+            request-action "git" : obj 'argument "push"
+            request-action "prompt.submit" : obj
+            request-message "End of batch"
+          . '()
+register-command "publish-view.open" 'workspace "Open publish view"
+  lambda : argument
+    request-open-buffer "publish-view" argument
+"#,
+    );
+    let mut session = Session::new(local.0.clone(), &[], Some(config)).unwrap();
+    session.command("publish-view.open").unwrap();
+    let view = session.client_state.focus;
+    session.dispatch(view, "publish", Value::Null).unwrap();
+    assert_eq!(session.client_state.status.message, "End of batch");
+    assert_eq!(prompt_text(&mut session), "Run git push?");
+    assert!(session.client_state.git_command.is_none());
+    session.input_result("Esc").unwrap();
+}
+
+#[test]
+fn a_background_filter_cannot_replace_another_views_push_confirmation() {
+    let local = Fixture::new();
+    let mut session = local.session(&[]);
+    session.command("files").unwrap();
+    let background = session.client_state.focus;
+    session.command("vsplit").unwrap();
+    let view_id = session.client_state.focus;
+    assert_ne!(background, view_id);
+    let push = CommandAction::Request {
+        target: CommandTarget::View {
+            view_id,
+            buffer_id: session.client_state.views[&view_id].location.buffer,
+        },
+        request: HostRequest::Action {
+            name: "git".into(),
+            argument: json!({"argument": "push"}),
+        },
+    };
+    assert_eq!(session.begin_operation("push", &push), None);
+    assert!(
+        session
+            .request(
+                background,
+                HostRequest::SetMode {
+                    mode: "filter".into()
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(
+        session.client_state.views[&background].location.mode,
+        ModeId::NORMAL
+    );
+    assert_eq!(prompt_text(&mut session), "Run git push?");
+    session.input_result("Esc").unwrap();
+    assert!(matches!(
+        session.take_operation_completions().as_slice(),
+        [(id, CommandOutcome::Message { .. })] if id == "push"
+    ));
+}
+
+#[test]
+fn a_sidebar_push_waits_for_confirmation_and_completes_the_original_operation() {
+    let (local, remote) = repository_with_push_target();
+    git(&local, &["config", "push.default", "current"]);
+    let mut session = local.session(&[]);
+    let subscription_id = 7;
+    let (input, revision) = staging::open_git_page(&mut session, subscription_id);
+    let push = CommandAction::Invoke {
+        target: CommandTarget::Page {
+            subscription_id,
+            input: PageCommandInput {
+                generation: input.generation,
+                selection: input.selection,
+                item_source_revision: Some(revision),
+                register: None,
+            },
+        },
+        name: "git.push".into(),
+        argument: json!({}),
+    };
+
+    assert_eq!(session.begin_operation("cancel", &push), None);
+    assert_eq!(prompt_text(&mut session), "Run git push?");
+    assert!(matches!(
+        session.begin_operation("duplicate", &push),
+        Some(CommandOutcome::Failed { .. })
+    ));
+    assert_eq!(prompt_text(&mut session), "Run git push?");
+    session.input_result("Esc").unwrap();
+    assert!(session.snapshot().prompt.is_none());
+    assert!(session.client_state.git_command.is_none());
+    assert!(matches!(
+        session.take_operation_completions().as_slice(),
+        [(id, CommandOutcome::Message { .. })] if id == "cancel"
+    ));
+
+    assert_eq!(session.begin_operation("push", &push), None);
+    session.input_result("Enter").unwrap();
+    wait_until(&mut session, |session| {
+        !session.client_state.pending_operations.contains("push")
+    });
+    assert!(matches!(
+        session.take_operation_completions().as_slice(),
+        [(id, CommandOutcome::Message { .. })] if id == "push"
+    ));
+    assert_eq!(
+        git(&remote, &["rev-parse", "main"]),
+        git(&local, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn disabling_push_confirmation_starts_the_command_immediately() {
+    let (local, remote) = repository_with_push_target();
+    let config = local.write("config.w", "configure\n  action git.push\n    confirm #f\n");
+    let mut session = Session::new(local.0.clone(), &[], Some(config)).unwrap();
+    assert!(session.generation > 0, "{}", session.client_state.status);
+
+    input_command(&mut session, "git push --set-upstream origin main");
+    assert!(session.snapshot().prompt.is_none());
+    assert!(session.client_state.git_command.is_some());
+    wait_until(&mut session, |session| {
+        session.client_state.git_command.is_none()
+    });
+    assert_eq!(
+        git(&remote, &["rev-parse", "main"]),
+        git(&local, &["rev-parse", "HEAD"])
     );
 }
 

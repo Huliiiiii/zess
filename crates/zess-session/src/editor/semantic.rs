@@ -176,6 +176,7 @@ impl Prompt {
         PromptSnapshot {
             kind: match &self.kind {
                 PromptKind::Command => "command".into(),
+                PromptKind::Confirm { command, .. } => command.kind().into(),
                 PromptKind::WorkspaceSearch => "workspace_search".into(),
                 PromptKind::Text(kind) => kind.label().into(),
                 PromptKind::DiffSearch(_) => "diff_search".into(),

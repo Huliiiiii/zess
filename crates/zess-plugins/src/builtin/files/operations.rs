@@ -131,13 +131,13 @@ impl Model {
 
     fn replace_pending(&mut self, services: &Services, candidate: Vec<Operation>) -> Result<()> {
         services.borrow().validate_file_operations(&candidate)?;
-        self.pending = candidate;
+        self.pending = candidate.into();
         Ok(())
     }
 
     pub(super) fn plan_create(&mut self, services: &Services, text: &str) -> Result<()> {
         let path = text.trim_end_matches('/');
-        let mut candidate = self.pending.clone();
+        let mut candidate = self.pending.as_ref().clone();
         candidate.retain(|operation| operation.path() != path);
         candidate.push(Operation::Create {
             path: path.into(),
@@ -151,7 +151,7 @@ impl Model {
         services: &Services,
         destinations: impl Iterator<Item = (&'a EditTarget, &'a str)>,
     ) -> Result<()> {
-        let mut candidate = self.pending.clone();
+        let mut candidate = self.pending.as_ref().clone();
         let mut renames = Vec::new();
         for (source, to) in destinations {
             candidate.retain(|operation| operation.path() != source.path);
@@ -166,7 +166,7 @@ impl Model {
         services: &Services,
         targets: Vec<EditTarget>,
     ) -> Result<()> {
-        let mut candidate = self.pending.clone();
+        let mut candidate = self.pending.as_ref().clone();
         for target in targets {
             candidate.retain(|operation| operation.path() != target.path);
             if let TargetKind::Existing(kind) = target.kind {
@@ -180,7 +180,7 @@ impl Model {
     }
 
     pub(super) fn undo_pending(&mut self, selected: &[String]) {
-        self.pending
+        std::rc::Rc::make_mut(&mut self.pending)
             .retain(|operation| !selected.iter().any(|path| path == operation.path()));
     }
 
@@ -188,7 +188,7 @@ impl Model {
         let AppliedOperations {
             remaining, error, ..
         } = services.borrow_mut().apply_file_operations(&self.pending)?;
-        self.pending = remaining;
+        self.pending = remaining.into();
         Ok(error.map(Into::into))
     }
 }

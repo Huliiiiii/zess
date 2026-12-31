@@ -164,10 +164,43 @@ fn invalid_updates_leave_mode_labels_and_status_formats_unchanged() {
 }
 
 #[test]
+fn confirmation_belongs_to_the_registered_action_id_across_handler_changes() {
+    let directory = SourceDirectory::new();
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
+    let publish = zess_plugin::ConfirmableAction {
+        id: "review.publish",
+        default_confirm: true,
+    };
+    runtime.register_native_command(publish.id, "Publish", zess_plugin::CommandScope::Workspace);
+    runtime.register_confirmation(publish);
+    runtime.register_command_alias("send", publish.id);
+    let alias = directory.write("alias.w", "configure\n  action send\n    confirm #f\n");
+    assert!(runtime.load(&alias).is_err());
+    assert!(runtime.requires_confirmation(publish));
+
+    runtime
+        .load(&directory.write(
+            "config.w",
+            r#"configure
+  action review.publish
+    confirm #f
+register-action "review.publish" 'workspace "Publish review"
+  lambda : argument
+    . argument
+"#,
+        ))
+        .unwrap();
+    assert!(!runtime.requires_confirmation(publish));
+}
+
+#[test]
 fn invalid_configuration_sections_are_rejected() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     for section in [
+        "action",
+        "action git.push",
+        "action unknown\n    confirm #f",
         "keys global\n    \"x\" \"help\"",
         "keys (global text)",
         "keys global normal\n    (\"x\" ()) \"help\"",

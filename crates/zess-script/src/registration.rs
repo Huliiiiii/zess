@@ -75,6 +75,7 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
     register_theme_colors(engine, id);
     register_session_options(engine, id);
     register_view_options(engine, id);
+    register_action_options(engine, id);
     register_commands(engine, id);
     register_keymap(engine, id);
     register_host_bindings(engine, id);
@@ -529,6 +530,35 @@ fn register_view_options(engine: &mut Engine, id: usize) {
                 .plugins
                 .update_view_options(&kind, fields.into_iter().map(|(k, v)| (k, v.0)));
             registry.status_revision += 1;
+            Ok(())
+        },
+    );
+}
+
+fn register_action_options(engine: &mut Engine, id: usize) {
+    engine.register_fn(
+        "%configure-action",
+        move |action: String, fields: Vec<(String, SteelVal)>| -> steel::rvals::Result<()> {
+            let registry = configuration_registry(id)?;
+            let mut registry = registry.borrow_mut();
+            for (name, value) in fields {
+                if name != "confirm" {
+                    return Err(SteelErr::new(
+                        ErrorKind::TypeMismatch,
+                        format!("unknown action option {name} for {action}"),
+                    ));
+                }
+                let SteelVal::BoolV(confirm) = value else {
+                    return Err(SteelErr::new(
+                        ErrorKind::TypeMismatch,
+                        format!("action {action} confirm must be a boolean"),
+                    ));
+                };
+                registry
+                    .plugins
+                    .set_action_confirmation(&action, confirm)
+                    .map_err(|error| SteelErr::new(ErrorKind::Generic, error.to_string()))?;
+            }
             Ok(())
         },
     );

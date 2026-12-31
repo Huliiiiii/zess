@@ -24,6 +24,7 @@ impl Prompt {
         }
         match &self.kind {
             PromptKind::Command => ":".into(),
+            PromptKind::Confirm { command, .. } => command.question(),
             PromptKind::WorkspaceSearch => "workspace search:".into(),
             PromptKind::Text(kind) => kind.prompt_label().into(),
             PromptKind::DiffSearch(search) => {
@@ -204,7 +205,7 @@ impl Session {
                 self.activate_view(focus);
             }
             if let Some(prompt) = help.suspended.take() {
-                self.client_state.prompt = Some(prompt);
+                self.open_prompt(prompt)?;
                 self.invalidate_prompt()?;
             }
         }

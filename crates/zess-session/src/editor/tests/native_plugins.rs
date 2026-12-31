@@ -118,6 +118,63 @@ register-event "selection-changed"
     }
 }
 
+#[test]
+fn editor_observers_cannot_submit_a_directory_deletion_confirmation() {
+    use zess_protocol::{
+        CommandAction, CommandOutcome,
+        editor_events::{EditorEvent, EditorSelection, EventSource},
+    };
+
+    let fixture = Fixture::new();
+    let folder = fixture.0.join("folder");
+    fs::create_dir(&folder).unwrap();
+    let config = fixture.write(
+        "hooks.w",
+        r#"require "zess/ui"
+register-event "input"
+  lambda : argument
+    request-action "prompt.submit" : obj
+register-event "selection-changed"
+  lambda : argument
+    obj 'type "action" 'name "prompt.submit"
+"#,
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    session.command("files").unwrap();
+    settle(&mut session);
+    session.command("files.delete").unwrap();
+    session.command("w").unwrap();
+    let view_id = session.client_state.focus;
+    let view = &session.client_state.views[&view_id];
+    let source = EventSource::View {
+        view_id,
+        buffer_id: view.location.buffer,
+    };
+    let selection = EditorSelection::Items {
+        selection: view.location.selection.clone(),
+    };
+
+    for event in [
+        EditorEvent::Input { key: "w".into() },
+        EditorEvent::SelectionChanged { selection },
+    ] {
+        assert_eq!(
+            session.begin_operation(
+                "observe",
+                &CommandAction::Observe {
+                    source: source.clone(),
+                    event
+                }
+            ),
+            Some(CommandOutcome::Applied),
+        );
+        assert!(prompt_text(&mut session).contains("folder"));
+        assert!(folder.is_dir());
+    }
+    session.input_result("Enter").unwrap();
+    assert!(!folder.exists());
+}
+
 fn preview_text(session: &Session, source: ViewId) -> String {
     let buffer = preview_buffer(session, source);
     match &session.buffers[&buffer] {

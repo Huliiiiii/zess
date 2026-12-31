@@ -71,6 +71,12 @@ pub struct RemoteCommand {
     target: Vec<String>,
 }
 
+impl RemoteCommand {
+    pub fn is_push(&self) -> bool {
+        self.operation == PUSH
+    }
+}
+
 enum CommandKind {
     Commit,
     Amend,

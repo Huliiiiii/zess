@@ -181,9 +181,8 @@ fn a_failed_save_keeps_all_layers_and_retry_writes_only_the_unsaved_document() {
     );
 }
 
-fn stack_with_script_page() -> (Workbench, SessionSnapshot, u64, PageId) {
-    let (mut workbench, state, _) = mixed_stack();
-    workbench.pages.open("scripted", Value::Null);
+fn push_modified_page(workbench: &mut Workbench, argument: Value) -> (u64, PageId) {
+    workbench.pages.open("scripted", argument);
     let subscription_id = workbench.pages.subscription().unwrap();
     workbench.pages.apply(ResourceUpdate {
         cache: zess_protocol::resource::ResourceCacheUpdate::default(),
@@ -212,6 +211,12 @@ fn stack_with_script_page() -> (Workbench, SessionSnapshot, u64, PageId) {
         },
     );
 
+    (id, model)
+}
+
+fn stack_with_script_page() -> (Workbench, SessionSnapshot, u64, PageId) {
+    let (mut workbench, state, _) = mixed_stack();
+    let (id, model) = push_modified_page(&mut workbench, Value::Null);
     (workbench, state, id, model)
 }
 
@@ -237,19 +242,64 @@ fn force_closing_the_entire_stack_exits_with_only_its_dirty_targets() {
 }
 
 #[test]
-fn a_covered_script_page_can_close_after_its_model_is_saved() {
-    let (mut workbench, state, id, model) = stack_with_script_page();
+fn pages_save_one_at_a_time_and_close_together_after_the_last_receipt() {
+    let (mut workbench, state, first, first_model) = stack_with_script_page();
+    let (second, second_model) = push_modified_page(&mut workbench, json!("second"));
     let mut effects = Vec::new();
     workbench
-        .save_layers(vec![id], true, &state, &mut effects)
+        .save_layers(vec![first, second], true, &state, &mut effects)
+        .unwrap();
+    for expected in [first_model, second_model] {
+        assert!(
+            matches!(effects.as_slice(), [Effect::Command(CommandAction::SavePage { model })] if *model == expected)
+        );
+        assert_eq!(workbench.stack_layer_view(first), Some(1));
+        assert_eq!(workbench.stack_layer_view(second), Some(1));
+        effects.clear();
+        workbench.stack_page_saved(expected, true);
+        workbench.finish_stack_save(&state, &mut effects).unwrap();
+    }
+    assert!(workbench.stack_layer_view(first).is_none());
+    assert!(workbench.stack_layer_view(second).is_none());
+}
+
+#[test]
+fn cancelling_a_page_save_stops_the_batch_and_keeps_unsaved_pages_for_retry() {
+    let (mut workbench, state, first, first_model) = stack_with_script_page();
+    let (second, second_model) = push_modified_page(&mut workbench, json!("second"));
+    let document = workbench.stack.layers[&1][0].id;
+    let ids = vec![first, second, document];
+    let mut effects = Vec::new();
+    workbench
+        .save_layers(ids.clone(), true, &state, &mut effects)
         .unwrap();
     assert!(
-        matches!(effects.as_slice(), [Effect::Command(CommandAction::SavePage { model: saved })] if *saved == model)
+        matches!(effects.as_slice(), [Effect::Command(CommandAction::SavePage { model })] if *model == first_model)
     );
-    assert_eq!(workbench.stack_layer_view(id), Some(1));
-    workbench.stack_page_saved(model, true);
+    effects.clear();
+    workbench.documents.requests();
+    workbench.stack_page_saved(first_model, false);
     workbench.finish_stack_save(&state, &mut effects).unwrap();
-    assert!(workbench.stack_layer_view(id).is_none());
+    assert!(effects.is_empty());
+    assert!(
+        workbench
+            .apply_document(saved(7), &state)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(workbench.pages.modified(first_model));
+    assert!(workbench.pages.modified(second_model));
+    for &id in &ids {
+        assert_eq!(workbench.stack_layer_view(id), Some(1));
+    }
+
+    workbench
+        .save_layers(ids, true, &state, &mut effects)
+        .unwrap();
+    assert!(workbench.documents.requests().is_empty());
+    assert!(
+        matches!(effects.as_slice(), [Effect::Command(CommandAction::SavePage { model })] if *model == first_model)
+    );
 }
 
 #[test]

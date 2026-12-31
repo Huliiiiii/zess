@@ -520,8 +520,8 @@ impl Session {
             bail!("preview interaction requires the focused view");
         }
         match command {
-            PreviewCommand::DiffSearchForward => self.begin_diff_search(true),
-            PreviewCommand::DiffSearchBackward => self.begin_diff_search(false),
+            PreviewCommand::DiffSearchForward => self.begin_diff_search(true)?,
+            PreviewCommand::DiffSearchBackward => self.begin_diff_search(false)?,
             PreviewCommand::DiffSearchNext => self.search_diff(origin, true)?,
             PreviewCommand::DiffSearchPrevious => self.search_diff(origin, false)?,
             PreviewCommand::DiffApplySelection => self.apply_diff_selection(origin)?,
@@ -580,7 +580,7 @@ impl Session {
                 bail!("conflict resolution requires a conflicting document in the client");
             }
             EditorCommand::CommandPrompt | EditorCommand::WorkspaceSearch => {
-                self.client_state.prompt = Some(Prompt {
+                self.open_prompt(Prompt {
                     kind: if command == EditorCommand::WorkspaceSearch {
                         PromptKind::WorkspaceSearch
                     } else {
@@ -596,7 +596,7 @@ impl Session {
                     completion: None,
                     error: None,
                     cursor: 0,
-                });
+                })?;
             }
             EditorCommand::CloseWorkspaceSearch => self.close_workspace_search(origin)?,
             EditorCommand::Help => self.show_help(),
@@ -619,17 +619,11 @@ impl Session {
             }
             EditorCommand::Quit => self.close_view_from(origin, false)?,
             EditorCommand::QuitForce => self.close_view_from(origin, true)?,
-            EditorCommand::Write => self.write_view(origin, argument)?,
-            EditorCommand::WriteQuit => {
-                let original_buffer = self.client_state.views[&origin].location.buffer;
-                self.write_view(origin, argument)?;
-                if self
-                    .client_state
-                    .views
-                    .get(&origin)
-                    .is_some_and(|view| view.location.buffer == original_buffer)
-                {
-                    self.close_view_from(origin, false)?;
+            EditorCommand::Write | EditorCommand::WriteQuit => {
+                let buffer = self.client_state.views[&origin].location.buffer;
+                let close = command == EditorCommand::WriteQuit;
+                if !self.defer_file_save(buffer, resources::SaveTarget::View { origin, close })? {
+                    self.write_view(origin, argument, close)?;
                 }
             }
             EditorCommand::Open => {
@@ -702,7 +696,7 @@ impl Session {
         Ok(())
     }
 
-    fn write_view(&mut self, origin: ViewId, argument: &str) -> Result<()> {
+    pub(super) fn write_view(&mut self, origin: ViewId, argument: &str, close: bool) -> Result<()> {
         let buffer = self.client_state.views[&origin].location.buffer;
         let file_layer = matches!(
             self.client_state.views.layer_content(origin),
@@ -736,6 +730,15 @@ impl Session {
                 .push(zess_error::ErrorReport::capture(
                     &error.context("file watch"),
                 ));
+        }
+        if close
+            && self
+                .client_state
+                .views
+                .get(&origin)
+                .is_some_and(|view| view.location.buffer == buffer)
+        {
+            self.close_view_from(origin, false)?;
         }
         Ok(())
     }
@@ -821,15 +824,28 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn blocks_script_confirmation(&self, request: &HostRequest) -> bool {
+        matches!(request, HostRequest::Action { name, .. }
+            if self.prompts().any(Prompt::is_command_confirmation)
+                && matches!(NativeAction::resolve(name), Ok(NativeAction::Prompt(PromptCommand::Submit))))
+    }
+
     pub(super) fn resolve_command(
         &mut self,
         name: &str,
         argument: &Value,
     ) -> Result<CommandOutput> {
-        self.scripts
+        let output = self
+            .scripts
             .as_mut()
             .context("plugin runtime unavailable")?
-            .command(name, argument)
+            .command(name, argument)?;
+        if let CommandOutput::Request(request) = &output
+            && self.blocks_script_confirmation(request)
+        {
+            return Ok(CommandOutput::Value(Value::Null));
+        }
+        Ok(output)
     }
 
     pub(super) fn set_theme(&mut self, name: &str) -> Result<()> {

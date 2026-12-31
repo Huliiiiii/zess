@@ -4,9 +4,10 @@ use anyhow::{Context, Result, ensure};
 use zess_git::mutation::{CommitCommand, GitCommand};
 use zess_ipc::{Stream, TemporaryListener};
 use zess_plugin::BufferId;
-use zess_protocol::{ClientAction, ClientActionKind, CommandOutcome, SessionStatus};
+use zess_plugins::builtin::{GIT_AMEND_NO_EDIT, GIT_PUSH};
+use zess_protocol::{ClientAction, ClientActionKind, SessionStatus};
 
-use super::{ClientState, Session};
+use super::{ClientState, Prompt, Session, confirmation::PendingCommand};
 
 enum CommitEditor {
     NoEdit,
@@ -36,10 +37,42 @@ impl ClientState {
 impl Session {
     pub(super) fn start_git_command(&mut self, argument: &str) -> Result<()> {
         ensure!(
-            self.client_state.git_command.is_none(),
-            "a Git command is already running"
+            self.client_state.git_command.is_none()
+                && !self.prompts().any(Prompt::is_command_confirmation),
+            "a Git command is already pending"
         );
-        let (command, editor) = match argument.parse::<GitCommand>()? {
+        let command = argument.parse::<GitCommand>()?;
+        let action = match &command {
+            GitCommand::Remote(remote) if remote.is_push() => Some(GIT_PUSH),
+            GitCommand::Commit(CommitCommand::AmendNoEdit) => Some(GIT_AMEND_NO_EDIT),
+            _ => None,
+        };
+        if let Some(action) = action
+            && self.requires_confirmation(action)
+        {
+            return self.confirm_command(PendingCommand::Git {
+                command,
+                argument: argument.split_whitespace().collect::<Vec<_>>().join(" "),
+            });
+        }
+        self.launch_git_command(
+            command,
+            argument,
+            self.client_state.current_operation.clone(),
+        )?;
+        if let Some(id) = &self.client_state.current_operation {
+            self.client_state.pending_operations.insert(id.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) fn launch_git_command(
+        &mut self,
+        command: GitCommand,
+        argument: &str,
+        operation_id: Option<String>,
+    ) -> Result<()> {
+        let (command, editor) = match command {
             GitCommand::Remote(remote) => (GitCommand::Remote(remote), None),
             GitCommand::Commit(commit) => {
                 ensure!(
@@ -66,10 +99,6 @@ impl Session {
             }
         };
         let task = self.services.borrow().start_git_command(command)?;
-        let operation_id = self.client_state.current_operation.clone();
-        if let Some(id) = &operation_id {
-            self.client_state.pending_operations.insert(id.clone());
-        }
         self.client_state.git_command = Some(PendingGitCommand {
             operation_id,
             task,
@@ -199,11 +228,7 @@ impl Session {
                 _ => SessionStatus::from_error(&error),
             },
         };
-        if let Some(id) = pending.operation_id {
-            self.finish_operation(id, CommandOutcome::from_status(status));
-        } else {
-            self.client_state.status = status;
-        }
+        self.finish_command_status(pending.operation_id, status);
         true
     }
 }

@@ -64,6 +64,12 @@ pub struct CommandContext<'a> {
     pub buffer_kind: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
+pub struct ConfirmableAction {
+    pub id: &'static str,
+    pub default_confirm: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommandInfo {
     pub id: String,
@@ -74,6 +80,8 @@ pub struct CommandInfo {
     focused_scopes: Vec<KeyScopeId>,
     #[serde(skip)]
     pub(super) native: bool,
+    #[serde(skip)]
+    pub(super) confirm: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) argument_completions: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -227,11 +235,16 @@ impl CommandCatalog {
             scope,
             focused_scopes: Vec::new(),
             native,
+            confirm: self.commands.get(id).and_then(|command| command.confirm),
             argument_completions: Vec::new(),
             subcommand_completions: BTreeMap::new(),
         };
         command.bind_scopes(identities);
         self.commands.insert(id.to_owned(), command);
+    }
+
+    pub(super) fn action_mut(&mut self, id: &str) -> Option<&mut CommandInfo> {
+        self.commands.get_mut(id)
     }
 
     pub(super) fn set_argument_completions(
