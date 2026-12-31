@@ -323,7 +323,7 @@ impl Pages {
         };
         let track_changes = matches!(page.rows, PageRows::Plugin(_) | PageRows::WorkspaceFiles(_))
             && !page.is_git()
-            && !matches!(page.cache_policy, PageCachePolicy::GitSidebar)
+            && page.cache_policy != PageCachePolicy::GitSidebar
             && page.position.source.kind.as_str() != zess_plugin::OUTLINE;
         if !track_changes {
             self.release(false);

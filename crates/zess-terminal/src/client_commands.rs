@@ -959,7 +959,7 @@ impl ClientCommands {
             }
             OperationCompletion::GitPatch => ui.dirty |= advance,
             OperationCompletion::PublishReview => {
-                let published = matches!(outcome, CommandOutcome::Applied);
+                let published = *outcome == CommandOutcome::Applied;
                 workbench.review_result(published);
                 if published && operation.interaction == self.interaction {
                     ui.show_notice("Review published");
@@ -981,7 +981,7 @@ impl ClientCommands {
                 _ => workbench.documents.reload_result(buffer_id, None),
             },
             OperationCompletion::SavePage { model } => {
-                workbench.stack_page_saved(model, matches!(outcome, CommandOutcome::Applied));
+                workbench.stack_page_saved(model, *outcome == CommandOutcome::Applied);
                 workbench.finish_stack_save(state, effects)?;
                 ui.dirty = true;
             }
@@ -996,7 +996,7 @@ impl ClientCommands {
             OperationCompletion::WorkspaceAction {
                 acknowledged_change: Some(change),
                 ..
-            } if matches!(outcome, CommandOutcome::Applied) => {
+            } if *outcome == CommandOutcome::Applied => {
                 self.workspace.apply(&change);
             }
             OperationCompletion::OpenDocument { view_id } => {
@@ -1246,7 +1246,7 @@ impl ClientCommands {
                     }
                     ui.dirty |= workbench.finish_git_command(request_id, Some(&outcome));
                     if !matches!(operation.exit_notice, ExitNotice::None)
-                        && matches!(outcome, CommandOutcome::Applied)
+                        && outcome == CommandOutcome::Applied
                     {
                         connection.await_exit_notice();
                         ui.show_notice("Waiting for the server to confirm exit…");

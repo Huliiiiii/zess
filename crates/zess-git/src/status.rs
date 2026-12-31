@@ -121,7 +121,7 @@ impl WorktreeEntryStatus {
         let mut status = serializer.serialize_struct("PorcelainStatus", 3)?;
         status.serialize_field("index", index)?;
         status.serialize_field("worktree", worktree)?;
-        status.serialize_field("untracked", &matches!(self, Self::Untracked))?;
+        status.serialize_field("untracked", &(*self == Self::Untracked))?;
         status.end()
     }
 

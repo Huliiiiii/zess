@@ -355,7 +355,7 @@ impl PageTransport {
                 .metadata
                 .as_ref()
                 .map_or(cache_policy, |metadata| metadata.cache_policy);
-            let git_rows = matches!(policy, PageCachePolicy::GitSidebar);
+            let git_rows = policy == PageCachePolicy::GitSidebar;
             let mut worktree = self.git_worktree.borrow_mut();
             if matches!(inventory, zess_git::GitWorktreeUpdate::Snapshot(_)) {
                 worktree.release_recovery(update.subscription_id);
@@ -566,7 +566,7 @@ impl Pages {
             if self
                 .stack
                 .last()
-                .is_some_and(|page| matches!(page.cache_policy, PageCachePolicy::GitSidebar))
+                .is_some_and(|page| page.cache_policy == PageCachePolicy::GitSidebar)
             {
                 self.refresh_git_files();
             }

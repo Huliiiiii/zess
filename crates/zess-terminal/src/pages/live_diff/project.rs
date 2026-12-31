@@ -595,7 +595,7 @@ fn section_source_row(
     line: usize,
     baseline: bool,
 ) -> usize {
-    if matches!(layout, Layout::Unified) {
+    if layout == Layout::Unified {
         return display_row(changes, line, baseline);
     }
     let source = |change: &AlignedChange| {
@@ -1007,7 +1007,7 @@ impl Editor {
     }
 
     fn section_logical_len(&self, documents: &Documents, layout: Layout) -> usize {
-        if matches!(layout, Layout::Unified) && self.is_worktree_deleted() {
+        if layout == Layout::Unified && self.is_worktree_deleted() {
             return self.published.index.line_count();
         }
         let current = self
@@ -1558,7 +1558,7 @@ impl Editor {
             let change = &changes[next];
             if baseline {
                 change.lines.original.end
-            } else if matches!(layout, Layout::Split) {
+            } else if layout == Layout::Split {
                 change.lines.modified.end
             } else {
                 change.lines.modified.start
@@ -1625,7 +1625,7 @@ impl Editor {
                     } else {
                         fold.start(layout)
                     };
-                    let baseline = matches!(layout, Layout::Split) && !self.follows_current();
+                    let baseline = layout == Layout::Split && !self.follows_current();
                     self.goto_section_raw_row(documents, layout, row, baseline);
                     self.keep_section_cursor_on_fold(documents);
                 }
@@ -2170,7 +2170,7 @@ impl Editor {
             self.published.index.line_count(),
             current_lines,
         );
-        let split = matches!(viewport.layout, Layout::Split);
+        let split = viewport.layout == Layout::Split;
         let stale = self.awaiting_geometry(documents);
         let comparison_ready = self.published.matches(displayed);
         let rows = viewport.project_rows(self, current_lines);

@@ -2025,7 +2025,7 @@ impl ProjectDiff {
             row = destination;
         }
         self.set_top(top);
-        self.enter_row = if matches!(self.effective_layout(), Layout::Unified) {
+        self.enter_row = if self.effective_layout() == Layout::Unified {
             Some(SectionEntry::Vertical { row, column })
         } else if target.file == self.active && baseline {
             Some(SectionEntry::Baseline(row))

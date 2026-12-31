@@ -162,7 +162,7 @@ impl Client {
                 request_id, result, ..
             } = receive(&mut self.reader)
                 && request_id == RequestId(id)
-                && !matches!(result, OperationResult::Pending)
+                && result != OperationResult::Pending
             {
                 return result;
             }
@@ -659,7 +659,7 @@ fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_
         match receive(&mut client.reader) {
             ServerMessage::CommandResult {
                 request_id, result, ..
-            } if request_id == RequestId(1) && !matches!(result, OperationResult::Pending) => {
+            } if request_id == RequestId(1) && result != OperationResult::Pending => {
                 applied = Some(write_scan(result));
             }
             ServerMessage::Resource { update } => {
@@ -1214,7 +1214,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
                 request_id: RequestId(1),
                 result,
                 ..
-            } if !matches!(result, OperationResult::Pending) => {
+            } if result != OperationResult::Pending => {
                 assert!(matches!(
                     result,
                     OperationResult::Completed {

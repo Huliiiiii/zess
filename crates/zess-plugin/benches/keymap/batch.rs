@@ -348,7 +348,7 @@ fn candidate<I: Index + Clone>(fixture: &Fixture, structure: &str) {
                 let actual = dispatch(&mut cursor, key);
                 let expected = oracle.resolve(&pending);
                 assert_eq!(actual, expected);
-                if !matches!(expected, Resolution::Prefix) {
+                if expected != Resolution::Prefix {
                     pending.clear();
                 }
             }

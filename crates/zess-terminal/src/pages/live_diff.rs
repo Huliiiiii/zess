@@ -1321,7 +1321,7 @@ impl Editor {
     }
 
     pub(crate) fn focus_side(&mut self, side: SectionSource, documents: &mut Documents) -> bool {
-        if matches!(self.focus, DiffFocus::SplitDeletion) {
+        if self.focus == DiffFocus::SplitDeletion {
             self.focus = DiffFocus::Baseline;
         }
         if self.is_worktree_deleted()

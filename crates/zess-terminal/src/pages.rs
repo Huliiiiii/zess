@@ -1167,7 +1167,7 @@ impl Pages {
         reason: ResourceCacheInvalidation,
     ) {
         self.transport.file_cache.borrow_mut().invalidate(entries);
-        if matches!(reason, ResourceCacheInvalidation::Changed) {
+        if reason == ResourceCacheInvalidation::Changed {
             for page in self
                 .stack
                 .iter_mut()

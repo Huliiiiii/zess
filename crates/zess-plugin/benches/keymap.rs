@@ -527,7 +527,7 @@ fn assert_production_dispatch(
             | (KeyResolution::Unbound, Resolution::Unbound) => (),
             _ => panic!("production dispatch mismatch for {pending:?}"),
         }
-        if !matches!(expected, Resolution::Prefix) {
+        if expected != Resolution::Prefix {
             pending.clear();
         }
     }
@@ -535,7 +535,7 @@ fn assert_production_dispatch(
 
 fn dispatch(cursor: &mut impl Cursor, key: &String) -> Resolution {
     let answer = cursor.advance(key);
-    if !matches!(answer, Resolution::Prefix) {
+    if answer != Resolution::Prefix {
         cursor.reset();
     }
     answer

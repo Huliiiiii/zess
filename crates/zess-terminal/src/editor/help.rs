@@ -370,7 +370,7 @@ impl Help {
                 }
             }
             MouseKind::ScrollUp | MouseKind::ScrollDown => {
-                let step = if matches!(event.kind, MouseKind::ScrollUp) {
+                let step = if event.kind == MouseKind::ScrollUp {
                     -3
                 } else {
                     3

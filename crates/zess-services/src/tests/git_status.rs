@@ -91,9 +91,9 @@ fn git_decorations_report_staging_from_a_background_query() {
         let entry = entries.iter().find(|entry| entry.path == path).unwrap();
         assert_eq!(entry.staging_status, expected, "{path}");
         if path == "untracked" {
-            assert!(matches!(entry.status, FileStatus::Added));
+            assert_eq!(entry.status, FileStatus::Added);
         } else {
-            assert!(matches!(entry.status, FileStatus::Modified));
+            assert_eq!(entry.status, FileStatus::Modified);
         }
         assert_eq!(
             entry.original_path.as_deref(),

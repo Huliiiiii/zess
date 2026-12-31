@@ -327,7 +327,7 @@ impl WatchRequest {
         let listener = Listener {
             signal: Arc::downgrade(&self.signal),
             metadata: plan.metadata,
-            history: matches!(self.key, QueryKey::GitLog),
+            history: self.key == QueryKey::GitLog,
             index_writes: matches!(
                 self.key,
                 QueryKey::GitStatus

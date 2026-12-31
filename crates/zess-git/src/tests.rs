@@ -24,10 +24,10 @@ impl Read for UnreadBinaryBody {
 #[test]
 fn comparison_reads_stop_at_a_binary_prefix() {
     for prefix in [b"\x7fELF\xff".as_slice(), b"valid\0utf8".as_slice()] {
-        assert!(matches!(
+        assert_eq!(
             ComparisonContent::read_text(prefix.chain(UnreadBinaryBody)).unwrap(),
             ComparisonContent::Binary
-        ));
+        );
     }
 }
 
@@ -39,14 +39,14 @@ fn comparison_reads_validate_text_across_the_prefix_boundary() {
         ComparisonContent::read_text(prefix.chain(suffix)).unwrap(),
         ComparisonContent::Text(text) if text == "first line\n文\nlast line"
     ));
-    assert!(matches!(
+    assert_eq!(
         ComparisonContent::read_text(prefix).unwrap(),
         ComparisonContent::Binary
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
         ComparisonContent::read_text(prefix.chain(b"\x96\x87\0".as_slice())).unwrap(),
         ComparisonContent::Binary
-    ));
+    );
 }
 
 #[test]

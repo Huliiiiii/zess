@@ -326,7 +326,7 @@ impl Session {
         snapshot: FileSnapshot,
         presentation: SnapshotPresentation,
     ) -> BufferId {
-        let buffer = if matches!(presentation, SnapshotPresentation::Editor) {
+        let buffer = if presentation == SnapshotPresentation::Editor {
             self.buffers.iter().find_map(|(&id, buffer)| match buffer {
                 Buffer::Snapshot { id: saved, text }
                     if saved == &snapshot.id && self.is_switchable_buffer(id) =>
@@ -353,18 +353,18 @@ impl Session {
         snapshot: FileSnapshot,
         presentation: SnapshotPresentation,
     ) -> Result<()> {
-        if matches!(presentation, SnapshotPresentation::Fullscreen)
+        if presentation == SnapshotPresentation::Fullscreen
             && self.client_state.views.child(source).is_some()
         {
             bail!("view already has a layer");
         }
         self.focus_view(source)?;
-        if matches!(presentation, SnapshotPresentation::Editor) {
+        if presentation == SnapshotPresentation::Editor {
             self.ensure_buffer_switch_allowed(source)?;
         }
         self.cancel_input_context()?;
         let source = self.client_state.focus;
-        if matches!(presentation, SnapshotPresentation::Fullscreen) {
+        if presentation == SnapshotPresentation::Fullscreen {
             anyhow::ensure!(
                 self.client_state.views.child(source).is_none(),
                 "view already has a layer"

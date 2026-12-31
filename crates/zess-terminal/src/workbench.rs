@@ -2497,7 +2497,7 @@ impl Workbench {
                     continue;
                 }
             }
-            if matches!(navigation, Navigation::Back)
+            if navigation == Navigation::Back
                 && let Some(view) = self
                     .background_page(subscription_id)
                     .or_else(|| self.active_pane().map(|pane| pane.view_id))

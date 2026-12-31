@@ -61,7 +61,7 @@ fn plain_queries_remain_literal_substrings_with_the_requested_case() {
             )
             .unwrap();
             assert_eq!(filter.source(), source);
-            assert!(matches!(filter.query().kind, QueryKind::Plain));
+            assert!(filter.query().kind == QueryKind::Plain);
             assert_eq!(
                 filter.is_match(candidate),
                 expected,

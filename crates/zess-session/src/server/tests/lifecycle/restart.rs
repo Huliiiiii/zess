@@ -56,10 +56,7 @@ impl AttachedClient {
     }
 
     fn expect_applied(&mut self) {
-        assert!(matches!(
-            self.receive_command(RequestId(1)),
-            CommandOutcome::Applied
-        ));
+        assert_eq!(self.receive_command(RequestId(1)), CommandOutcome::Applied);
     }
 
     fn receive_command(&mut self, request_id: RequestId) -> CommandOutcome {
@@ -83,10 +80,7 @@ impl AttachedClient {
 
     fn quit_and_retain(mut self, sequence: u64) {
         let quit = focused_invocation(&self.state, "quit");
-        assert!(matches!(
-            self.command_result(sequence, quit),
-            CommandOutcome::Applied
-        ));
+        assert_eq!(self.command_result(sequence, quit), CommandOutcome::Applied);
         let close = self
             .state
             .client_actions
@@ -102,10 +96,10 @@ impl AttachedClient {
                 _ => None,
             })
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             self.command_result(sequence + 1, close),
             CommandOutcome::Applied
-        ));
+        );
         assert!(matches!(
             receive(&mut self.reader),
             ServerMessage::Detached {

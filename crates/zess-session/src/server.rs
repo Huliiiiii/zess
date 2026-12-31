@@ -1369,7 +1369,7 @@ impl SessionServer {
         } else {
             OperationResult::Unknown
         };
-        if matches!(&result, OperationResult::Pending) {
+        if result == OperationResult::Pending {
             connection.last_clipboard_read = None;
         }
         connection.send_clipboard_effects(&mut self.session)?;

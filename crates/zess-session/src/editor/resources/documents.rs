@@ -291,7 +291,7 @@ impl Session {
             } => (
                 self.snapshot_buffer(snapshot, presentation),
                 0,
-                matches!(presentation, SnapshotPresentation::Fullscreen),
+                presentation == SnapshotPresentation::Fullscreen,
             ),
             request => return Ok(PageEffect::Request(request)),
         };
