@@ -18,7 +18,7 @@ thread_local! {
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
-fn name_string(value: SteelVal) -> steel::rvals::Result<String> {
+pub(super) fn name_string(value: SteelVal) -> steel::rvals::Result<String> {
     match value {
         SteelVal::StringV(name) | SteelVal::SymbolV(name) => Ok(name.to_string()),
         _ => Err(SteelErr::new(
@@ -56,8 +56,6 @@ fn command_scope(value: SteelVal) -> steel::rvals::Result<zess_plugin::CommandSc
 }
 
 enum HandlerKind {
-    Buffer,
-    Api,
     Event,
     Statusline { builtin: bool },
     StatuslineComponent { builtin: bool },
@@ -68,6 +66,10 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
 
     REGISTRIES.with_borrow_mut(|registries| registries.insert(id, Rc::downgrade(registry)));
 
+    plugins::register(engine, id);
+    draft::register(engine, id);
+    editor::register(engine, id);
+    page::register(engine, id);
     register_handlers(engine, id);
     register_cli(engine, id);
     register_statusline(engine, id);
@@ -84,9 +86,7 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
 
 fn register_handlers(engine: &mut Engine, id: usize) {
     for (function, kind) in [
-        ("register-buffer", HandlerKind::Buffer),
-        ("%register-api", HandlerKind::Api),
-        ("%register-event", HandlerKind::Event),
+        ("register-event", HandlerKind::Event),
         (
             "register-statusline",
             HandlerKind::Statusline { builtin: false },
@@ -109,26 +109,18 @@ fn register_handlers(engine: &mut Engine, id: usize) {
             move |name: SteelVal, handler: SteelVal| -> steel::rvals::Result<()> {
                 let name = name_string(name)?;
 
-                if !handler.is_function() {
-                    return Err(SteelErr::new(
-                        ErrorKind::TypeMismatch,
-                        "registration requires a function".into(),
-                    ));
-                }
-
                 let registry = registry_for(id)?;
                 let mut registry = registry.borrow_mut();
-                let handler = Handler { function: handler };
+                registry.runtime.require_outside_transaction()?;
+                let handler = Handler::new(handler)?;
                 match kind {
-                    HandlerKind::Buffer => {
-                        registry
-                            .plugins
-                            .register_buffer(&name, BufferBackend::External(handler));
-                    }
-                    HandlerKind::Api => {
-                        registry.plugins.apis.insert(name, handler);
-                    }
                     HandlerKind::Event => {
+                        if name.contains('@') {
+                            return Err(SteelErr::new(
+                                ErrorKind::Generic,
+                                "use subscribe-event for plugin events".into(),
+                            ));
+                        }
                         registry.plugins.register_event(name, handler);
                     }
                     HandlerKind::Statusline { builtin } => {
@@ -163,16 +155,12 @@ fn register_handlers(engine: &mut Engine, id: usize) {
     engine.register_fn(
         "%register-builtin-outline",
         move |function: SteelVal| -> steel::rvals::Result<()> {
-            if !function.is_function() {
-                return Err(SteelErr::new(
-                    ErrorKind::TypeMismatch,
-                    "registration requires a function".into(),
-                ));
-            }
-            registry_for(id)?
-                .borrow_mut()
+            let registry = registry_for(id)?;
+            let mut registry = registry.borrow_mut();
+            registry.runtime.require_outside_transaction()?;
+            registry
                 .plugins
-                .register_builtin_outline(Handler { function });
+                .register_builtin_outline(Handler::new(function)?);
             Ok(())
         },
     );
@@ -183,12 +171,6 @@ fn register_cli(engine: &mut Engine, id: usize) {
         engine.register_fn(
             function,
             move |namespace: String, handler: SteelVal| -> steel::rvals::Result<()> {
-                if !handler.is_function() {
-                    return Err(SteelErr::new(
-                        ErrorKind::TypeMismatch,
-                        "CLI registration requires a function".into(),
-                    ));
-                }
                 let registry = configuration_registry(id)?;
                 let mut registry = registry.borrow_mut();
                 let native = registry.plugins.cli_handler(&namespace).is_ok();
@@ -204,9 +186,7 @@ fn register_cli(engine: &mut Engine, id: usize) {
                         format!("unknown native CLI namespace: {namespace}"),
                     ));
                 }
-                registry
-                    .cli
-                    .insert(namespace, Handler { function: handler });
+                registry.cli.insert(namespace, Handler::new(handler)?);
                 Ok(())
             },
         );
@@ -235,12 +215,21 @@ fn register_cli(engine: &mut Engine, id: usize) {
     );
     engine.register_fn(
         "native-api-call",
-        move |name: String, argument: Json| -> steel::rvals::Result<Json> {
+        move |name: SteelVal, argument: Json| -> steel::rvals::Result<Json> {
+            let name = name_string(name)?;
             let registry = active_registry(id)?;
-            let registry = registry.borrow();
-            let handler = registry.plugins.native_apis.get(&name).ok_or_else(|| {
-                SteelErr::new(ErrorKind::Generic, format!("unknown native API: {name}"))
-            })?;
+            let ApiHandler::Native(handler) = registry
+                .borrow()
+                .plugins
+                .api(&name)
+                .map_err(script_error)?
+                .clone()
+            else {
+                return Err(SteelErr::new(
+                    ErrorKind::Generic,
+                    format!("expected a native API: {name}"),
+                ));
+            };
             handler(argument.0).map(Json).map_err(script_error)
         },
     );
@@ -275,7 +264,7 @@ fn register_cli(engine: &mut Engine, id: usize) {
     );
 }
 
-fn script_error(error: anyhow::Error) -> SteelErr {
+pub(super) fn script_error(error: anyhow::Error) -> SteelErr {
     SteelErr::new(ErrorKind::Generic, format!("{error:#}"))
 }
 
@@ -286,14 +275,8 @@ fn register_statusline(engine: &mut Engine, id: usize) {
          components: Vec<String>,
          elements: Vec<SteelVal>|
          -> steel::rvals::Result<StatuslineRegion> {
-            if !function.is_function() {
-                return Err(SteelErr::new(
-                    ErrorKind::TypeMismatch,
-                    "statusline region requires a function".into(),
-                ));
-            }
             Ok(StatuslineRegion {
-                handler: Handler { function },
+                handler: Handler::new(function)?,
                 components,
                 elements: elements
                     .into_iter()
@@ -351,7 +334,7 @@ fn register_statusline(engine: &mut Engine, id: usize) {
                 .borrow()
                 .statusline_components
                 .get(&name)
-                .map(|handler| handler.function.clone())
+                .map(Handler::function)
                 .ok_or_else(|| {
                     SteelErr::new(
                         ErrorKind::Generic,
@@ -580,16 +563,16 @@ fn register_commands(engine: &mut Engine, id: usize) {
     for (registration, command_line) in [("%register-command", true), ("%register-action", false)] {
         engine.register_fn(
             registration,
-            move |name: SteelVal,
+            move |owner: SteelVal,
+                  name: SteelVal,
                   scope: SteelVal,
                   description: String,
                   handler: SteelVal,
                   selected_lines: bool|
                   -> steel::rvals::Result<()> {
-                let name = name_string(name)?;
                 let scope = command_scope(scope)?;
                 let implementation = if handler.is_function() {
-                    let handler = Handler { function: handler };
+                    let handler = Handler::new(handler)?;
                     if selected_lines {
                         CommandImplementation::SelectedLines(handler)
                     } else {
@@ -609,6 +592,7 @@ fn register_commands(engine: &mut Engine, id: usize) {
 
                 let registry = registry_for(id)?;
                 let mut registry = registry.borrow_mut();
+                let name = plugins::command_name(&registry, &owner, name)?;
                 if command_line {
                     registry
                         .plugins
@@ -624,14 +608,18 @@ fn register_commands(engine: &mut Engine, id: usize) {
     }
 
     engine.register_fn(
-        "register-buffer-command",
-        move |name: SteelVal,
+        "%register-buffer-command",
+        move |owner: SteelVal,
+              name: SteelVal,
               description: String,
               kind: SteelVal,
               event: SteelVal|
               -> steel::rvals::Result<()> {
-            registry_for(id)?.borrow_mut().plugins.buffer_command(
-                &name_string(name)?,
+            let registry = registry_for(id)?;
+            let mut registry = registry.borrow_mut();
+            let name = plugins::command_name(&registry, &owner, name)?;
+            registry.plugins.buffer_command(
+                &name,
                 &description,
                 &name_string(kind)?,
                 &name_string(event)?,
@@ -672,8 +660,10 @@ fn register_keymap(engine: &mut Engine, id: usize) {
     engine.register_fn(
         "%register-key-scope",
         move |scope: SteelVal, label: String| -> steel::rvals::Result<()> {
-            registry_for(id)?
-                .borrow_mut()
+            let registry = registry_for(id)?;
+            let mut registry = registry.borrow_mut();
+            registry.runtime.require_outside_transaction()?;
+            registry
                 .plugins
                 .keymap
                 .register_scope(&name_string(scope)?, &label);
@@ -737,8 +727,10 @@ fn register_keymap(engine: &mut Engine, id: usize) {
     engine.register_fn(
         "register-mode",
         move |kind: SteelVal, name: SteelVal| -> steel::rvals::Result<()> {
-            registry_for(id)?
-                .borrow_mut()
+            let registry = registry_for(id)?;
+            let mut registry = registry.borrow_mut();
+            registry.runtime.require_outside_transaction()?;
+            registry
                 .plugins
                 .mode(&name_string(kind)?, &name_string(name)?);
 
@@ -755,6 +747,7 @@ fn register_host_bindings(engine: &mut Engine, id: usize) {
             let field = name_string(field)?;
             let registry = registry_for(id)?;
             let mut registry = registry.borrow_mut();
+            registry.runtime.require_outside_transaction()?;
             registry.plugins.register_context(&kind, &field, events);
 
             Ok(())
@@ -769,6 +762,7 @@ fn register_host_bindings(engine: &mut Engine, id: usize) {
             let registry = registry_for(id)?;
             let registry = registry.borrow();
 
+            registry.runtime.require_outside_transaction()?;
             Json((registry.host)(operation, argument)).into_steelval()
         },
     );
@@ -778,7 +772,7 @@ pub(super) fn remove(id: usize) {
     REGISTRIES.with_borrow_mut(|registries| registries.remove(&id));
 }
 
-fn registry_for(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> {
+pub(super) fn registry_for(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> {
     REGISTRIES
         .with_borrow(|registries| registries.get(&id).and_then(Weak::upgrade))
         .ok_or_else(|| {
@@ -791,8 +785,9 @@ fn registry_for(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> 
 
 // A candidate configuration shares native plugins with the active session,
 // but it can still fail validation and be discarded.
-fn active_registry(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> {
+pub(super) fn active_registry(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> {
     let registry = registry_for(id)?;
+    registry.borrow().runtime.require_outside_transaction()?;
     if registry.borrow().configuration_open {
         return Err(SteelErr::new(
             ErrorKind::Generic,
@@ -802,8 +797,11 @@ fn active_registry(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>
     Ok(registry)
 }
 
-fn configuration_registry(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> {
+pub(super) fn configuration_registry(
+    id: usize,
+) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> {
     let registry = registry_for(id)?;
+    registry.borrow().runtime.require_outside_transaction()?;
     if !registry.borrow().configuration_open {
         return Err(SteelErr::new(
             ErrorKind::Generic,

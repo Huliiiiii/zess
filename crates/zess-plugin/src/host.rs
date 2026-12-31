@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zess_ui::DisplayRow;
 
-use crate::{BufferId, IndexRepresentation};
+use crate::{BufferId, IndexRepresentation, SelectedLines};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,9 +29,28 @@ impl MiniBufferMode {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionRequest {
+    OpenDraft {
+        namespace: String,
+        key: String,
+        initial_text: String,
+        on_save: String,
+        context: Value,
+    },
+    ReleaseDraft {
+        namespace: String,
+        key: String,
+        id: BufferId,
+        version: u64,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostRequest {
+    #[serde(skip)]
+    Session(SessionRequest),
     PreviewGroup {
         panes: Vec<PreviewPane>,
         layout: PreviewLayout,
@@ -73,6 +92,7 @@ pub enum HostRequest {
         #[serde(default)]
         line: usize,
     },
+    OpenSource(SelectedLines),
     OpenFile {
         path: String,
         #[serde(default)]

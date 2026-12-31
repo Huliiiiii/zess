@@ -4234,11 +4234,14 @@ name = "zess-script"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "helix-core",
  "serde_json",
  "steel-core",
  "zess-filter",
  "zess-platform",
  "zess-plugin",
+ "zess-protocol",
+ "zess-text",
  "zess-ui",
  "zess-wisp",
 ]

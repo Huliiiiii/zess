@@ -108,14 +108,22 @@ impl Workbench {
                         unreachable!("the document belongs to a live editor");
                     };
                     let buffer = doc.pane().buffer_id;
-                    let title = self
-                        .documents
-                        .text(buffer)
-                        .and_then(zess_text::TextBuffer::path)
-                        .map_or_else(
-                            || "Temporary document".into(),
-                            |path| path.display().to_string(),
-                        );
+                    let title = if let Some(BufferKind::Draft { key }) = state
+                        .buffers
+                        .iter()
+                        .find(|summary| summary.id == buffer)
+                        .map(|summary| &summary.kind)
+                    {
+                        key.clone()
+                    } else {
+                        self.documents
+                            .text(buffer)
+                            .and_then(zess_text::TextBuffer::path)
+                            .map_or_else(
+                                || "Temporary document".into(),
+                                |path| path.display().to_string(),
+                            )
+                    };
                     (title, self.documents.is_modified(buffer, state))
                 }
                 LayerContent::Draft { .. } => ("Draft".into(), true),

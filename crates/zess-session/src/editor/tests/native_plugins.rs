@@ -492,6 +492,7 @@ fn files_save_reports_partial_failure_and_retries_pending_page_operations() {
         let input = subscribe_files_page(&mut session, page_id, None);
         stage_files_page_save(&mut session, &input);
         let save = CommandAction::Invoke {
+            document: None,
             target: CommandTarget::Page {
                 subscription_id: 1,
                 input,
@@ -584,6 +585,7 @@ fn view_targeted_files_save_reports_the_filesystem_error_and_preserves_pending_o
         let view_id = session.client_state.focus;
         let files = session.client_state.views[&view_id].location.buffer;
         let save = CommandAction::Invoke {
+            document: None,
             target: CommandTarget::View {
                 view_id,
                 buffer_id: files,

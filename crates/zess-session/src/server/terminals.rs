@@ -129,7 +129,7 @@ impl Terminals {
         session.select_client(client, None);
         session.cancel_command_confirmation();
         session.cancel_commit_editor();
-        session.cancel_review_jump();
+        session.cancel_source_jump();
         let workspace_view = self.clients[client].workspace_view.as_ref();
         connection.detach_resources(session, workspace_view, |id| {
             operations.retains_page_document(id)

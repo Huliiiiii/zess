@@ -64,6 +64,10 @@ impl Session {
             self.document_visible_to_client(buffer),
             "document is private to another client"
         );
+        if self.drafts.contains(buffer) {
+            self.close_draft(buffer, true)?;
+            return Ok(CommandOutcome::PageDocumentClosed { buffer_id: buffer });
+        }
         let editing = self.client_state.stack_documents.contains(&buffer)
             || self
                 .parked_clients
@@ -252,6 +256,10 @@ impl Session {
         path: Option<&str>,
     ) -> Result<&mut TextBuffer> {
         ensure!(
+            !self.drafts.contains(buffer),
+            "drafts cannot be written to disk"
+        );
+        ensure!(
             path.is_none() || self.client_state.commit_message_buffer() != Some(buffer),
             "save the Git commit message to its original file"
         );
@@ -287,6 +295,10 @@ impl Session {
             text.document_version() == version,
             "buffer version changed; refresh before saving"
         );
+        if self.drafts.contains(buffer) {
+            ensure!(path.is_none(), "drafts cannot be written to disk");
+            return self.save_draft(buffer, version);
+        }
         let saved = self.write_document(buffer, path)?.document_version();
         self.language_server_saved(buffer);
         self.services.borrow_mut().invalidate_fs();

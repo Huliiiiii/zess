@@ -145,6 +145,7 @@ impl Client {
         self.command(
             1,
             CommandAction::Invoke {
+                document: None,
                 target: CommandTarget::Page {
                     subscription_id: 1,
                     input,
@@ -327,6 +328,7 @@ fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
     client.command(
         1,
         CommandAction::Invoke {
+            document: None,
             target: CommandTarget::Document { buffer_id },
             name: "outline".into(),
             argument: json!({}),
@@ -380,6 +382,7 @@ fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
     client.command(
         2,
         CommandAction::Invoke {
+            document: None,
             target: CommandTarget::Page {
                 subscription_id: 2,
                 input: PageCommandInput {
@@ -689,6 +692,7 @@ fn the_sidebar_saves_selected_files_before_staging_and_requires_a_current_select
         client.command(
             id,
             CommandAction::Invoke {
+                document: None,
                 target: CommandTarget::Page {
                     subscription_id: 1,
                     input,
@@ -954,6 +958,7 @@ fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged(
         client.command(
             1,
             CommandAction::Invoke {
+                document: None,
                 target: CommandTarget::Page {
                     subscription_id: 1,
                     input,
@@ -1348,6 +1353,7 @@ fn a_files_edit_publishes_the_modified_model_before_its_result() {
     client.command(
         1,
         CommandAction::Invoke {
+            document: None,
             target: CommandTarget::Page {
                 subscription_id: 1,
                 input,
@@ -1582,6 +1588,7 @@ fn a_disconnected_discard_confirmation_cannot_confirm_the_reconnected_page() {
     };
     let input = first.subscribe(1, page_id, "git-sidebar", "file:note.txt");
     let discard = |subscription_id, input| CommandAction::Invoke {
+        document: None,
         target: CommandTarget::Page {
             subscription_id,
             input,
@@ -1691,6 +1698,7 @@ fn detaching_a_terminal_keeps_other_terminals_page_subscriptions_active() {
     let first_input = first.subscribe(1, first_page, "files", "first.txt");
     let second_input = second.subscribe(1, second_page, "files", "second.txt");
     let open = |input| CommandAction::Invoke {
+        document: None,
         target: CommandTarget::Page {
             subscription_id: 1,
             input,

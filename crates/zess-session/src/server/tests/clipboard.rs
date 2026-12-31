@@ -78,6 +78,7 @@ impl Client {
             request_id,
             server_instance: self.instance.clone(),
             action: CommandAction::Invoke {
+                document: None,
                 target: self.target.clone(),
                 name: name.into(),
                 argument: serde_json::json!({}),
@@ -480,6 +481,7 @@ fn files_and_git_yanks_deliver_the_copied_values_to_the_requesting_client() {
             request_id,
             server_instance: client.instance.clone(),
             action: CommandAction::Invoke {
+                document: None,
                 target: CommandTarget::Page {
                     subscription_id: id,
                     input: command_input,

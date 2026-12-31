@@ -21,6 +21,7 @@ fn focused_invocation(state: &SessionSnapshot, name: &str) -> CommandAction {
         .find(|view| Some(view.view_id) == state.focused_view)
         .expect("the test command requires a focused view");
     CommandAction::Invoke {
+        document: None,
         target: CommandTarget::View {
             view_id: view.view_id,
             buffer_id: view.buffer_id,

@@ -191,3 +191,50 @@ fn a_review_jump_selects_whole_lines_only_in_the_verified_document_version() {
         }
     }
 }
+
+#[test]
+fn only_the_current_page_selection_can_start_a_source_jump() {
+    let mut terminal = Terminal::document("first\nlast");
+    let subscription_id = terminal.open_files(vec![item("A"), item("B")], vec![]);
+    terminal.native("data.move-down");
+    let current = terminal.last_update(subscription_id).1.generation;
+    let lines = zess_plugin::SelectedLines {
+        source: zess_plugin::SourceRevision::Head {
+            path: "note".into(),
+        },
+        start_line: 2,
+        end_line: 2,
+        code: "original".into(),
+    };
+    for generation in [0, current] {
+        let effects = terminal
+            .workbench
+            .apply_resource(
+                ResourceUpdate {
+                    subscription_id,
+                    generation,
+                    kind: ResourceUpdateKind::Page,
+                    cache: Default::default(),
+                    document: None,
+                    document_scoped: false,
+                    metadata: None,
+                    output: PluginOutput {
+                        requests: vec![HostRequest::OpenSource(lines.clone())],
+                        ..Default::default()
+                    },
+                },
+                &terminal.state,
+            )
+            .unwrap();
+        if generation == current {
+            assert!(matches!(effects.as_slice(), [Effect::DocumentJump {
+                action: CommandAction::Request {
+                    request: HostRequest::OpenSource(selected),
+                    target: CommandTarget::Page { subscription_id: id, .. },
+                }, ..
+            }] if *id == subscription_id && *selected == lines));
+        } else {
+            assert!(effects.is_empty());
+        }
+    }
+}

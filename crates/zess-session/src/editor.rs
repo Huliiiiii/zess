@@ -42,6 +42,7 @@ mod confirmation;
 mod context;
 mod diff;
 mod document;
+mod draft;
 mod files;
 mod git_command;
 mod git_patch;
@@ -55,6 +56,7 @@ mod resources;
 #[path = "restart.rs"]
 mod restart;
 mod review;
+mod script;
 mod semantic;
 mod snapshot;
 mod status;
@@ -620,11 +622,13 @@ impl Prompt {
 struct ClientState {
     fs_revision: u64,
     review_revision: u64,
+    plugin_revision: u64,
     review_drafts: Option<review::ReviewDrafts>,
-    review_jump: Option<review::PendingJump>,
+    source_jump: Option<review::PendingJump>,
     resources: resources::Subscriptions,
     client_workspace: zess_protocol::ClientWorkspace,
     stack_documents: HashSet<BufferId>,
+    open_drafts: HashSet<BufferId>,
     client_actions: Vec<zess_protocol::ClientAction>,
     directory_discovery: Option<zess_services::GitDiscoveryTask>,
     views: pages::Store,
@@ -718,6 +722,7 @@ pub struct Session {
     parked_clients: HashMap<String, ClientState>,
     detached_reviews: VecDeque<review::ReviewDrafts>,
     deferred_page_editors: VecDeque<review::DeferredPageEditor>,
+    drafts: draft::Drafts,
 }
 
 fn private_buffer(
@@ -741,6 +746,8 @@ fn private_buffer(
 
 pub(crate) struct SharedChanges {
     review_revision: u64,
+    plugin_revision: u64,
+    plugin_errors: Vec<zess_error::ErrorReport>,
     filesystem: u64,
     file_changed: bool,
     syntax_changed: bool,
@@ -817,6 +824,7 @@ impl Session {
             parked_clients: HashMap::new(),
             detached_reviews: VecDeque::new(),
             deferred_page_editors: VecDeque::new(),
+            drafts: draft::Drafts::default(),
             client_state: ClientState {
                 width: 80,
                 height: 24,
@@ -956,6 +964,9 @@ impl Session {
     }
 
     pub(crate) fn document_visible_to_client(&self, buffer: BufferId) -> bool {
+        if self.drafts.contains(buffer) {
+            return self.client_state.open_drafts.contains(&buffer);
+        }
         !self
             .parked_clients
             .values()
@@ -1009,7 +1020,8 @@ impl Session {
     }
 
     fn has_non_document_changes(&self) -> bool {
-        !self.deferred_page_editors.is_empty()
+        self.drafts.modified(&self.buffers)
+            || !self.deferred_page_editors.is_empty()
             || self.client_state.has_review_drafts()
             || self.other_review_drafts()
             || self.client_state.resources.modified()
@@ -1123,7 +1135,18 @@ impl Session {
                 syntax_changed |= text.poll_syntax();
             }
         }
+        let (plugin_revision, plugin_errors) = self.scripts.as_mut().map_or_default(|runtime| {
+            runtime.refresh_notifications();
+            let errors = runtime
+                .take_event_errors()
+                .into_iter()
+                .map(zess_error::ErrorReport::message)
+                .collect();
+            (runtime.state_revision(), errors)
+        });
         SharedChanges {
+            plugin_revision,
+            plugin_errors,
             filesystem: self.services.borrow().fs_revision(),
             review_revision: self.builtins.review.borrow().revision(),
             file_changed,
@@ -1180,8 +1203,20 @@ impl Session {
         self.client_state.fs_revision = shared.filesystem;
         let review_changed = shared.review_revision != self.client_state.review_revision;
         self.client_state.review_revision = shared.review_revision;
-        self.poll_review_jump();
+        self.poll_source_jump();
         self.tick_resources(filesystem_changed, review_changed);
+        let previous = std::mem::replace(
+            &mut self.client_state.plugin_revision,
+            shared.plugin_revision,
+        );
+        let plugins_changed = previous != shared.plugin_revision;
+        if plugins_changed {
+            self.refresh_plugin_views(previous);
+        }
+        self.client_state
+            .status
+            .errors
+            .extend_from_slice(&shared.plugin_errors);
         let notified = self.notify_filesystem_changes(filesystem_changed);
         let now = Instant::now();
         let due = self
@@ -1213,8 +1248,31 @@ impl Session {
             || shared.file_changed
             || filesystem_changed
             || review_changed
+            || plugins_changed
+            || !shared.plugin_errors.is_empty()
             || notified
             || !due.is_empty()
+    }
+
+    fn refresh_plugin_views(&mut self, since: u64) {
+        let Some(runtime) = &self.scripts else { return };
+        let views = self
+            .client_state
+            .views
+            .iter()
+            .filter_map(|(&id, view)| {
+                let Buffer::Data { kind, .. } = &self.buffers[&view.location.buffer] else {
+                    return None;
+                };
+                runtime.page_changed_since(kind, since).then_some(id)
+            })
+            .collect::<Vec<_>>();
+        for id in views {
+            if let Err(error) = self.dispatch(id, "refresh", Value::Null) {
+                self.client_state.status =
+                    SessionStatus::from_error(&error.context("plugin refresh"));
+            }
+        }
     }
 
     fn notify_filesystem_changes(&mut self, filesystem_changed: bool) -> bool {
@@ -1360,9 +1418,11 @@ impl Session {
     }
 
     fn is_switchable_buffer(&self, id: BufferId) -> bool {
-        self.buffers
-            .get(&id)
-            .is_some_and(|buffer| !buffer.is_preview())
+        !self.drafts.contains(id)
+            && self
+                .buffers
+                .get(&id)
+                .is_some_and(|buffer| !buffer.is_preview())
             && !private_buffer(&self.client_state.views, &self.client_state.resources, id)
             && self.document_visible_to_client(id)
     }
@@ -2724,7 +2784,8 @@ impl Session {
                 name: id.as_str(),
                 argument: Some(argument.trim()),
             };
-            let command = self.resolve_command(invocation.name, &invocation.script_argument());
+            let command =
+                self.resolve_command(invocation.name, &invocation.script_argument(), None);
             self.execute_view_command(origin, command)
         })();
         if result.is_err() && self.active_prompt().is_none() {
@@ -3428,6 +3489,10 @@ impl Session {
                     .context("view options must be an object")?;
                 Self::configure_view(runtime, kind, overrides, options)?;
             }
+            HostRequest::Session(request) => self.session_request(request)?,
+            HostRequest::OpenSource(lines) => {
+                self.start_source_jump(lines)?;
+            }
             HostRequest::OpenFile { path, line } => self.open_plugin_file(view, &path, line)?,
             HostRequest::OpenBrowserSource { path, line } => {
                 self.open_browser_source(view, &path, line)?;
@@ -3922,7 +3987,8 @@ impl Session {
 
     fn discard_scratch(&mut self, buffer: BufferId, replacement: BufferId) -> Result<()> {
         anyhow::ensure!(
-            matches!(self.buffers.get(&buffer), Some(Buffer::Text(text)) if text.path().is_none() && !text.modified()),
+            !self.drafts.contains(buffer)
+                && matches!(self.buffers.get(&buffer), Some(Buffer::Text(text)) if text.path().is_none() && !text.modified()),
             "scratch buffer is no longer empty and unnamed"
         );
         anyhow::ensure!(

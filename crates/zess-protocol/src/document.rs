@@ -26,6 +26,12 @@ pub struct DocumentOrigin {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptDocument {
+    pub version: u64,
+    pub origin: DocumentOrigin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryRevision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<crate::ProjectTransactionId>,

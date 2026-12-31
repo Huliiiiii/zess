@@ -1,9 +1,10 @@
 use super::*;
 use anyhow::ensure;
-use zess_plugin::review::{ReviewDraft, ReviewQuote, ReviewSource, ThreadId};
+use zess_plugin::review::{ReviewDraft, ThreadId};
+use zess_plugin::{SelectedLines, SourceRevision};
 use zess_protocol::CommandOutcome;
 use zess_protocol::workspace_view::{WorkspaceDraft, WorkspaceDraftTarget, WorkspaceView};
-use zess_services::{ReviewLocation, ReviewSourceTask};
+use zess_services::{SourceLocation, SourceTask};
 
 enum Handoff {
     Offered,
@@ -44,11 +45,10 @@ impl ClientState {
 
 pub(super) struct PendingJump {
     operation: String,
-    thread: ThreadId,
-    task: ReviewSourceTask,
+    task: SourceTask,
 }
 
-fn verify_lines(quote: &ReviewQuote, contents: &helix_core::Rope) -> Result<()> {
+fn verify_lines(quote: &SelectedLines, contents: &helix_core::Rope) -> Result<()> {
     ensure!(
         quote.end_line <= contents.len_lines(),
         "the quoted lines no longer exist"
@@ -250,45 +250,45 @@ impl Session {
     }
 
     pub(super) fn start_review_jump(&mut self, thread: ThreadId) -> Result<CommandOutcome> {
+        let quote = self.builtins.review.borrow().quote(thread)?.clone();
+        self.start_source_jump(quote)
+    }
+
+    pub(super) fn start_source_jump(&mut self, quote: SelectedLines) -> Result<CommandOutcome> {
         let operation = self
             .client_state
             .current_operation
             .clone()
-            .context("review navigation requires an operation")?;
-        let quote = self.builtins.review.borrow().quote(thread)?.clone();
-        let live = matches!(&quote.source, ReviewSource::Document { path }
+            .context("source navigation requires an operation")?;
+        let live = matches!(&quote.source, SourceRevision::Document { path }
             if self.workspace_document_at(&self.workspace.join(path))
                 .and_then(|id| self.document(id))
                 .is_some_and(TextBuffer::modified));
         let task = self
             .services
             .borrow_mut()
-            .start_review_source(quote, live)?;
-        self.cancel_review_jump();
+            .start_source_lookup(quote, live)?;
+        self.cancel_source_jump();
         self.client_state
             .pending_operations
             .insert(operation.clone());
-        self.client_state.review_jump = Some(PendingJump {
-            operation,
-            thread,
-            task,
-        });
+        self.client_state.source_jump = Some(PendingJump { operation, task });
         Ok(CommandOutcome::Applied)
     }
 
-    pub(crate) fn cancel_review_jump(&mut self) {
-        if let Some(jump) = self.client_state.review_jump.take() {
+    pub(crate) fn cancel_source_jump(&mut self) {
+        if let Some(jump) = self.client_state.source_jump.take() {
             self.finish_operation(
                 jump.operation,
                 CommandOutcome::Failed {
-                    error: zess_error::ErrorReport::message("review navigation cancelled"),
+                    error: zess_error::ErrorReport::message("source navigation cancelled"),
                 },
             );
         }
     }
 
-    pub(super) fn poll_review_jump(&mut self) {
-        let Some(jump) = &self.client_state.review_jump else {
+    pub(super) fn poll_source_jump(&mut self) {
+        let Some(jump) = &self.client_state.source_jump else {
             return;
         };
         let result = match jump.task.poll() {
@@ -298,34 +298,31 @@ impl Session {
         };
         let jump = self
             .client_state
-            .review_jump
+            .source_jump
             .take()
-            .expect("the completed review task still owns this jump");
+            .expect("the completed source task still owns this jump");
         let outcome = result
-            .and_then(|location| self.open_review_location(jump.thread, location))
+            .and_then(|(quote, location)| self.open_source_location(&quote, location))
             .unwrap_or_else(|error| CommandOutcome::Failed {
                 error: zess_error::ErrorReport::capture(&error),
             });
         self.finish_operation(jump.operation, outcome);
     }
 
-    fn open_review_location(
+    fn open_source_location(
         &mut self,
-        thread: ThreadId,
-        location: ReviewLocation,
+        quote: &SelectedLines,
+        location: SourceLocation,
     ) -> Result<CommandOutcome> {
-        let review = Rc::clone(&self.builtins.review);
-        let review = review.borrow();
-        let quote = review.quote(thread)?;
         let buffer_id = match location {
-            ReviewLocation::Live(path) => {
+            SourceLocation::Live(path) => {
                 let buffer = self
                     .workspace_document_at(&path)
                     .context("the quoted document is no longer open")?;
                 verify_lines(quote, self.document(buffer).unwrap().rope())?;
                 buffer
             }
-            ReviewLocation::File { path, contents } => {
+            SourceLocation::File { path, contents } => {
                 verify_lines(quote, &contents)?;
                 if let Some(buffer) = self.workspace_document_at(&path) {
                     verify_lines(quote, self.document(buffer).unwrap().rope())?;
@@ -342,14 +339,14 @@ impl Session {
                     self.register_file_buffer(text, watch)
                 }
             }
-            ReviewLocation::Snapshot(snapshot) => {
+            SourceLocation::Snapshot(snapshot) => {
                 self.snapshot_buffer(snapshot, SnapshotPresentation::Editor)
             }
         };
         self.register_workspace_buffer(buffer_id);
         let version = self
             .document(buffer_id)
-            .expect("review navigation opens a text document")
+            .expect("source navigation opens a text document")
             .document_version();
         Ok(CommandOutcome::ReviewSourceOpened {
             buffer_id,

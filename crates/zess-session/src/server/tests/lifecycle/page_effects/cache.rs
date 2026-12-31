@@ -73,6 +73,7 @@ fn directory(entry: &PageCacheEntry, path: &str) -> bool {
 
 fn file_directory_command(name: &str, generation: u64, path: &str) -> CommandAction {
     CommandAction::Invoke {
+        document: None,
         target: CommandTarget::Page {
             subscription_id: 1,
             input: PageCommandInput {
@@ -237,6 +238,7 @@ fn commit_projections_reuse_the_previously_selected_preview() {
                     request_id: RequestId(1),
                     server_instance: client.instance.clone(),
                     action: CommandAction::Invoke {
+                        document: None,
                         target: CommandTarget::Page {
                             subscription_id: 1,
                             input: PageCommandInput {

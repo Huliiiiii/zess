@@ -11,6 +11,7 @@ use steel::{rvals::Custom, steel_vm::builtin::BuiltInModule};
 use zess_plugin::{BindingCommand, ItemSelection, OUTLINE};
 
 mod configuration;
+mod plugins;
 mod status_layout;
 
 struct ScriptHost;

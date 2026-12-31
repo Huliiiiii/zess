@@ -90,6 +90,7 @@ pub(super) fn document_title<'a>(
         .filter(|s| !s.is_empty())
         .map(|title| Cow::Borrowed(relative_title(title, &state.workspace_root).unwrap_or(title)))
         .or_else(|| match &buffer?.kind {
+            BufferKind::Draft { key } => Some(Cow::Borrowed(key)),
             BufferKind::Text { path: Some(path) } => Some(
                 relative_title(path, &state.workspace_root)
                     .map_or_else(|| display_absolute_path(path), Cow::Borrowed),

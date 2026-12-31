@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use super::*;
 use zess_plugin::{StatusContent, StatusContext};
 use zess_protocol::{
@@ -632,14 +634,17 @@ impl Session {
         if let Some(pending) = &self.client_state.git_command {
             status.message.clone_from(&pending.message);
         } else if status.is_empty()
-            && self
-                .scripts
-                .as_ref()
-                .is_some_and(|runtime| runtime.editor_options().review_notifications)
+            && let Some(runtime) = &self.scripts
         {
-            let unread = self.builtins.review.borrow().unread_count();
-            if unread > 0 {
-                status.message = format!("Review · {unread} unread");
+            status.message = runtime.notifications();
+            if runtime.editor_options().review_notifications {
+                let unread = self.builtins.review.borrow().unread_count();
+                if unread > 0 {
+                    if !status.message.is_empty() {
+                        status.message.push_str(" · ");
+                    }
+                    write!(status.message, "Review · {unread} unread").unwrap();
+                }
             }
         }
         status
@@ -750,7 +755,10 @@ impl Session {
             .find_map(ClientState::commit_message_buffer);
         self.buffers
             .iter()
-            .filter(|&(&id, _)| Some(id) != other_commit)
+            .filter(|&(&id, _)| {
+                Some(id) != other_commit
+                    && (!self.drafts.contains(id) || self.client_state.open_drafts.contains(&id))
+            })
             .map(|(&id, buffer)| self.buffer_summary(id, buffer))
             .collect()
     }
@@ -758,8 +766,13 @@ impl Session {
     fn buffer_summary(&self, id: BufferId, buffer: &Buffer) -> zess_protocol::BufferSummary {
         let (kind, modified) = match buffer {
             Buffer::Text(text) => (
-                zess_protocol::BufferKind::Text {
-                    path: text.path().map(|path| path.to_string_lossy().into_owned()),
+                match self.drafts.key(id) {
+                    Some(key) => zess_protocol::BufferKind::Draft {
+                        key: key.to_owned(),
+                    },
+                    None => zess_protocol::BufferKind::Text {
+                        path: text.path().map(|path| path.to_string_lossy().into_owned()),
+                    },
                 },
                 text.modified(),
             ),

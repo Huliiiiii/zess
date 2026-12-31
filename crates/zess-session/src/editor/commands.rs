@@ -873,12 +873,12 @@ impl Session {
         &mut self,
         name: &str,
         argument: &Value,
+        source: Option<(
+            &zess_protocol::CommandTarget,
+            Option<&zess_protocol::document::ScriptDocument>,
+        )>,
     ) -> Result<CommandOutput> {
-        let output = self
-            .scripts
-            .as_mut()
-            .context("plugin runtime unavailable")?
-            .command(name, argument)?;
+        let output = self.script_command(name, argument, source)?;
         if let CommandOutput::Request(request) = &output
             && self.blocks_script_confirmation(request)
         {
@@ -974,7 +974,7 @@ impl Session {
                     )
                 })?;
             }
-            self.resolve_command(name, argument)
+            self.resolve_command(name, argument, None)
         })();
         self.execute_view_command(origin, command)
     }

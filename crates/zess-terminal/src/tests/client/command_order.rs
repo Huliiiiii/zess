@@ -193,6 +193,7 @@ fn the_manager_keeps_files_until_all_edits_finish() {
         )
         .unwrap();
     let delete = CommandAction::Invoke {
+        document: None,
         target: workbench.pages.command_target(None).unwrap(),
         name: "files.delete".into(),
         argument: serde_json::Value::Null,

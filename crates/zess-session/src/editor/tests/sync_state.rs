@@ -309,6 +309,7 @@ fn clipboard_paste_operations_finish_only_after_the_read_reply() {
     let buffer_id = session.client_state.views[&view_id].location.buffer;
     let target = CommandTarget::View { view_id, buffer_id };
     let paste = CommandAction::Invoke {
+        document: None,
         target: target.clone(),
         name: "paste-after".into(),
         argument: json!({}),
@@ -363,6 +364,7 @@ fn clipboard_paste_operations_finish_only_after_the_read_reply() {
         session.begin_operation(
             "move",
             &CommandAction::Invoke {
+                document: None,
                 target,
                 name: "move-left".into(),
                 argument: json!({})
@@ -389,6 +391,7 @@ fn cancelled_clipboard_reads_cannot_change_text_after_late_replies() {
         session.begin_operation(
             "paste",
             &CommandAction::Invoke {
+                document: None,
                 target: CommandTarget::View {
                     view_id,
                     buffer_id: buffer

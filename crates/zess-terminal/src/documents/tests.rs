@@ -30,6 +30,31 @@ fn open() -> Documents {
 }
 
 #[test]
+fn reopening_a_shared_document_advances_past_the_previous_save_receipt() {
+    let mut docs = open();
+    let saved = docs.save(7, None, None).unwrap();
+    assert!(matches!(
+        docs.requests().as_slice(),
+        [DocumentRequest::Save { .. }]
+    ));
+    docs.receive(DocumentEvent::Saved {
+        buffer_id: 7,
+        sequence: saved,
+        version: 18,
+    });
+    docs.retain(&[]);
+    docs.open(7);
+    assert_eq!(docs.requests(), [DocumentRequest::Read { buffer_id: 7 }]);
+    docs.receive(DocumentEvent::Snapshot(snapshot(19, "远端")));
+    docs.execute(7, 12, TextCommand::Append).unwrap();
+    docs.input(7, 12, "!").unwrap();
+    assert!(matches!(
+        docs.requests().as_slice(),
+        [DocumentRequest::Edit { sequence, base_version: 19, .. }] if *sequence > saved
+    ));
+}
+
+#[test]
 fn reopening_a_submitted_discard_waits_for_the_fresh_document_before_editing() {
     let mut docs = open();
     docs.reload_submitted(7);

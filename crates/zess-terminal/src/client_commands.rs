@@ -186,6 +186,7 @@ struct QueuedCommand {
 enum QueuedAction {
     Command(CommandAction, OperationCompletion),
     Format(LanguageSource),
+    Script(workbench::PendingScript),
     Reload(u64),
 }
 
@@ -198,6 +199,13 @@ impl QueuedAction {
     ) -> Option<(CommandAction, OperationCompletion)> {
         Some(match self {
             Self::Command(action, completion) => (action, completion),
+            Self::Script(script) => {
+                let Some(action) = script.prepare(&workbench.documents) else {
+                    ui.show_notice("Script command cancelled because the source document changed");
+                    return None;
+                };
+                (action, OperationCompletion::None)
+            }
             Self::Format(source) => {
                 let buffer_id = source.pane.buffer_id;
                 let Some(version) = workbench
@@ -500,6 +508,14 @@ impl ClientCommands {
         });
     }
 
+    pub(super) fn enqueue_script(&mut self, script: workbench::PendingScript) {
+        self.queued.push_back(QueuedCommand {
+            interaction: self.interaction,
+            scope: CommandScope::Document(script.buffer_id()),
+            action: QueuedAction::Script(script),
+        });
+    }
+
     pub(super) fn enqueue_format(&mut self, source: LanguageSource) {
         self.queued.push_back(QueuedCommand {
             interaction: self.interaction,
@@ -722,9 +738,9 @@ impl ClientCommands {
                 CommandScope::Document(buffer) => {
                     let ready = match &command.action {
                         QueuedAction::Reload(_) => workbench.documents.reload_ready(buffer),
-                        QueuedAction::Command(..) | QueuedAction::Format(_) => {
-                            workbench.documents.command_ready(buffer)
-                        }
+                        QueuedAction::Command(..)
+                        | QueuedAction::Format(_)
+                        | QueuedAction::Script(_) => workbench.documents.command_ready(buffer),
                     };
                     // A queued exit can be waiting on the command that requested this file.
                     let finishes_file_layer = matches!(

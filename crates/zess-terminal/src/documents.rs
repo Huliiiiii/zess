@@ -149,7 +149,7 @@ impl Replica {
         self.text.history_revision()
     }
 
-    fn new(snapshot: &DocumentSnapshot, mut text: TextBuffer) -> Result<Self> {
+    fn new(snapshot: &DocumentSnapshot, mut text: TextBuffer, last_sequence: u64) -> Result<Self> {
         text.restore_history(&snapshot.history)?;
         Ok(Self {
             text,
@@ -159,7 +159,7 @@ impl Replica {
             views: BTreeSet::new(),
             version: snapshot.version,
             modified: snapshot.modified,
-            last_sequence: 0,
+            last_sequence,
             pending: VecDeque::new(),
             observed: None,
             recovery: Recovery::Ready,
@@ -435,6 +435,7 @@ pub(crate) struct Documents {
     inlay_hints: inlay_hints::InlayHints,
     index: Rc<()>,
     copies: BTreeMap<u64, Replica>,
+    retired_sequence: u64,
     closed: BTreeMap<u64, ClosedEdits>,
     // Open documents remain subscribed until their workspace buffer closes.
     subscriptions: BTreeMap<u64, SubscriptionRead>,
@@ -547,6 +548,7 @@ impl Documents {
             if buffers.contains(id) {
                 return true;
             }
+            self.retired_sequence = self.retired_sequence.max(doc.last_sequence);
             if doc.has_pending() {
                 self.closed.insert(
                     *id,
@@ -694,7 +696,8 @@ impl Documents {
             }
             result
         } else {
-            let mut doc = Replica::new(&snapshot, self.draft(&snapshot.text))?;
+            let mut doc =
+                Replica::new(&snapshot, self.draft(&snapshot.text), self.retired_sequence)?;
             let notice = doc.metadata(&snapshot);
             self.copies.insert(id, doc);
             Ok(notice)

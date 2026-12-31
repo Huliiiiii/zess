@@ -170,3 +170,73 @@ fn review_navigation_rejects_matching_text_outside_the_workspace() {
     assert!(matches!(outcome, CommandOutcome::Failed { .. }));
     assert_eq!(session.snapshot().buffers, before.buffers);
 }
+
+#[test]
+fn a_script_can_reopen_frozen_lines_from_an_unsaved_document() {
+    let fixture = Fixture::new();
+    let path = fixture.write("note", "first\nlast");
+    let config = fixture.write(
+        "init.w",
+        r#"
+require "zess/ui"
+define saved #f
+register-command "remember" 'workspace "Remember selected lines"
+  selected-lines
+    lambda : input
+      set! saved : get input 'selected_lines
+      . null
+register-command "revisit" 'workspace "Open remembered lines"
+  lambda : input
+    request-open-source saved
+"#,
+    );
+    let mut session = Session::new(fixture.0.clone(), &[path], Some(config)).unwrap();
+    let buffer_id = session.snapshot().views[0].buffer_id;
+    let target = zess_protocol::CommandTarget::Document { buffer_id };
+    for key in ["i", "!", "Esc"] {
+        session.input(key);
+    }
+    let save = CommandAction::Invoke {
+        document: None,
+        target: target.clone(),
+        name: "remember".into(),
+        argument: json!({"selected_lines": {
+            "source": {"kind": "document", "path": "note"},
+            "start_line": 1, "end_line": 1, "code": "!first\n"
+        }}),
+    };
+    assert_eq!(
+        session.begin_operation("save", &save),
+        Some(CommandOutcome::Applied)
+    );
+    session.input("j");
+    let revisit = CommandAction::Invoke {
+        document: None,
+        target: target.clone(),
+        name: "revisit".into(),
+        argument: json!({}),
+    };
+    let Some(CommandOutcome::ClientRequest { request }) =
+        session.begin_operation("revisit", &revisit)
+    else {
+        panic!("the script should return a source request");
+    };
+    let action = CommandAction::Request { target, request };
+    let action = serde_json::from_value(serde_json::to_value(action).unwrap()).unwrap();
+    assert!(session.begin_operation("open", &action).is_none());
+    wait_until(&mut session, |session| {
+        !session.client_state.operation_completions.is_empty()
+    });
+    assert_eq!(
+        session.take_operation_completions(),
+        [(
+            "open".into(),
+            CommandOutcome::ReviewSourceOpened {
+                buffer_id,
+                version: session.document(buffer_id).unwrap().document_version(),
+                start_line: 1,
+                end_line: 1,
+            }
+        )]
+    );
+}

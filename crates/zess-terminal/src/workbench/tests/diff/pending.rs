@@ -22,6 +22,7 @@ fn wait_for_prediction(workbench: &mut Workbench, buffer: u64) {
 
 fn file_command(workbench: &Workbench, name: &str) -> CommandAction {
     CommandAction::Invoke {
+        document: None,
         target: workbench
             .git
             .as_ref()

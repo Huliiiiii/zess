@@ -124,6 +124,7 @@ fn staging_the_selected_file_finishes_after_its_page_detaches() {
         session.begin_operation(
             "stage",
             &CommandAction::Invoke {
+                document: None,
                 target: CommandTarget::Page {
                     subscription_id,
                     input: command_input,
@@ -179,6 +180,7 @@ fn staging_requires_the_invoked_selection_to_match_the_current_git_status() {
     };
     let generation = input.generation + 1;
     let stage_action = |selection, revision| CommandAction::Invoke {
+        document: None,
         target: CommandTarget::Page {
             subscription_id,
             input: PageCommandInput {

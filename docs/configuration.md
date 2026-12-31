@@ -226,6 +226,95 @@ Linux 终端普通复制通过 OSC 52 交给终端，需终端支持并允许该
 
 当前块已暂存时，直接前进，不写入。选区内只有已暂存行、未改动的上下文，或两者混合时，清除选区并直接前进，不写入。没有下一处未暂存的改动时，光标留在原位。按 `Space g u` 取消暂存，操作范围同样由当前块或选区决定，完成后不自动前进。
 
+## 编写插件
+
+### 注册命令、API 和事件
+
+在配置目录中创建 `.w` 模块，并从 `init.w` 用 `require` 加载。`register-plugin` 为插件分配身份；注册成员时传入这个身份。原生插件和脚本插件共用命名空间，插件名不能重复。命令和 API 可以同名，调用时都使用 `插件名@成员名`。
+
+下面的模块注册一个计数器。保存为 `counter.w`，在 `init.w` 中加入 `require "counter"`，加载后执行 `:counter@increment`，状态栏会显示新的计数。
+
+```wisp
+register-plugin "counter"
+  lambda : plugin
+    register-api plugin "increment"
+      lambda : ignored
+        plugin-transaction plugin
+          lambda : tx
+            let
+              : next : + 1 : transaction-get tx 'count 0
+              transaction-set! tx 'count next
+              publish plugin "changed" next
+              . next
+    register-command plugin "increment" 'workspace "Increment counter"
+      lambda : input
+        api-call "counter@increment" #f
+subscribe-event "counter@changed"
+  lambda : count
+    . null
+```
+
+`register-api` 的回调接收一个参数，`api-call` 返回回调结果；它也可以调用原生插件的 API。`publish` 发布插件事件，`subscribe-event` 订阅完整事件名。事务中的事件在提交后发送；订阅者失败不会撤销已提交的事务。`register-event` 和 `event-emit` 则用于按名称调用单个事件处理函数。
+
+`plugin-state` 读取插件在当前 Session 的状态，`plugin-transaction` 中用 `transaction-get` 和 `transaction-set!` 一起更新状态。事务失败时状态和待发布事件都不会提交；事务内不能嵌套事务或执行宿主副作用。插件状态和事件参数须使用可复制的数据，不能使用过程等运行时句柄。带批次 ID 的事务还要求 payload 和 update 返回值使用可复制的数据。需要对重试去重时，使用 `plugin-transaction plugin batch-id payload update`：同一插件的非空字符串 batch ID 和相同 payload 返回原结果，不再执行 update；同一 ID 对应不同 payload 会报错。配置重载时，同名插件继承原有状态和批次回执；Session 结束后这些数据不保留。
+
+### 操作当前页面和共享草稿
+
+命令可以读取调用它的当前文档或数据页。文本页的 `selection` 是文本选区；数据页的选区可通过 `zess/buffer` 的 `selection-primary` 和 `selection-selected` 读取 item ID。以下模块在文本页中把当前选区替换成 `example`；保存为 `example-edit.w`，加载后在文本页执行 `:example-edit@replace`，可用一次撤销恢复。
+
+```wisp
+register-plugin "example-edit"
+  lambda : plugin
+    register-command plugin "replace" 'workspace "Replace selection"
+      lambda : input
+        let
+          : selected : selection : current-page
+          edit : replace selected "example"
+```
+
+用 `snapshot (page-buffer (current-page))` 取得当前文档快照。`snapshot-text`、`snapshot-version` 和 `snapshot-readonly?` 读取快照；`snapshot-range snapshot start end` 按从 0 开始的字符偏移创建范围，包含 start、不包含 end。`selection-text`、`selection-ranges` 和 `selection-primary-index` 读取文本选区。`track-selection` 返回跟踪句柄，随后在同一 Buffer 中用 `tracked-selection` 取得原选区随编辑移动后的位置。`edit` 接收一个 `replace` 或它们组成的列表；同一命令中的编辑都基于命令开始时的快照，一次提交、一次撤销。范围须来自当前版本，过期、重叠、越界或只读时编辑失败。
+
+需要保留代码来源时，用 `selected-lines` 包装命令处理函数，再从输入的 `selected_lines` 取得引用；`request-open-source` 使用该引用返回来源。将下面的代码加入已加载模块，在文本或 Diff 中选择同一文件、同一侧的连续代码行，执行 `:remember-source`；之后执行 `:revisit-source` 返回该位置。
+
+```wisp
+require "zess/ui"
+define saved-source #f
+register-command "remember-source" 'workspace "Remember source"
+  selected-lines
+    lambda : input
+      set! saved-source : get input 'selected_lines
+      . null
+register-command "revisit-source" 'workspace "Revisit source"
+  lambda : input
+    request-open-source saved-source
+```
+
+插件可按 key 打开 Session 内共享的草稿。下面保存为 `notes-example.w` 并加载，执行 `:notes-example@edit` 打开草稿，输入后用 `:w` 调用保存 API；关闭草稿后执行 `:notes-example@release` 释放它。
+
+```wisp
+register-plugin "notes-example"
+  lambda : plugin
+    register-api plugin "save"
+      lambda : draft
+        plugin-transaction plugin
+          lambda : tx
+            transaction-set! tx 'text : draft-text draft
+            transaction-set! tx 'id : draft-id draft
+            transaction-set! tx 'version : draft-version draft
+    register-command plugin "edit" 'workspace "Edit note"
+      lambda : input
+        request-open-draft plugin "note" "" "save"
+    register-command plugin "release" 'workspace "Release note"
+      lambda : input
+        request-release-draft plugin "note"
+          plugin-state plugin 'id 0
+          plugin-state plugin 'version 0
+```
+
+`request-open-draft` 接收插件身份、key、初始文本、保存 API 的成员名和可选 context。key 不能为空或全为空白。相同插件和 key 重新打开同一草稿，初始文本和 context 只在创建时生效，保存 API 必须相同。保存 API 接收快照，可用 `draft-key`、`draft-text`、`draft-id`、`draft-version` 和 `draft-context` 读取。`:q!` 只关闭当前终端的草稿视图，未保存的改动仍可重新打开。插件通过 `request-release-draft` 显式释放已保存且已关闭的草稿，并提供匹配的 ID 和版本。移除已保存草稿的保存 API 前，须在所有终端关闭草稿并释放它，否则配置重载会失败。
+
+插件用 `register-buffer` 注册的数据页会在同一插件的事务改变状态后刷新。用 `register-notification plugin callback` 注册状态通知，回调不接收参数，返回文本或 `#f`；同一插件的事务改变状态后会重新计算通知。通知回调只读取状态，不执行修改。
+
 ## 评论与 Agent 协作
 
 在文本或 Diff 中，将光标放在要讨论的原始代码行上，或选中同一文件、同一侧的连续代码范围，然后执行 `:comment`。Zess 会冻结当时的引用并打开评论草稿。输入正文后按 `Esc`，执行 `:w` 或 `:wq` 将草稿保存到当前终端的队列并关闭输入层，也可以执行 `:q!` 放弃当前输入。执行 `:review-send` 一次发布队列中所有已保存的评论和回复。主动按 `Ctrl-z` 断开或正常切换 Session 后，未发布的评论交给同一 Session 下一位新接入的交互终端，已有终端看不到这些草稿。意外断线时，草稿留给原终端重连。CLI 看不到草稿，也不会接走草稿。

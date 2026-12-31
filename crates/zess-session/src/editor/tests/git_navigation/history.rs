@@ -440,6 +440,7 @@ fn an_unjournaled_historical_open_keeps_its_document_when_the_page_detaches() {
     if let Some(outcome) = session.begin_operation(
         operation,
         &CommandAction::Invoke {
+            document: None,
             target: CommandTarget::Page {
                 subscription_id: 1,
                 input: PageCommandInput {

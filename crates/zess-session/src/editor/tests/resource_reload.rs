@@ -71,6 +71,83 @@ fn add_review_comment(session: &mut Session) {
 }
 
 #[test]
+fn plugin_transactions_refresh_subscribed_pages_and_idle_notifications() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "init.w",
+        r#"
+require "zess/buffer"
+register-plugin "notes"
+  lambda : plugin
+    register-notification plugin
+      lambda ()
+        plugin-state plugin 'latest #f
+    register-api plugin "add"
+      lambda : text
+        plugin-transaction plugin
+          lambda : tx
+            transaction-set! tx 'latest text
+            transaction-set! tx 'revision : + 1 : transaction-get tx 'revision 0
+    register-buffer plugin "recent"
+      lambda : input
+        let
+          : text : or (plugin-state plugin 'latest #f) "empty"
+          buffer-result null null null
+            output-source-revision
+              buffer-output
+                buffer-display "Notes" "" (list (display-row "latest" text "" 0)) #f ""
+                . #f '()
+              plugin-state plugin 'revision 0
+"#,
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    for client in ["left", "right"] {
+        session.select_client(client, None);
+        let initial = subscribe(&mut session, 1, 1, "notes@recent", page_input());
+        assert_eq!(
+            initial[0].output.item_source_revision,
+            Some(zess_plugin::ItemSourceRevision(0))
+        );
+    }
+    session
+        .scripts
+        .as_mut()
+        .unwrap()
+        .api::<_, ()>("notes@add", "hello".to_owned())
+        .unwrap();
+    let changes = session.poll_shared_changes();
+    for client in ["left", "right"] {
+        session.select_client(client, None);
+        assert!(session.tick_client(&changes));
+        let updates = session.take_resource_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].output.item_source_revision,
+            Some(zess_plugin::ItemSourceRevision(1))
+        );
+        assert_eq!(
+            updates[0].output.display.as_ref().unwrap().rows[0].text,
+            "hello"
+        );
+        assert_eq!(session.snapshot().status.message, "hello");
+        session.client_state.status = "busy".into();
+        assert_eq!(session.snapshot().status.message, "busy");
+    }
+    session.client_state.status = SessionStatus::default();
+    session.reload().unwrap();
+    session.tick();
+    assert_eq!(session.snapshot().status.message, "hello");
+    session
+        .scripts
+        .as_mut()
+        .unwrap()
+        .api::<_, ()>("notes@add", false)
+        .unwrap();
+    session.tick();
+    assert!(session.snapshot().status.is_empty());
+}
+
+#[test]
 fn review_updates_reach_both_subscribed_terminals_and_survive_configuration_reload() {
     let fixture = Fixture::new();
     let config = fixture.write("init.w", "");
@@ -306,6 +383,7 @@ fn invoke(
     session.begin_operation(
         name,
         &CommandAction::Invoke {
+            document: None,
             target: CommandTarget::Page {
                 subscription_id,
                 input: PageCommandInput {

@@ -236,6 +236,7 @@ fn a_sidebar_push_waits_for_confirmation_and_completes_the_original_operation() 
     let subscription_id = 7;
     let (input, revision) = staging::open_git_page(&mut session, subscription_id);
     let push = CommandAction::Invoke {
+        document: None,
         target: CommandTarget::Page {
             subscription_id,
             input: PageCommandInput {
@@ -316,6 +317,7 @@ register-command "run-git" 'workspace "Run Git"
     let subscription_id = 7;
     let (input, revision) = staging::open_git_page(&mut session, subscription_id);
     let invoke = |argument| CommandAction::Invoke {
+        document: None,
         target: CommandTarget::Page {
             subscription_id,
             input: PageCommandInput {

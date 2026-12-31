@@ -15,6 +15,7 @@ fn unacknowledged_results_are_replayed_in_completion_order() {
             request_id,
             Operation {
                 action: CommandAction::Invoke {
+                    document: None,
                     target: CommandTarget::View {
                         view_id: 1,
                         buffer_id: 2,

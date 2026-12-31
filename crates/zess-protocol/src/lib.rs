@@ -24,7 +24,7 @@ pub use restart::RestartWorkspace;
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 43;
+pub const PROTOCOL_VERSION: u32 = 44;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -437,6 +437,9 @@ pub enum BufferKind {
     Text {
         path: Option<String>,
     },
+    Draft {
+        key: String,
+    },
     Data {
         name: String,
     },
@@ -449,6 +452,15 @@ pub enum BufferKind {
     Items {
         name: String,
     },
+}
+
+impl BufferKind {
+    pub const fn is_document(&self) -> bool {
+        matches!(
+            self,
+            Self::Text { .. } | Self::Draft { .. } | Self::Snapshot { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -831,6 +843,8 @@ pub enum CommandAction {
         target: CommandTarget,
         name: String,
         argument: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document: Option<document::ScriptDocument>,
     },
     Request {
         target: CommandTarget,

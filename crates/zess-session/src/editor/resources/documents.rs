@@ -11,6 +11,7 @@ use zess_protocol::resource::{
 use zess_services::{ComparisonFile, IndexDocument, QueryRequest, QueryResult};
 
 pub(super) enum PageEffect {
+    Handled,
     Request(HostRequest),
     Document(PageDocument),
 }
@@ -251,12 +252,17 @@ impl Session {
 
     pub(super) fn page_document_request(&mut self, request: HostRequest) -> Result<PageEffect> {
         let (buffer, line, fullscreen) = match request {
+            HostRequest::Session(request) => {
+                self.session_request(request)?;
+                return Ok(PageEffect::Handled);
+            }
             HostRequest::FocusText { buffer_id, line } => {
                 anyhow::ensure!(
-                    matches!(
-                        self.buffers.get(&buffer_id),
-                        Some(Buffer::Text(_) | Buffer::Snapshot { .. })
-                    ),
+                    !self.drafts.contains(buffer_id)
+                        && matches!(
+                            self.buffers.get(&buffer_id),
+                            Some(Buffer::Text(_) | Buffer::Snapshot { .. })
+                        ),
                     "source text buffer no longer exists"
                 );
                 (
@@ -310,6 +316,9 @@ impl Session {
     }
 
     pub(crate) fn close_page_document(&mut self, id: BufferId, force: bool) -> Result<()> {
+        if self.drafts.contains(id) {
+            return self.close_draft(id, force);
+        }
         if self.release_comparison_document(id) || !self.buffers.contains_key(&id) {
             return Ok(());
         }

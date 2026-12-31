@@ -124,6 +124,7 @@ impl Session {
     }
 
     fn validate_open_buffers(&self, runtime: &ScriptRuntime) -> Result<()> {
+        self.validate_draft_handlers(runtime)?;
         for (kind, modified) in self.plugin_buffers() {
             if !runtime.has_buffer_kind(kind) {
                 bail!(
@@ -189,6 +190,8 @@ impl Session {
         if let Some(previous) = &mut self.scripts {
             runtime.take_session_values(previous);
         }
+        self.release_unclaimed_drafts(&runtime);
+        runtime.refresh_notifications();
         self.scripts = Some(runtime);
         self.configured_theme = configured_theme.unwrap_or_default();
         self.generation += 1;

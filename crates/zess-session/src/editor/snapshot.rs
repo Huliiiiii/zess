@@ -5,13 +5,19 @@ use zess_protocol::{
 };
 
 enum TargetedCommand<'a> {
-    Registered(&'a str, &'a Value),
+    Registered(
+        &'a str,
+        &'a Value,
+        Option<&'a zess_protocol::document::ScriptDocument>,
+    ),
     Request(&'a HostRequest),
 }
 
 fn session_handles_command_request(request: &HostRequest) -> bool {
     match request {
-        HostRequest::BufferEvent { .. } | HostRequest::Message { .. } => true,
+        HostRequest::BufferEvent { .. } | HostRequest::Message { .. } | HostRequest::Session(_) => {
+            true
+        }
         HostRequest::Action { name, .. } => name == "git",
         _ => false,
     }
@@ -138,8 +144,8 @@ impl Session {
                 "page subscription no longer exists"
             ),
             CommandTarget::Document { buffer_id } => anyhow::ensure!(
-                self.document(*buffer_id).is_some(),
-                "document {buffer_id} no longer exists"
+                self.document_visible_to_client(*buffer_id) && self.document(*buffer_id).is_some(),
+                "document {buffer_id} is no longer available"
             ),
         }
         Ok(())
@@ -182,30 +188,32 @@ impl Session {
         invocation: &TargetedCommand<'_>,
     ) -> Result<CommandOutcome> {
         self.validate_command_target(target)?;
-        if let TargetedCommand::Registered(name, _) = invocation {
+        if let TargetedCommand::Registered(name, ..) = invocation {
             self.validate_command_buffer(target, name)?;
         }
         let request = match invocation {
             TargetedCommand::Request(request) => (*request).clone(),
-            TargetedCommand::Registered(name, argument) => match self
-                .resolve_command(name, argument)?
-            {
-                CommandOutput::Native { name, argument } => HostRequest::Action { name, argument },
-                CommandOutput::Request(request) => {
-                    if !session_handles_command_request(&request) {
-                        return Ok(CommandOutcome::ClientRequest { request });
+            TargetedCommand::Registered(name, argument, document) => {
+                match self.resolve_command(name, argument, Some((target, *document)))? {
+                    CommandOutput::Native { name, argument } => {
+                        HostRequest::Action { name, argument }
                     }
-                    request
+                    CommandOutput::Request(request) => {
+                        if !session_handles_command_request(&request) {
+                            return Ok(CommandOutcome::ClientRequest { request });
+                        }
+                        request
+                    }
+                    CommandOutput::Value(value) if value.is_null() => {
+                        return Ok(CommandOutcome::Applied);
+                    }
+                    CommandOutput::Value(value) => {
+                        return Ok(CommandOutcome::Message {
+                            message: value.to_string(),
+                        });
+                    }
                 }
-                CommandOutput::Value(value) if value.is_null() => {
-                    return Ok(CommandOutcome::Applied);
-                }
-                CommandOutput::Value(value) => {
-                    return Ok(CommandOutcome::Message {
-                        message: value.to_string(),
-                    });
-                }
-            },
+            }
         };
         if matches!(invocation, TargetedCommand::Registered(..))
             && let HostRequest::Action { name, .. } = &request
@@ -217,6 +225,13 @@ impl Session {
             )
         {
             return Ok(CommandOutcome::ClientRequest { request });
+        }
+        if let HostRequest::Session(request) = request {
+            self.session_request(request)?;
+            return Ok(CommandOutcome::Applied);
+        }
+        if let HostRequest::OpenSource(lines) = request {
+            return self.start_source_jump(lines);
         }
         if let HostRequest::Message { text } = request {
             return Ok(CommandOutcome::Message { message: text });
@@ -310,6 +325,10 @@ impl Session {
                 Ok(CommandOutcome::Applied)
             }
             NativeAction::Editor(commands::EditorCommand::Write) => {
+                anyhow::ensure!(
+                    !self.drafts.contains(buffer_id),
+                    "saving a draft requires its document version"
+                );
                 let version = self.document(buffer_id).unwrap().document_version();
                 let version = self.save_document(
                     buffer_id,
@@ -398,6 +417,10 @@ impl Session {
             .filter(|request| !self.blocks_script_confirmation(request));
         Ok(match effect {
             Some(HostRequest::Message { text }) => CommandOutcome::Message { message: text },
+            Some(HostRequest::Session(request)) => {
+                self.session_request(request)?;
+                CommandOutcome::Applied
+            }
             Some(request) => CommandOutcome::ClientRequest { request },
             None => CommandOutcome::Applied,
         })
@@ -523,7 +546,11 @@ impl Session {
                 target,
                 name,
                 argument,
-            } => self.target_command(target, &TargetedCommand::Registered(name, argument)),
+                document,
+            } => self.target_command(
+                target,
+                &TargetedCommand::Registered(name, argument, document.as_ref()),
+            ),
             CommandAction::Request { target, request } => {
                 self.target_command(target, &TargetedCommand::Request(request))
             }

@@ -3,46 +3,43 @@ use std::{path::PathBuf, sync::mpsc::TryRecvError};
 use anyhow::{Context, Result, bail, ensure};
 use helix_core::Rope;
 use zess_git::ComparisonContent;
-use zess_plugin::{
-    FileSnapshot, SnapshotId,
-    review::{IndexRepresentation, ReviewQuote, ReviewSource},
-};
+use zess_plugin::{FileSnapshot, IndexRepresentation, SelectedLines, SnapshotId, SourceRevision};
 
 use crate::{
     Cancellation, ComparisonFile, IndexDocument, Job, JobScheduler, NativeServices, QueryResult,
     Workspace,
 };
 
-pub enum ReviewLocation {
+pub enum SourceLocation {
     Live(PathBuf),
     File { path: PathBuf, contents: Rope },
     Snapshot(FileSnapshot),
 }
 
-pub struct ReviewSourceTask(Job<Result<ReviewLocation>>);
+pub struct SourceTask(Job<Result<(SelectedLines, SourceLocation)>>);
 
-impl ReviewSourceTask {
-    pub fn poll(&self) -> Result<Option<ReviewLocation>> {
+impl SourceTask {
+    pub fn poll(&self) -> Result<Option<(SelectedLines, SourceLocation)>> {
         match self.0.result.try_recv() {
             Ok(result) => result.map(Some),
             Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => bail!("review source worker stopped"),
+            Err(TryRecvError::Disconnected) => bail!("source worker stopped"),
         }
     }
 }
 
-impl Drop for ReviewSourceTask {
+impl Drop for SourceTask {
     fn drop(&mut self) {
         self.0.cancel();
     }
 }
 
 impl NativeServices {
-    pub fn start_review_source(
+    pub fn start_source_lookup(
         &mut self,
-        quote: ReviewQuote,
+        quote: SelectedLines,
         live_document: bool,
-    ) -> Result<ReviewSourceTask> {
+    ) -> Result<SourceTask> {
         quote.validate()?;
         if self.scheduler.is_none() {
             self.scheduler = Some(JobScheduler::new(&self.workspace)?);
@@ -52,8 +49,8 @@ impl NativeServices {
             .as_ref()
             .unwrap()
             .start_task(move |workspace, cancellation| {
-                let source = workspace.review_source(&quote.source, live_document, cancellation)?;
-                if let ReviewLocation::Snapshot(snapshot) = &source {
+                let source = workspace.locate_source(&quote.source, live_document, cancellation)?;
+                if let SourceLocation::Snapshot(snapshot) = &source {
                     let mut lines = snapshot
                         .text
                         .split_inclusive('\n')
@@ -66,49 +63,49 @@ impl NativeServices {
                         "the quoted lines have changed"
                     );
                 }
-                Ok(source)
+                Ok((quote, source))
             })?
             .context("background workers are busy")?;
-        Ok(ReviewSourceTask(task))
+        Ok(SourceTask(task))
     }
 }
 
 impl Workspace {
-    fn review_source(
+    fn locate_source(
         &self,
-        source: &ReviewSource,
+        source: &SourceRevision,
         live_document: bool,
         cancellation: &Cancellation,
-    ) -> Result<ReviewLocation> {
+    ) -> Result<SourceLocation> {
         cancellation.check()?;
         let relative = source.path();
         let path = self.filesystem.workspace_path(&self.root, relative)?;
-        let name = relative.to_str().context("expected a UTF-8 review path")?;
+        let name = relative.to_str().context("expected a UTF-8 source path")?;
         match source {
-            ReviewSource::Document { .. } if live_document => {
+            SourceRevision::Document { .. } if live_document => {
                 ensure!(
                     self.filesystem.canonicalize(&path)? == path,
-                    "review document path changed"
+                    "document path changed"
                 );
-                Ok(ReviewLocation::Live(path))
+                Ok(SourceLocation::Live(path))
             }
-            ReviewSource::Document { .. } | ReviewSource::Worktree { .. } => {
+            SourceRevision::Document { .. } | SourceRevision::Worktree { .. } => {
                 let ComparisonFile::Text(contents) =
                     self.read_comparison_file(&path, cancellation)?
                 else {
-                    bail!("review source is missing or no longer text");
+                    bail!("source is missing or no longer text");
                 };
-                Ok(ReviewLocation::File { path, contents })
+                Ok(SourceLocation::File { path, contents })
             }
-            ReviewSource::Index { representation, .. } => {
+            SourceRevision::Index { representation, .. } => {
                 let (blob, text) = match representation {
                     IndexRepresentation::Blob => {
                         let blob = self
                             .repository()?
                             .index_blob(name, cancellation)?
-                            .context("review file is no longer in the index")?;
+                            .context("file is no longer in the index")?;
                         let ComparisonContent::Text(text) = blob.content else {
-                            bail!("review index source is no longer text");
+                            bail!("index source is no longer text");
                         };
                         (blob.oid, text)
                     }
@@ -116,16 +113,16 @@ impl Workspace {
                         let (IndexDocument::Present(content) | IndexDocument::Deleted(content)) =
                             self.read_index_document(&path, cancellation)?;
                         let ComparisonContent::Text(snapshot) = content else {
-                            bail!("review index source is no longer text");
+                            bail!("index source is no longer text");
                         };
                         let blob = snapshot
                             .index
                             .blob_oid()
-                            .context("review file is no longer in the index")?;
+                            .context("file is no longer in the index")?;
                         (blob.to_owned(), snapshot.text)
                     }
                 };
-                Ok(ReviewLocation::Snapshot(FileSnapshot {
+                Ok(SourceLocation::Snapshot(FileSnapshot {
                     id: SnapshotId::index(
                         self.root.to_string_lossy().into_owned(),
                         name.to_owned(),
@@ -135,8 +132,8 @@ impl Workspace {
                     text,
                 }))
             }
-            ReviewSource::Head { .. } | ReviewSource::Commit { .. } => {
-                let commit = if let ReviewSource::Commit { commit, .. } = source {
+            SourceRevision::Head { .. } | SourceRevision::Commit { .. } => {
+                let commit = if let SourceRevision::Commit { commit, .. } = source {
                     commit.clone()
                 } else {
                     self.repository()?
@@ -146,9 +143,9 @@ impl Workspace {
                 let QueryResult::Snapshot { snapshot } =
                     self.read_historical_snapshot(&commit, name, cancellation)?
                 else {
-                    bail!("review source unavailable at this revision");
+                    bail!("source unavailable at this revision");
                 };
-                Ok(ReviewLocation::Snapshot(snapshot))
+                Ok(SourceLocation::Snapshot(snapshot))
             }
         }
     }

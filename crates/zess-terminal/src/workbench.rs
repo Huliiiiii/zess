@@ -59,6 +59,8 @@ mod presentation;
 mod quote;
 mod result_loading;
 mod review;
+mod script;
+pub(super) use script::PendingScript;
 mod stack;
 use stack::{CursorNavigation, EditorLayer};
 mod surface;
@@ -91,6 +93,7 @@ pub(super) enum Effect {
         word: String,
     },
     FormatDocument(LanguageSource),
+    PendingScript(PendingScript),
     ReloadDocument {
         buffer_id: u64,
     },
@@ -178,7 +181,7 @@ pub(super) struct JumpSource {
 #[derive(Clone, Copy)]
 enum JumpDestination {
     Position(Option<usize>),
-    Review { start_line: usize, end_line: usize },
+    Lines { start_line: usize, end_line: usize },
 }
 
 struct DocumentJump {
@@ -268,13 +271,10 @@ fn host_view(state: &SessionSnapshot) -> Option<&ViewSnapshot> {
 }
 
 fn is_document(state: &SessionSnapshot, buffer: u64) -> bool {
-    state.buffers.iter().any(|summary| {
-        summary.id == buffer
-            && matches!(
-                summary.kind,
-                BufferKind::Text { .. } | BufferKind::Snapshot { .. }
-            )
-    })
+    state
+        .buffers
+        .iter()
+        .any(|summary| summary.id == buffer && summary.kind.is_document())
 }
 
 fn is_workspace_document(state: &SessionSnapshot, buffer: u64) -> bool {
@@ -969,13 +969,7 @@ impl Workbench {
         let documents = state
             .buffers
             .iter()
-            .filter_map(|summary| {
-                matches!(
-                    summary.kind,
-                    BufferKind::Text { .. } | BufferKind::Snapshot { .. }
-                )
-                .then_some(summary.id)
-            })
+            .filter_map(|summary| summary.kind.is_document().then_some(summary.id))
             .collect::<Vec<_>>();
         if let Some(layer) = self.stored_document_editor()
             && (!documents.contains(&layer.pane().buffer_id)
@@ -1319,10 +1313,8 @@ impl Workbench {
         }
         match self.documents.synchronized_version(buffer_id) {
             Some(actual) if actual > version => {
-                if matches!(destination, JumpDestination::Review { .. }) {
-                    anyhow::bail!(
-                        "Review source changed while opening. The original excerpt is still shown."
-                    );
+                if matches!(destination, JumpDestination::Lines { .. }) {
+                    anyhow::bail!("The source changed while opening.");
                 }
                 return Ok(());
             }
@@ -1339,17 +1331,17 @@ impl Workbench {
         let view = source.pane.view_id;
         let selection = match destination {
             JumpDestination::Position(_) => None,
-            JumpDestination::Review {
+            JumpDestination::Lines {
                 start_line,
                 end_line,
             } => {
                 let doc = self
                     .documents
                     .text(buffer_id)
-                    .context("Review source unavailable")?;
+                    .context("Source unavailable")?;
                 ensure!(
                     start_line > 0 && start_line <= end_line && end_line <= doc.line_count(),
-                    "Review source changed. The original excerpt is still shown."
+                    "The selected lines are no longer available."
                 );
                 Some(zess_text::Selection::single(
                     doc.line_to_char(start_line - 1),
@@ -1397,8 +1389,8 @@ impl Workbench {
             return Ok(());
         }
         if !is_document(state, jump.buffer_id) {
-            if matches!(jump.destination, JumpDestination::Review { .. }) {
-                anyhow::bail!("Review source is unavailable. The original excerpt is still shown.");
+            if matches!(jump.destination, JumpDestination::Lines { .. }) {
+                anyhow::bail!("The source is unavailable.");
             }
             return Ok(());
         }
@@ -1439,7 +1431,7 @@ impl Workbench {
                         source,
                         buffer_id,
                         version,
-                        destination: JumpDestination::Review {
+                        destination: JumpDestination::Lines {
                             start_line,
                             end_line,
                         },
@@ -1517,7 +1509,14 @@ impl Workbench {
         let layer = self.stored_document_editor()?.pane();
         let modified = self.documents.is_modified(layer.buffer_id, state);
         modified.then(|| {
-            "Unsaved fullscreen file. Save with :w or discard with :q! before leaving.".into()
+            if state.buffers.iter().any(|summary| {
+                summary.id == layer.buffer_id && matches!(summary.kind, BufferKind::Draft { .. })
+            }) {
+                "Unsaved shared draft. Save with :w or close this view with :q! before leaving."
+                    .into()
+            } else {
+                "Unsaved fullscreen file. Save with :w or discard with :q! before leaving.".into()
+            }
         })
     }
 
@@ -2274,6 +2273,15 @@ impl Workbench {
             HostRequest::Yank { values, register } => {
                 effects.extend(self.yank(register.unwrap_or('"'), values)?);
             }
+            request @ HostRequest::OpenSource(_) => {
+                self.require_workspace()?;
+                let pane = self.active_pane().context("No active pane")?;
+                let target = self.target(state, register)?;
+                effects.push(Effect::DocumentJump {
+                    source: self.jump_source(pane),
+                    action: CommandAction::Request { target, request },
+                });
+            }
             HostRequest::FocusText { buffer_id, .. }
                 if self.is_discarding_scratch(state, buffer_id) => {}
             HostRequest::FocusText { buffer_id, line } if is_document(state, buffer_id) => {
@@ -2382,6 +2390,13 @@ impl Workbench {
             HostRequest::Message { .. } | HostRequest::Error { .. } | HostRequest::Yank { .. } => {
                 self.host_request(request, state, None, effects)?;
             }
+            HostRequest::OpenSource(_)
+                if self.modal_input_active()
+                    || !matches!(
+                        self.active_surface(),
+                        PaneSurface::Page | PaneSurface::GitSidebar
+                    )
+                    || self.focused_pages_mut().subscription() != Some(subscription_id) => {}
             HostRequest::MiniBuffer { purpose, .. } | HostRequest::Layer { purpose, .. }
                 if !foreground
                     || (self.modal_input_active()
@@ -3395,11 +3410,20 @@ impl Workbench {
                     }
                     self.pages.allow_preview_focus(kind, event);
                 }
-                effects.push(Effect::Command(CommandAction::Invoke {
-                    target,
-                    argument,
-                    name: call.name,
-                }));
+                let effect = if matches!(
+                    binding,
+                    BindingCommand::Script | BindingCommand::SelectedLines
+                ) {
+                    self.script_invocation(state, target, call.name, argument)?
+                } else {
+                    Effect::Command(CommandAction::Invoke {
+                        document: None,
+                        target,
+                        argument,
+                        name: call.name,
+                    })
+                };
+                effects.push(effect);
                 Ok(())
             }
         }

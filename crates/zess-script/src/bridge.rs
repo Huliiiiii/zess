@@ -150,6 +150,12 @@ fn register_input_and_selection(module: &mut BuiltInModule) {
     module.register_fn("%input-buffer-id", |input: &Input| input.0.buffer_id);
     module.register_fn("%input-view-id", |input: &Input| input.0.view_id);
     module.register_fn("%input-generation", |input: &Input| input.0.generation);
+    module.register_fn("%input-source-revision", |input: &Input| {
+        match input.0.item_selection_source {
+            zess_plugin::ItemSelectionSource::View => None,
+            zess_plugin::ItemSelectionSource::PageCommand(revision) => revision.map(|rev| rev.0),
+        }
+    });
     module.register_fn("%input-register", |input: &Input| input.0.register);
     module.register_fn("%input-selection", |input: &Input| {
         Selection(input.0.selection.clone())
@@ -249,6 +255,13 @@ fn register_display_and_output(module: &mut BuiltInModule) {
                 requests: requests.into_iter().map(|r| r.0).collect(),
                 ..PluginOutput::default()
             })
+        },
+    );
+    module.register_fn(
+        "output-source-revision",
+        |mut output: Output, revision: u64| {
+            output.0.item_source_revision = Some(zess_plugin::ItemSourceRevision(revision));
+            output
         },
     );
     module.register_fn(
@@ -358,6 +371,22 @@ fn register_requests(module: &mut BuiltInModule) {
             argument: argument.0,
         })
     });
+    module.register_fn(
+        "%request-open-source",
+        |lines: Json| -> steel::rvals::Result<Request> {
+            let lines: zess_plugin::SelectedLines =
+                serde_json::from_value(lines.0).map_err(|error| {
+                    steel::rerrs::SteelErr::new(
+                        steel::rerrs::ErrorKind::TypeMismatch,
+                        error.to_string(),
+                    )
+                })?;
+            lines.validate().map_err(|error| {
+                steel::rerrs::SteelErr::new(steel::rerrs::ErrorKind::Generic, error.to_string())
+            })?;
+            Ok(Request(HostRequest::OpenSource(lines)))
+        },
+    );
     module.register_fn("%request-open-file", |path: String, line: usize| {
         Request(HostRequest::OpenFile { path, line })
     });

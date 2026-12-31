@@ -24,9 +24,9 @@ pub use project_symbols::{
 mod query;
 mod results;
 pub use results::{LiveDocument, ResolvedPage, ResultDocumentTask, ResultSource};
-mod review;
+mod source;
 pub use query::{ComparisonFile, FileRead, IndexDocument, QueryPoll, QueryRequest, QueryResult};
-pub use review::{ReviewLocation, ReviewSourceTask};
+pub use source::{SourceLocation, SourceTask};
 pub use zess_plugin::{SearchCursor, SearchMatch};
 mod jobs;
 mod script_jobs;

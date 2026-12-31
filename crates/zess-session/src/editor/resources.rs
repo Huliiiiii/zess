@@ -538,6 +538,9 @@ impl Session {
         workspace: Option<&zess_protocol::workspace_view::WorkspaceView>,
         retained_document: impl Fn(BufferId) -> bool,
     ) {
+        self.client_state
+            .open_drafts
+            .retain(|&id| retained_document(id));
         self.client_state.stack_documents.clear();
         if let Some(workspace) = workspace {
             self.client_state.stack_documents.extend(
@@ -867,6 +870,7 @@ impl Session {
                 continue;
             }
             match self.page_document_request(request)? {
+                documents::PageEffect::Handled => {}
                 documents::PageEffect::Request(request) => output.requests.push(request),
                 documents::PageEffect::Document(opened) => {
                     document = Some(opened);
@@ -1255,6 +1259,7 @@ impl Session {
                         (Vec::new(), None, Some(metadata))
                     } else {
                         match self.page_document_request(request)? {
+                            documents::PageEffect::Handled => (Vec::new(), None, None),
                             documents::PageEffect::Request(request) => (vec![request], None, None),
                             documents::PageEffect::Document(document) => {
                                 (Vec::new(), Some(document), None)
@@ -1667,12 +1672,20 @@ impl Session {
         let mut events = Vec::new();
         let mut file_badge_updates = Vec::new();
         let review = review_changed.then(|| -> BufferPluginHandle { self.builtins.review.clone() });
+        let previous = self.client_state.plugin_revision;
+        let changed = self
+            .scripts
+            .as_ref()
+            .filter(|runtime| runtime.state_revision() != previous);
         for (&id, page) in &mut self.client_state.resources.active {
-            if let (Some(review), Some(runtime)) = (&review, &self.scripts)
-                && runtime.uses_native_buffer(page.source.kind.as_str(), review)
-            {
-                events.push((id, "refresh", Value::Null.into()));
-            }
+            let kind = page.source.kind.as_str();
+            let mut refresh = changed
+                .is_some_and(|runtime| runtime.page_changed_since(kind, previous))
+                || review.as_ref().is_some_and(|review| {
+                    self.scripts
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.uses_native_buffer(kind, review))
+                });
             if let Some(publication) = &mut page.files_git
                 && let Some(snapshot) = inventory
                 && page
@@ -1727,8 +1740,11 @@ impl Session {
                     && (!fields.iter().any(|field| field == "text.symbols")
                         || text.as_mut().is_none_or(|text| text.poll_outline_syntax()))
                 {
-                    events.push((id, "refresh", Value::Null.into()));
+                    refresh = true;
                 }
+            }
+            if refresh {
+                events.push((id, "refresh", Value::Null.into()));
             }
             if page.wake_at.is_some_and(|when| when <= now)
                 || page

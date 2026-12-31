@@ -8,6 +8,8 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use bridge::json::Json;
+pub use draft::DraftSnapshot;
+pub(crate) use plugins::plugin_namespace;
 use serde_json::Value;
 use steel::{
     SteelVal,
@@ -17,8 +19,8 @@ use steel::{
 };
 use zess_platform::{FileSystem, NativeFileSystem};
 use zess_plugin::{
-    BufferBackend, BufferPluginHandle, CliHandler, CommandCatalog, CommandImplementation,
-    KeySequence, Keymap, PluginHost, PluginRegistrar, Registry,
+    ApiHandler, BufferBackend, BufferPluginHandle, CliHandler, CommandCatalog,
+    CommandImplementation, KeySequence, Keymap, Plugin, PluginHost, PluginRegistrar, Registry,
 };
 use zess_plugin::{
     BufferId, EditorOptions, HostRequest, PageDataSource, PluginInput, PluginOutput, ViewId,
@@ -31,6 +33,10 @@ use zess_wisp::modules::{STANDARD_MODULES, module_paths};
 
 mod bridge;
 mod compiler;
+mod draft;
+mod editor;
+mod page;
+mod plugins;
 mod registration;
 mod sources;
 
@@ -39,7 +45,25 @@ mod tests;
 
 #[derive(Clone)]
 struct Handler {
-    function: SteelVal,
+    function: Rc<steel::RootedSteelVal>,
+}
+
+impl Handler {
+    fn new(function: SteelVal) -> steel::rvals::Result<Self> {
+        if !function.is_function() {
+            return Err(SteelErr::new(
+                ErrorKind::TypeMismatch,
+                "registration requires a function".into(),
+            ));
+        }
+        Ok(Self {
+            function: Rc::new(function.as_rooted()),
+        })
+    }
+
+    fn function(&self) -> SteelVal {
+        self.function.value().clone()
+    }
 }
 
 #[derive(Clone)]
@@ -85,12 +109,16 @@ struct ScriptView {
 }
 
 struct ScriptState {
+    kind: BufferKindId,
     value: steel::RootedSteelVal,
     views: BTreeMap<ViewId, ScriptView>,
 }
 
 struct ScriptRegistry {
     plugins: Registry<Handler>,
+    runtime: plugins::PluginRuntime,
+    notifications: BTreeMap<String, page::Notification>,
+    editor: Option<editor::CommandContext>,
     cli: BTreeMap<String, Handler>,
     session_values: BTreeMap<String, Value>,
     configuration_open: bool,
@@ -144,6 +172,9 @@ impl ScriptRuntime {
         bridge::register(&mut engine);
         let registry = Rc::new(RefCell::new(ScriptRegistry {
             plugins: Registry::with_identities(identities),
+            runtime: plugins::PluginRuntime::default(),
+            notifications: BTreeMap::new(),
+            editor: None,
             cli: BTreeMap::new(),
             session_values: BTreeMap::new(),
             configuration_open: true,
@@ -327,11 +358,18 @@ impl ScriptRuntime {
             BufferBackend::External(handler) | BufferBackend::Outline(handler) => handler,
             BufferBackend::Native(backend) => return backend.borrow_mut().update(input, host),
         };
+        let projection = matches!(input.event.as_str(), "refresh" | "render")
+            && self
+                .registry
+                .borrow()
+                .runtime
+                .owns_buffer(&self.identities().buffer_kind_name(kind));
         let mode = self.identities().mode_name(input.mode).to_string();
         let state = self
             .states
             .entry(input.buffer_id)
             .or_insert_with(|| ScriptState {
+                kind,
                 value: SteelVal::Void.as_rooted(),
                 views: BTreeMap::new(),
             });
@@ -366,22 +404,39 @@ impl ScriptRuntime {
                 .get(&input.mode)
                 .map_or(SteelVal::Void, |v| v.value().clone()),
         ];
-        let input_value = self
-            .engine
-            .call_function_by_name_with_args("buffer-input", arguments)
-            .map_err(|e| self.source_error(e, None))?;
-        let result = self
-            .engine
-            .call_function_with_args(handler.function, vec![input_value])
-            .map_err(|e| self.source_error(e, None))?
-            .as_rooted();
-        let unpacked = self
-            .engine
-            .call_function_by_name_with_args("unpack-buffer-result", vec![result.value().clone()])
-            .map_err(|e| self.source_error(e, None))?;
-        let values =
-            Vec::<SteelVal>::from_steelval(&unpacked).context("decode script buffer result")?;
-        let mut output = bridge::output(&values[3]).context("decode script buffer output")?;
+        let evaluate = |runtime: &mut Self| -> Result<_> {
+            let input_value = runtime
+                .engine
+                .call_function_by_name_with_args("buffer-input", arguments)
+                .map_err(|e| runtime.source_error(e, None))?;
+            let result = runtime
+                .engine
+                .call_function_with_args(handler.function(), vec![input_value])
+                .map_err(|e| runtime.source_error(e, None))?
+                .as_rooted();
+            let unpacked = runtime
+                .engine
+                .call_function_by_name_with_args(
+                    "unpack-buffer-result",
+                    vec![result.value().clone()],
+                )
+                .map_err(|e| runtime.source_error(e, None))?;
+            let values =
+                Vec::<SteelVal>::from_steelval(&unpacked).context("decode script buffer result")?;
+            let output = bridge::output(&values[3]).context("decode script buffer output")?;
+            Ok((values, output))
+        };
+        let (values, mut output) = if projection {
+            let result = self.read_only(evaluate)?;
+            if !result.1.requests.is_empty() {
+                return Err(anyhow!(
+                    "a plugin page projection cannot issue host requests"
+                ));
+            }
+            result
+        } else {
+            evaluate(self)?
+        };
         let state = self.states.get_mut(&input.buffer_id).unwrap();
         output.changed = state.value.value() != &values[0];
         state.value = values[0].as_rooted();
@@ -562,12 +617,13 @@ impl ScriptRuntime {
         };
         let result = self
             .engine
-            .call_function_with_args(handler.function, vec![args, input])
+            .call_function_with_args(handler.function(), vec![args, input])
             .map_err(|error| self.source_error(error, None))?;
         Ok(Json::from_steelval(&result)?.0)
     }
 
     pub fn take_session_values(&mut self, previous: &mut Self) {
+        self.restore_plugin_data(previous);
         self.registry.borrow_mut().session_values =
             std::mem::take(&mut previous.registry.borrow_mut().session_values);
     }
@@ -602,7 +658,7 @@ impl ScriptRuntime {
                     .with_context(|| format!("encode argument for script command {name}"))?;
                 let value = self
                     .engine
-                    .call_function_with_args(handler.function, vec![argument])
+                    .call_function_with_args(handler.function(), vec![argument])
                     .map_err(|error| self.source_error(error, None))?;
                 let result = ScriptOutput::decode(&value)
                     .with_context(|| format!("decode result of script command {name}"))?;
@@ -626,22 +682,21 @@ impl ScriptRuntime {
     }
 
     pub fn api<A: IntoSteelVal, R: FromSteelVal>(&mut self, name: &str, argument: A) -> Result<R> {
-        let handler = self
-            .registry
-            .borrow()
-            .plugins
-            .apis
-            .get(name)
-            .cloned()
-            .ok_or_else(|| anyhow!("unknown script API: {name}"))?;
+        let handler = self.registry.borrow().plugins.api(name)?.clone();
 
         let argument = argument
             .into_steelval()
             .with_context(|| format!("encode argument for script API {name}"))?;
-        let result = self
-            .engine
-            .call_function_with_args(handler.function, vec![argument])
-            .map_err(|error| self.source_error(error, None))?;
+        let result = match handler {
+            ApiHandler::Script(handler) => self
+                .engine
+                .call_function_with_args(handler.function(), vec![argument])
+                .map_err(|error| self.source_error(error, None))?,
+            ApiHandler::Native(handler) => {
+                let argument = Json::from_steelval(&argument)?;
+                Json(handler(argument.0)?).into_steelval()?
+            }
+        };
         R::from_steelval(&result).with_context(|| format!("decode result of script API {name}"))
     }
 
@@ -721,6 +776,7 @@ impl ScriptRuntime {
     /// Validate declarations before publishing them and close the configuration
     /// phase so an event handler cannot change settings after validation.
     pub fn finish_configuration(&mut self) -> Result<()> {
+        self.registry.borrow().plugins.validate_apis()?;
         self.registry.borrow().plugins.validate_cli()?;
         self.validate_bindings()?;
         self.validate_view_options()?;
@@ -780,7 +836,7 @@ impl ScriptRuntime {
             let argument = bridge::status::context(context)?;
             let mut call = |handler: Handler| {
                 self.engine
-                    .call_function_with_args(handler.function, vec![argument.clone()])
+                    .call_function_with_args(handler.function(), vec![argument.clone()])
                     .map_err(|error| self.source_error(error, None))
             };
             let mut line = if layout.as_ref().is_some_and(|layout| {
@@ -813,7 +869,7 @@ impl ScriptRuntime {
     fn call_event(&mut self, handler: Handler, argument: &Value) -> Result<SteelVal> {
         let argument = Json(argument.clone()).into_steelval()?;
         self.engine
-            .call_function_with_args(handler.function, vec![argument])
+            .call_function_with_args(handler.function(), vec![argument])
             .map_err(|error| self.source_error(error, None))
     }
 
@@ -961,38 +1017,89 @@ const HELPERS: &str = r#"
 (define (obj . entries) (apply hash entries))
 (define (array . entries) (list->vector entries))
 (struct selected-lines (handler))
-(define (%register-script-command register name scope description-or-handler handlers)
+(define (%register-script-command register owner name scope description-or-handler handlers)
   (let ((description (if (null? handlers) "" description-or-handler))
         (implementation (if (null? handlers) description-or-handler (car handlers))))
     (if (selected-lines? implementation)
-        (register name scope description (selected-lines-handler implementation) #t)
-        (register name scope description implementation #f))))
-(define (register-command name scope description-or-handler . handlers)
-  (%register-script-command %register-command name scope description-or-handler handlers))
+        (register owner name scope description (selected-lines-handler implementation) #t)
+        (register owner name scope description implementation #f))))
+(define (register-command owner-or-name . args)
+  (if (%plugin? owner-or-name)
+      (%register-script-command %register-command owner-or-name (car args) (cadr args) (caddr args) (cdddr args))
+      (%register-script-command %register-command #f owner-or-name (car args) (cadr args) (cddr args))))
 (define (register-action name scope description-or-handler . handlers)
-  (%register-script-command %register-action name scope description-or-handler handlers))
+  (%register-script-command %register-action #f name scope description-or-handler handlers))
+(define (register-buffer owner-or-kind . args)
+  (if (%plugin? owner-or-kind)
+      (%register-buffer owner-or-kind (car args) (cadr args))
+      (%register-buffer #f owner-or-kind (car args))))
+(define (register-buffer-command owner-or-name . args)
+  (if (%plugin? owner-or-name)
+      (apply %register-buffer-command owner-or-name args)
+      (apply %register-buffer-command #f owner-or-name args)))
 (define (register-context kind field . events)
   (%register-context kind field (if (null? events) (array) (car events))))
 (define (get object key . fallback)
   (if (and (hash? object) (hash-contains? object key))
       (hash-ref object key)
       (if (null? fallback) null (car fallback))))
-(define %script-apis (hash))
-(define %script-events (hash))
-(define (%script-name name) (if (string? name) (string->symbol name) name))
-(define (register-api name handler)
-  (%register-api name handler)
-  (set! %script-apis (hash-insert %script-apis (%script-name name) handler)))
+(define (request-open-draft plugin key initial-text on-save . context)
+  (apply %request-open-draft plugin key initial-text on-save (if (null? context) (list null) context)))
+(define (register-plugin namespace initialize)
+  (initialize (%register-plugin namespace))
+  null)
+(define (register-api owner-or-name . args)
+  (if (%plugin? owner-or-name)
+      (%register-api owner-or-name (car args) (cadr args))
+      (%register-api #f owner-or-name (car args))))
 (define (api-call name argument)
-  ((hash-ref %script-apis (%script-name name)) argument))
-(define (register-event name handler)
-  (%register-event name handler)
-  (set! %script-events (hash-insert %script-events (%script-name name) handler)))
+  (let ((handler (%api-handler name)))
+    (if handler (handler argument) (native-api-call name argument))))
 (define (event-emit name argument)
-  ((hash-ref %script-events (%script-name name)) argument))
+  ((%event-handler name) argument))
+(define (%dispatch-publications)
+  (let loop ((delivery (%next-delivery)))
+    (when delivery
+      (with-handler (lambda (err) (%subscriber-failed (car delivery) (error-object-message err)))
+        ((cadr delivery) (caddr delivery)))
+      (loop (%next-delivery)))))
+(define (publish plugin member payload)
+  (when (%publish plugin member payload) (%dispatch-publications)))
+(define (plugin-transaction plugin . arguments)
+  (let* ((simple (null? (cdr arguments)))
+         (update (if simple (car arguments) (caddr arguments)))
+         (batch (if simple '() (list (car arguments) (cadr arguments))))
+         (tx (%begin-transaction plugin batch)))
+    (if (pair? tx)
+        (car tx)
+        (let ((committed
+                (with-handler (lambda (err) (%rollback-transaction tx) (raise-error err))
+                  (let ((result (update tx)))
+                    (list result (%commit-transaction tx result))))))
+          (when (cadr committed) (%dispatch-publications))
+          (car committed)))))
 "#;
 
 impl PluginRegistrar for ScriptRuntime {
+    fn register_plugin(&mut self, namespace: &str) -> Result<Plugin> {
+        self.registry
+            .borrow_mut()
+            .plugins
+            .register_plugin(namespace)
+    }
+
+    fn register_api(
+        &mut self,
+        plugin: &Plugin,
+        member: &str,
+        handler: zess_plugin::NativeApiHandler,
+    ) -> Result<()> {
+        self.registry
+            .borrow_mut()
+            .plugins
+            .register_api(plugin, member, handler)
+    }
+
     fn register_native_api(&mut self, name: &str, handler: zess_plugin::NativeApiHandler) {
         self.registry
             .borrow_mut()

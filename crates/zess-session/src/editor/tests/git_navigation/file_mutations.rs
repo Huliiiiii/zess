@@ -14,6 +14,7 @@ fn file_operations_stage_and_unstage_without_replacing_the_working_copy() {
         session.begin_operation(
             "unstage-file",
             &zess_protocol::CommandAction::Invoke {
+                document: None,
                 target: zess_protocol::CommandTarget::View {
                     view_id: source,
                     buffer_id: session.client_state.views[&source].location.buffer,

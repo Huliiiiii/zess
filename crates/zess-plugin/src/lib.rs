@@ -21,7 +21,7 @@ mod confirmation;
 pub use confirmation::{CONFIRMATION_KEY_SCOPE, ConfirmationAction, ConfirmationKeys};
 
 mod registry;
-pub use registry::{BufferBackend, ModeRegistration, Registry, merge_options};
+pub use registry::{ApiHandler, BufferBackend, ModeRegistration, Plugin, Registry, merge_options};
 
 mod buffer;
 pub use buffer::{
@@ -69,7 +69,7 @@ pub use workspace_search::{
 mod host;
 pub use host::{
     FileSnapshot, HostRequest, MiniBufferMode, Navigation, PageNavigationSource, PreviewArea,
-    PreviewContent, PreviewLayout, PreviewPane, SnapshotId, SnapshotPresentation,
+    PreviewContent, PreviewLayout, PreviewPane, SessionRequest, SnapshotId, SnapshotPresentation,
     validate_register_write,
 };
 
@@ -160,6 +160,13 @@ pub trait PluginRegistrar {
     fn register_cli(&mut self, namespace: &str, handler: CliHandler);
     /// Exposes a structured operation to scripts in this editor session.
     fn register_native_api(&mut self, name: &str, handler: NativeApiHandler);
+    fn register_plugin(&mut self, namespace: &str) -> Result<Plugin>;
+    fn register_api(
+        &mut self,
+        plugin: &Plugin,
+        member: &str,
+        handler: NativeApiHandler,
+    ) -> Result<()>;
     fn buffer(&mut self, kind: &str, backend: BufferPluginHandle);
     fn view_defaults(&mut self, kind: &str, options: serde_json::Map<String, serde_json::Value>);
     fn scope(&mut self, id: &str, label: &str);

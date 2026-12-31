@@ -293,6 +293,36 @@ fn aliases_follow_command_replacement_and_reassignment() {
 }
 
 #[test]
+fn session_requests_cross_the_binding_protocol_by_command_name() {
+    let mut registry = Registry::<()>::default();
+    let request = HostRequest::Session(crate::SessionRequest::ReleaseDraft {
+        namespace: "notes".into(),
+        key: "reply".into(),
+        id: 7,
+        version: 3,
+    });
+    registry.register_command(
+        "notes@release",
+        "Release draft",
+        crate::CommandScope::Workspace,
+        CommandImplementation::Request(request.clone()),
+    );
+
+    let encoded = serde_json::to_vec(&registry.binding_catalog()).unwrap();
+    let catalog: BindingCatalog = serde_json::from_slice(&encoded).unwrap();
+    assert!(matches!(
+        catalog.implementation("notes@release"),
+        Some(BindingCommand::Script)
+    ));
+    let (_, CommandImplementation::Request(action)) =
+        registry.lookup_command("notes@release").unwrap()
+    else {
+        panic!("the session must retain the registered draft operation");
+    };
+    assert_eq!(action, &request);
+}
+
+#[test]
 fn internal_actions_have_no_command_line_entry() {
     let mut registry = Registry::default();
     registry.register_action(

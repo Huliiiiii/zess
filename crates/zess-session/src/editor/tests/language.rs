@@ -203,6 +203,7 @@ configure
     session.command("new").unwrap();
     let focused = session.client_state.focus;
     let invoke = |argument| CommandAction::Invoke {
+        document: None,
         target: CommandTarget::View { view_id, buffer_id },
         name: "choose".into(),
         argument: json!({"argument": argument}),
@@ -235,6 +236,7 @@ configure
         session.begin_operation(
             "read",
             &CommandAction::Invoke {
+                document: None,
                 target,
                 name: "lang".into(),
                 argument: json!({})

@@ -552,6 +552,10 @@ impl Pages {
         } = if current_projection {
             page.apply_list_publication(&mut update, &self.transport, self.height)
         } else {
+            update
+                .output
+                .requests
+                .retain(|request| !matches!(request, HostRequest::OpenSource(_)));
             ListPublication::default()
         };
         let was_focused = page.preview_focused();

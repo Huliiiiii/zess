@@ -1,16 +1,20 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    rc::Rc,
+};
 
 #[cfg(test)]
 mod tests;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Map, Value};
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
     BindingCatalog, BindingCommand, BufferKindId, BufferKindName, BufferPluginHandle, CliHandler,
     CommandCatalog, CommandImplementation, ConfirmableAction, EditorOptions, HostRequest,
-    IdentityRegistry, KeySequence, Keymap, ModeId, OUTLINE, OutlineAction, PluginRegistrar,
+    IdentityRegistry, KeySequence, Keymap, ModeId, NativeApiHandler, OUTLINE, OutlineAction,
+    PluginRegistrar,
 };
 
 const OUTLINE_SYMBOLS: &str = "text.symbols";
@@ -27,6 +31,21 @@ const OUTLINE_SYMBOL_EVENTS: &[&str] = &[
     "unfold",
     "filter_changed",
 ];
+
+#[derive(Clone)]
+pub struct Plugin(Rc<str>);
+
+impl Plugin {
+    pub fn namespace(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone)]
+pub enum ApiHandler<H> {
+    Native(NativeApiHandler),
+    Script(H),
+}
 
 #[derive(Clone)]
 pub enum BufferBackend<H> {
@@ -65,10 +84,12 @@ pub struct Registry<H> {
     buffers: BTreeMap<BufferKindId, BufferBackend<H>>,
     catalog: CommandCatalog,
     cli: BTreeMap<String, Option<CliHandler>>,
-    pub native_apis: BTreeMap<String, crate::NativeApiHandler>,
+    plugins: BTreeMap<String, Plugin>,
+    apis: BTreeMap<String, ApiHandler<H>>,
+    api_error: Option<String>,
+    subscriptions: BTreeMap<String, Vec<H>>,
     commands: BTreeMap<String, CommandImplementation<H>>,
     catalog_revision: u64,
-    pub apis: BTreeMap<String, H>,
     pub events: BTreeMap<String, H>,
     contexts: BTreeMap<BufferKindId, Vec<ContextRegistration>>,
     pub statuslines: BTreeMap<String, H>,
@@ -92,7 +113,9 @@ impl<H> Registry<H> {
             keymap: Keymap::with_identities(identities.clone()),
             catalog: CommandCatalog::default(),
             cli: BTreeMap::new(),
-            native_apis: BTreeMap::new(),
+            plugins: BTreeMap::new(),
+            api_error: None,
+            subscriptions: BTreeMap::new(),
             identities,
             buffers: BTreeMap::new(),
             commands: BTreeMap::new(),
@@ -111,6 +134,69 @@ impl<H> Registry<H> {
 
     pub const fn identities(&self) -> &IdentityRegistry {
         &self.identities
+    }
+
+    pub fn owns_plugin(&self, plugin: &Plugin) -> bool {
+        self.plugins
+            .get(plugin.namespace())
+            .is_some_and(|registered| Rc::ptr_eq(&registered.0, &plugin.0))
+    }
+
+    pub fn member(&self, plugin: &Plugin, member: &str) -> Result<String> {
+        ensure!(self.owns_plugin(plugin), "invalid plugin identity");
+        validate_name(member)?;
+        Ok(format!("{}@{member}", plugin.namespace()))
+    }
+
+    pub fn register_script_api(
+        &mut self,
+        plugin: Option<&Plugin>,
+        name: &str,
+        handler: H,
+    ) -> Result<()> {
+        let name = match plugin {
+            Some(plugin) => self.member(plugin, name)?,
+            None => {
+                validate_name(name)?;
+                name.to_owned()
+            }
+        };
+        self.insert_api(name, ApiHandler::Script(handler))
+    }
+
+    fn insert_api(&mut self, name: String, handler: ApiHandler<H>) -> Result<()> {
+        match self.apis.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(handler);
+                Ok(())
+            }
+            Entry::Occupied(entry) => anyhow::bail!("duplicate API: {}", entry.key()),
+        }
+    }
+
+    pub fn api(&self, name: &str) -> Result<&ApiHandler<H>> {
+        self.apis
+            .get(name)
+            .with_context(|| format!("unknown API: {name}"))
+    }
+
+    pub fn validate_apis(&self) -> Result<()> {
+        if let Some(error) = &self.api_error {
+            anyhow::bail!("{error}");
+        }
+        Ok(())
+    }
+
+    pub fn subscribe(&mut self, event: String, handler: H) -> Result<()> {
+        let (namespace, member) = event.split_once('@').context("expected namespace@event")?;
+        validate_name(namespace)?;
+        validate_name(member)?;
+        self.subscriptions.entry(event).or_default().push(handler);
+        Ok(())
+    }
+
+    pub fn subscribers(&self, event: &str) -> &[H] {
+        self.subscriptions.get(event).map_or(&[], Vec::as_slice)
     }
 
     pub fn register_buffer(&mut self, kind: &str, backend: BufferBackend<H>) {
@@ -219,7 +305,8 @@ impl<H> Registry<H> {
                     && match self.commands.get(&command.id) {
                         Some(
                             CommandImplementation::External(_)
-                            | CommandImplementation::SelectedLines(_),
+                            | CommandImplementation::SelectedLines(_)
+                            | CommandImplementation::Request(HostRequest::Session(_)),
                         ) => true,
                         Some(CommandImplementation::BufferEvent { kind, event }) => {
                             kind != OUTLINE || OutlineAction::from_event(event).is_none()
@@ -240,7 +327,9 @@ impl<H> Registry<H> {
                     CommandImplementation::OpenOutline if client_outline => {
                         BindingCommand::OpenOutline
                     }
-                    CommandImplementation::OpenOutline | CommandImplementation::External(_) => {
+                    CommandImplementation::OpenOutline
+                    | CommandImplementation::External(_)
+                    | CommandImplementation::Request(HostRequest::Session(_)) => {
                         BindingCommand::Script
                     }
                     CommandImplementation::SelectedLines(_) => BindingCommand::SelectedLines,
@@ -583,9 +672,41 @@ impl<H> Registry<H> {
     }
 }
 
+fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty() && !name.contains('@') && !name.chars().any(char::is_whitespace),
+        "invalid plugin name or member: {name:?}"
+    );
+    Ok(())
+}
+
 impl<H> PluginRegistrar for Registry<H> {
-    fn register_native_api(&mut self, name: &str, handler: crate::NativeApiHandler) {
-        self.native_apis.insert(name.into(), handler);
+    fn register_plugin(&mut self, namespace: &str) -> Result<Plugin> {
+        validate_name(namespace)?;
+        ensure!(
+            !self.plugins.contains_key(namespace),
+            "duplicate plugin namespace: {namespace}"
+        );
+        let plugin = Plugin(namespace.into());
+        self.plugins.insert(namespace.to_owned(), plugin.clone());
+        Ok(plugin)
+    }
+
+    fn register_api(
+        &mut self,
+        plugin: &Plugin,
+        member: &str,
+        handler: NativeApiHandler,
+    ) -> Result<()> {
+        self.insert_api(self.member(plugin, member)?, ApiHandler::Native(handler))
+    }
+
+    fn register_native_api(&mut self, name: &str, handler: NativeApiHandler) {
+        if let Err(error) = validate_name(name)
+            .and_then(|()| self.insert_api(name.to_owned(), ApiHandler::Native(handler)))
+        {
+            self.api_error = Some(error.to_string());
+        }
     }
 
     fn register_cli(&mut self, namespace: &str, handler: CliHandler) {

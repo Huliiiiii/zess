@@ -245,6 +245,7 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
     let actions = [
         reload_request(buffer_id),
         CommandAction::Invoke {
+            document: None,
             target: CommandTarget::Document { buffer_id },
             name: "config-reload".into(),
             argument: Value::Null,

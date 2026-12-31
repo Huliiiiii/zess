@@ -323,6 +323,7 @@ impl<C: Clipboard> ClientSession<C> {
                 }
                 workbench::Effect::Restart(_)
                 | workbench::Effect::CodeActions(_)
+                | workbench::Effect::PendingScript(_)
                 | workbench::Effect::FormatDocument(_)
                 | workbench::Effect::OpenDocument { .. }
                 | workbench::Effect::DocumentJump { .. }
@@ -333,6 +334,7 @@ impl<C: Clipboard> ClientSession<C> {
                 workbench::Effect::CodeActions(query) => {
                     self.code_actions.open(query, Instant::now());
                 }
+                workbench::Effect::PendingScript(script) => self.commands.enqueue_script(script),
                 workbench::Effect::FormatDocument(source) => {
                     self.commands.enqueue_format(source);
                 }
@@ -529,7 +531,12 @@ impl<C: Clipboard> ClientSession<C> {
                     .expect("the workbench receives input only after a snapshot")
                     .state;
                 for effect in effects {
-                    if !synchronized && matches!(effect, workbench::Effect::Restart(_)) {
+                    if !synchronized
+                        && matches!(
+                            effect,
+                            workbench::Effect::Restart(_) | workbench::Effect::PendingScript(_)
+                        )
+                    {
                         ui.show_notice("Workspace unavailable; command was not submitted");
                         continue;
                     }
