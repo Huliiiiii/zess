@@ -351,15 +351,30 @@ impl BuiltinPlugins {
         ] {
             browser::bind_event(registry, "git-sidebar", event, description, &["i", key]);
         }
-        for (event, description, scope) in [
+        for (event, description, scope, label, key) in [
             (
                 "stage",
                 "Stage files and go to next unstaged file",
                 "git-sidebar-unstaged",
+                "Unstaged files",
+                "a",
             ),
-            ("unstage", "Unstage files", "git-sidebar-staged"),
-            ("discard", "Discard file changes", "git-sidebar-discard"),
+            (
+                "unstage",
+                "Unstage files",
+                "git-sidebar-staged",
+                "Staged files",
+                "u",
+            ),
+            (
+                "discard",
+                "Discard file changes",
+                "git-sidebar-discard",
+                "Discard file changes",
+                "r",
+            ),
         ] {
+            registry.scope(scope, label);
             let command = format!("git.sidebar.{event}");
             registry.scoped_buffer_command(
                 &command,
@@ -368,6 +383,10 @@ impl BuiltinPlugins {
                 "git-sidebar",
                 event,
             );
+            for mode in ["normal", "select"] {
+                registry.binding(scope, mode, &[key], &command);
+                registry.binding(scope, mode, &["space", "g", key], &command);
+            }
         }
         registry.view_defaults(
             "git-sidebar",
@@ -419,8 +438,9 @@ impl BuiltinPlugins {
                     argument: serde_json::json!({ "argument": argument }),
                 },
             );
-            for scope in scopes {
-                for mode in ["normal", "select"] {
+            for mode in ["normal", "select"] {
+                registry.binding("git-sidebar", mode, &[key], id);
+                for scope in scopes {
                     registry.binding(scope, mode, &["space", "g", key], id);
                 }
             }
@@ -700,24 +720,9 @@ impl BuiltinPlugins {
         }
         for (scope, label, bindings) in [
             (
-                "git-sidebar-unstaged",
-                "Unstaged files",
-                &[("a", "git.sidebar.stage")][..],
-            ),
-            (
-                "git-sidebar-discard",
-                "Discard file changes",
-                &[("r", "git.sidebar.discard")],
-            ),
-            (
-                "git-sidebar-staged",
-                "Staged files",
-                &[("u", "git.sidebar.unstage")],
-            ),
-            (
                 "git-hunk-unstaged",
                 "Unstaged changes",
-                &[("a", "git.diff.stage-hunk"), ("r", "git.diff.restore-hunk")],
+                &[("a", "git.diff.stage-hunk"), ("r", "git.diff.restore-hunk")][..],
             ),
             (
                 "git-hunk-deleted-file",

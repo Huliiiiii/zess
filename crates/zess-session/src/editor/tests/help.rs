@@ -447,19 +447,51 @@ fn staging_keys_follow_the_focused_git_scope() {
             keymap.resolve(&base, mode, &["Enter".into()]),
             KeyResolution::Unbound
         ));
-        for sidebar in [
-            &["global", "data", "git-sidebar"][..],
-            &["global", "data", "git-sidebar", "git-sidebar-unstaged"],
-            &["global", "data", "git-sidebar", "git-sidebar-staged"],
+        for (operation, commands) in [
+            (None, [None; 3]),
+            (
+                Some("git-sidebar-unstaged"),
+                [Some("git.sidebar.stage"), None, None],
+            ),
+            (
+                Some("git-sidebar-discard"),
+                [None, None, Some("git.sidebar.discard")],
+            ),
+            (
+                Some("git-sidebar-staged"),
+                [None, Some("git.sidebar.unstage"), None],
+            ),
         ] {
+            let mut sidebar = vec![
+                "global",
+                "filter-list",
+                "data",
+                "multi-buffer",
+                "git-sidebar",
+            ];
+            sidebar.extend(operation);
             assert!(matches!(
-                keymap.resolve(sidebar, mode, &["Enter".into()]),
+                keymap.resolve(&sidebar, mode, &["Enter".into()]),
                 KeyResolution::Command("git.sidebar.open")
             ));
-            for key in ["s", "u", "d", "a", "t", "Tab", "Esc"] {
+            for (key, command) in ["a", "u", "r"].into_iter().zip(commands) {
+                let direct = keymap.resolve(&sidebar, mode, &[key.into()]);
+                let prefixed =
+                    keymap.resolve(&sidebar, mode, &["space".into(), "g".into(), key.into()]);
+                for binding in [direct, prefixed] {
+                    match (binding, command) {
+                        (KeyResolution::Command(resolved), Some(expected)) => {
+                            assert_eq!(resolved, expected, "{sidebar:?} {mode}: {key}");
+                        }
+                        (KeyResolution::Unbound, None) => {}
+                        _ => panic!("{sidebar:?} {mode}: unexpected resolution for {key}"),
+                    }
+                }
+            }
+            for key in ["s", "d", "t", "Tab", "Esc"] {
                 let keys = [key.into()];
                 match (
-                    keymap.resolve(sidebar, mode, &keys),
+                    keymap.resolve(&sidebar, mode, &keys),
                     keymap.resolve(&base, mode, &keys),
                 ) {
                     (KeyResolution::Command(resolved), KeyResolution::Command(inherited)) => {
@@ -501,18 +533,6 @@ fn staging_keys_follow_the_focused_git_scope() {
                     None,
                     None,
                 ],
-            ),
-            (
-                "git-sidebar-unstaged",
-                [Some("git.sidebar.stage"), None, None, None],
-            ),
-            (
-                "git-sidebar-discard",
-                [None, None, Some("git.sidebar.discard"), None],
-            ),
-            (
-                "git-sidebar-staged",
-                [None, Some("git.sidebar.unstage"), None, None],
             ),
             (
                 "git-selection-unstaged",

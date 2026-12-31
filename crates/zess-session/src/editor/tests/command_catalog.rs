@@ -118,8 +118,10 @@ fn git_repository_keys_and_hints_are_local_to_the_sidebar_and_project_diff() {
             ] {
                 let keys = ["space".into(), "g".into(), key.into()];
                 let binding = keymap.resolve(&scopes, mode, &keys);
+                let direct = keymap.resolve(&scopes, mode, &[key.into()]);
                 if historical {
                     assert!(matches!(binding, KeyResolution::Unbound));
+                    assert!(matches!(direct, KeyResolution::Unbound));
                     continue;
                 }
                 assert!(
@@ -129,6 +131,11 @@ fn git_repository_keys_and_hints_are_local_to_the_sidebar_and_project_diff() {
                 let KeyResolution::Command(command) = binding else {
                     panic!("expected a Git command for {scope} {mode} {key}");
                 };
+                if scope == "git-sidebar" {
+                    assert!(matches!(direct, KeyResolution::Command(id) if id == command));
+                } else {
+                    assert!(matches!(direct, KeyResolution::Unbound));
+                }
                 assert!(matches!(
                     catalog.implementation(command),
                     Some(BindingCommand::Request(HostRequest::Action { name, argument: payload }))
