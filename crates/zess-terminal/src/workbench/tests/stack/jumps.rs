@@ -65,7 +65,7 @@ fn jumping_back_restores_the_wrapped_row_visible_before_search_preview() {
 #[test]
 fn definition_history_keeps_the_viewport_from_before_the_response() {
     let (mut w, mut state) = workspace();
-    state.buffers[0].lsp.definition = true;
+    state.buffers[0].language.definition = true;
     let pane = w.active_pane().unwrap();
     let text = w.documents.text_for_view(pane).unwrap();
     text.select_at(pane.view_id, 5, false);
@@ -956,7 +956,7 @@ fn folding_and_reopening_a_jump_preserves_layout_redo() {
 #[test]
 fn fullscreen_file_blocks_new_and_in_flight_workspace_jumps() {
     let (mut w, mut state) = workspace();
-    state.buffers[0].lsp.definition = true;
+    state.buffers[0].language.definition = true;
     let source = w.active_pane().unwrap();
     native(&mut w, &state, "select-all");
     let commands = ["goto-file", zess_protocol::GOTO_DEFINITION_COMMAND];

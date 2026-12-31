@@ -2,7 +2,7 @@ use super::*;
 use crate::statusline::Statuslines;
 use zess_plugin::PreviewArea;
 use zess_protocol::{
-    BufferKind, BufferSummary, LanguageServerCapabilities, ProjectDocumentEdit, SessionSnapshot,
+    BufferKind, BufferSummary, LanguageCapabilities, ProjectDocumentEdit, SessionSnapshot,
     document::{DocumentEvent, DocumentHistory, DocumentSnapshot},
 };
 use zess_ui::{Frame, FrameRow, MouseEvent, MouseKind};
@@ -76,7 +76,7 @@ fn draw_with_indicator(
                 },
                 modified: true,
                 deleted: false,
-                lsp: LanguageServerCapabilities::default(),
+                language: LanguageCapabilities::default(),
                 diagnostics: None,
             })
             .into(),

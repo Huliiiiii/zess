@@ -94,7 +94,7 @@ fn detach_waiting_for_workspace_positions_is_cancelled_when_a_fullscreen_file_is
         kind: BufferKind::Text { path: path.clone() },
         modified: false,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     let private_document = DocumentSnapshot {
@@ -517,7 +517,7 @@ fn a_replayed_page_open_waits_for_the_covered_page_and_its_saved_layer() {
         },
         modified: false,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     let result = move || ServerMessage::CommandResult {
@@ -727,7 +727,7 @@ fn complete_document_open(
         },
         modified: false,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     state.workspace.buffers.push(8);
@@ -800,7 +800,7 @@ fn complete_document_open(
             kind: BufferKind::Text { path: None },
             modified: false,
             deleted: false,
-            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            language: zess_protocol::LanguageCapabilities::default(),
             diagnostics: None,
         });
     }
@@ -1003,7 +1003,7 @@ fn quitting_the_new_scratch_exits_after_replacing_the_unused_default_scratch() {
         kind: BufferKind::Text { path: None },
         modified: false,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     state.workspace.buffers.push(8);

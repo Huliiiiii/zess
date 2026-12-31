@@ -48,7 +48,7 @@ fn inlay_hints_preserve_label_order_and_padding_only_for_the_requested_viewport(
             .snapshot()
             .buffers
             .iter()
-            .any(|summary| summary.id == buffer_id && summary.lsp.inlay_hints)
+            .any(|summary| summary.id == buffer_id && summary.language.inlay_hints)
     });
     let view = session.client_state.focus;
     let version = session.document(buffer_id).unwrap().document_version();

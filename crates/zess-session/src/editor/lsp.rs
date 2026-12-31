@@ -1,10 +1,13 @@
 mod actions;
+mod formatting;
 mod hints;
 mod server;
 mod transport;
 mod workspace_edit;
 
-use helix_core::syntax::config::{LanguageConfiguration, LanguageServerFeature as Feature};
+use helix_core::syntax::config::{
+    FormatterConfiguration, LanguageConfiguration, LanguageServerFeature as Feature,
+};
 use helix_lsp_types::{Position, Url};
 use zess_platform::{FileSystem, ProcessRunner};
 use zess_protocol::{
@@ -37,7 +40,7 @@ struct ServerKey {
     root: PathBuf,
 }
 
-type Features = SmallVec<[Feature; 5]>;
+type Features = SmallVec<[Feature; 6]>;
 
 struct DocumentServer {
     key: ServerKey,
@@ -95,10 +98,8 @@ impl DocumentServer {
         }
         server.sync(uri, language, text).ok()?;
         // A server can accept didOpen without supporting subsequent changes.
-        if features.contains(&Feature::CodeAction)
-            && !server.synchronized(uri, text.document_version())
-        {
-            features.retain(|feature| *feature != Feature::CodeAction);
+        if !server.synchronized(uri, text.document_version()) {
+            features.retain(|feature| !matches!(feature, Feature::CodeAction | Feature::Format));
             if features.is_empty() {
                 return None;
             }
@@ -115,6 +116,7 @@ struct Document {
     language: String,
     language_id: String,
     uri: Url,
+    formatter: Option<FormatterConfiguration>,
     servers: Vec<DocumentServer>,
 }
 
@@ -145,10 +147,14 @@ impl Document {
                 Feature::GotoReference,
                 Feature::Diagnostics,
                 Feature::CodeAction,
+                Feature::Format,
                 Feature::InlayHints,
             ]
             .into_iter()
-            .filter(|&feature| features.has_feature(feature))
+            .filter(|&feature| {
+                features.has_feature(feature)
+                    && (feature != Feature::Format || config.formatter.is_none())
+            })
             .collect();
             if enabled.is_empty() {
                 continue;
@@ -197,6 +203,7 @@ impl Document {
                 .unwrap_or(language)
                 .to_owned(),
             uri,
+            formatter: config.formatter.clone(),
             servers,
         })
     }
@@ -267,6 +274,7 @@ enum Request {
         original: Box<helix_lsp_types::CodeAction>,
     },
     Execute(String),
+    Format(String),
     Hints {
         view_id: ViewId,
         source: Source,
@@ -406,6 +414,7 @@ impl LanguageServers {
                     self.servers.remove(&route.key);
                 }
             }
+            changed |= document.formatter.is_some();
             self.documents.insert(buffer, document);
         }
 
@@ -476,6 +485,12 @@ impl LanguageServers {
         self.supports(buffer, Feature::CodeAction)
     }
 
+    pub(super) fn supports_format(&self, buffer: BufferId) -> bool {
+        self.documents.get(&buffer).is_some_and(|document| {
+            document.formatter.is_some() || document.providers(Feature::Format).next().is_some()
+        })
+    }
+
     pub(super) fn supports_inlay_hints(&self, buffer: BufferId) -> bool {
         self.supports(buffer, Feature::InlayHints)
     }
@@ -488,6 +503,8 @@ impl LanguageServers {
                 .then_some(zess_protocol::REFERENCES_KEY_SCOPE),
             self.supports_code_action(buffer)
                 .then_some(zess_protocol::CODE_ACTION_KEY_SCOPE),
+            self.supports_format(buffer)
+                .then_some(zess_protocol::FORMAT_KEY_SCOPE),
             self.supports_inlay_hints(buffer)
                 .then_some(zess_protocol::INLAY_HINTS_KEY_SCOPE),
         ]
@@ -814,9 +831,10 @@ impl Session {
                     original,
                 } => self.resolved_code_action(&operation, *original, result),
                 Request::Execute(operation) => self.executed_code_action(&operation, result),
+                Request::Format(operation) => self.formatted_document(&operation, result, encoding),
             }
         }
-        changed | self.poll_code_action_edit()
+        changed | self.poll_code_action_edit() | self.poll_formatting()
     }
 
     fn complete_navigation(
@@ -891,6 +909,7 @@ impl Session {
 
     pub(crate) fn detach_language_requests(&mut self) {
         self.detach_code_actions();
+        self.cancel_formatting();
         self.cancel_language_requests(|target| matches!(target, Request::Hints { .. }));
         self.client_state.lsp.messages.clear();
     }

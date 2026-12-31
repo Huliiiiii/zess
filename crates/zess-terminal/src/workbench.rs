@@ -16,7 +16,7 @@ use zess_plugin::{
 use zess_protocol::resource::PageFilter;
 use zess_protocol::{
     BufferKind, ClientActionKind, CommandAction, CommandOutcome, CommandTarget,
-    LanguageServerCapabilities, SessionSnapshot, ViewSelection, ViewSnapshot,
+    LanguageCapabilities, SessionSnapshot, ViewSelection, ViewSnapshot,
     bindings::BindingCommand,
     document::DocumentEvent,
     resource::{
@@ -86,6 +86,7 @@ pub(super) enum Effect {
     Command(CommandAction),
     IndexWriteFailed,
     CodeActions(CodeActionQuery),
+    FormatDocument(LanguageSource),
     ReloadDocument {
         buffer_id: u64,
     },
@@ -374,13 +375,13 @@ impl Workbench {
         &self,
         pane: DocumentPane,
         state: &SessionSnapshot,
-    ) -> LanguageServerCapabilities {
+    ) -> LanguageCapabilities {
         let Some(buffer) = state
             .buffers
             .iter()
             .find(|buffer| buffer.id == pane.buffer_id)
         else {
-            return LanguageServerCapabilities::default();
+            return LanguageCapabilities::default();
         };
         let surface = self.active_surface();
         let writable = self
@@ -401,12 +402,21 @@ impl Workbench {
                 _ => file,
             };
 
-        LanguageServerCapabilities {
-            definition: workspace && buffer.lsp.definition,
-            references: workspace && buffer.lsp.references,
-            code_action: editable && buffer.lsp.code_action,
-            inlay_hints: writable && file && buffer.lsp.inlay_hints,
+        LanguageCapabilities {
+            definition: workspace && buffer.language.definition,
+            references: workspace && buffer.language.references,
+            code_action: editable && buffer.language.code_action,
+            format: editable && buffer.language.format,
+            inlay_hints: writable && file && buffer.language.inlay_hints,
         }
+    }
+
+    pub(super) fn format_source(&self, state: &SessionSnapshot) -> Option<LanguageSource> {
+        let pane = self.active_document(state)?;
+        if !self.language_commands(pane, state).format {
+            return None;
+        }
+        self.documents.language_source(pane)
     }
 
     fn exit_buffer(pane: DocumentPane, state: &SessionSnapshot) -> u64 {
@@ -663,6 +673,7 @@ impl Workbench {
                 commands
                     .code_action
                     .then_some(zess_protocol::CODE_ACTION_KEY_SCOPE),
+                commands.format.then_some(zess_protocol::FORMAT_KEY_SCOPE),
                 commands
                     .inlay_hints
                     .then_some(zess_protocol::INLAY_HINTS_KEY_SCOPE),
@@ -2935,6 +2946,14 @@ impl Workbench {
                         references,
                     },
                 });
+            }
+            zess_protocol::FORMAT_COMMAND => {
+                ensure!(arg.is_empty(), "{name} takes no argument");
+                let source = self
+                    .format_source(state)
+                    .context("formatting requires an editable file with a formatter")?;
+                self.cancel_active_command(state);
+                effects.push(Effect::FormatDocument(source));
             }
             zess_protocol::CODE_ACTION_COMMAND | zess_protocol::TOGGLE_INLAY_HINTS_COMMAND => {
                 ensure!(arg.is_empty(), "{name} takes no argument");

@@ -972,9 +972,10 @@ fn editable_worktree_summary() -> zess_protocol::BufferSummary {
         },
         modified: false,
         deleted: false,
-        lsp: LanguageServerCapabilities {
+        language: LanguageCapabilities {
+            format: true,
             code_action: true,
-            ..LanguageServerCapabilities::default()
+            ..LanguageCapabilities::default()
         },
         diagnostics: None,
     }
@@ -1063,7 +1064,7 @@ fn open_two_file_project_diff() -> (Workbench, SessionSnapshot) {
             kind: BufferKind::Text { path: None },
             modified: false,
             deleted: false,
-            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            language: zess_protocol::LanguageCapabilities::default(),
             diagnostics: None,
         }],
         styles: diff_styles(),
@@ -1149,7 +1150,7 @@ fn restore_project(
         kind: BufferKind::Text { path: None },
         modified: false,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     let saved = workbench.workspace_view(state);
@@ -1259,7 +1260,7 @@ fn workbench_with_a_modified_document() -> (Workbench, SessionSnapshot, Document
             },
             modified: false,
             deleted: false,
-            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            language: zess_protocol::LanguageCapabilities::default(),
             diagnostics: None,
         }],
         ..Default::default()
@@ -1345,7 +1346,7 @@ fn open_commit_message(workbench: &mut Workbench, state: &mut SessionSnapshot) {
         },
         modified: false,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     assert!(workbench.open_file_layer(9, state, VecDeque::new()));

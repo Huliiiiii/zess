@@ -12,7 +12,7 @@ use zess_protocol::{
 
 use super::{
     ClientConnection, ClientUiState, Connection, ReceivedInput, RemoteStateCache,
-    pages::PendingFileEdit, workbench,
+    documents::LanguageSource, pages::PendingFileEdit, workbench,
 };
 
 pub(crate) enum DeferredInput {
@@ -185,21 +185,38 @@ struct QueuedCommand {
 )]
 enum QueuedAction {
     Command(CommandAction, OperationCompletion),
+    Format(LanguageSource),
     Reload(u64),
 }
 
 impl QueuedAction {
     fn prepare(
         self,
-        documents: &mut crate::documents::Documents,
+        workbench: &mut workbench::Workbench,
+        state: &zess_protocol::SessionSnapshot,
         ui: &mut ClientUiState,
     ) -> Option<(CommandAction, OperationCompletion)> {
         Some(match self {
             Self::Command(action, completion) => (action, completion),
-            Self::Reload(buffer_id) => match documents.reload_action(buffer_id) {
+            Self::Format(source) => {
+                let buffer_id = source.pane.buffer_id;
+                let Some(version) = workbench
+                    .documents
+                    .synchronized_version(buffer_id)
+                    .filter(|_| workbench.format_source(state) == Some(source))
+                else {
+                    ui.show_notice("Formatting cancelled because the source document changed");
+                    return None;
+                };
+                (
+                    CommandAction::FormatDocument { buffer_id, version },
+                    OperationCompletion::None,
+                )
+            }
+            Self::Reload(buffer_id) => match workbench.documents.reload_action(buffer_id) {
                 Ok(action) => (action, OperationCompletion::Reload { buffer_id }),
                 Err(error) => {
-                    documents.cancel_queued_reload(buffer_id);
+                    workbench.documents.cancel_queued_reload(buffer_id);
                     ui.show_error(zess_error::ErrorReport::capture(&error));
                     return None;
                 }
@@ -240,7 +257,9 @@ impl CommandScope {
                 }
             }
             CommandAction::ApplyCodeAction { menu, .. } => CommandScope::WorkspaceEdit(Some(*menu)),
-            CommandAction::ProjectHistory { .. } => CommandScope::WorkspaceEdit(None),
+            CommandAction::ProjectHistory { .. } | CommandAction::FormatDocument { .. } => {
+                CommandScope::WorkspaceEdit(None)
+            }
             CommandAction::ClientExit { .. }
             | CommandAction::ForceClientExit { .. }
             | CommandAction::StopSession { .. } => CommandScope::Workspace,
@@ -481,6 +500,14 @@ impl ClientCommands {
         });
     }
 
+    pub(super) fn enqueue_format(&mut self, source: LanguageSource) {
+        self.queued.push_back(QueuedCommand {
+            interaction: self.interaction,
+            scope: CommandScope::WorkspaceEdit(None),
+            action: QueuedAction::Format(source),
+        });
+    }
+
     pub(super) fn enqueue_reload(&mut self, buffer_id: u64) {
         self.queued.push_back(QueuedCommand {
             interaction: self.interaction,
@@ -695,7 +722,9 @@ impl ClientCommands {
                 CommandScope::Document(buffer) => {
                     let ready = match &command.action {
                         QueuedAction::Reload(_) => workbench.documents.reload_ready(buffer),
-                        QueuedAction::Command(..) => workbench.documents.command_ready(buffer),
+                        QueuedAction::Command(..) | QueuedAction::Format(_) => {
+                            workbench.documents.command_ready(buffer)
+                        }
                     };
                     // A queued exit can be waiting on the command that requested this file.
                     let finishes_file_layer = matches!(
@@ -753,7 +782,7 @@ impl ClientCommands {
 
     pub(super) fn submit_ready(
         &mut self,
-        server: &ServerInstanceId,
+        remote: &RemoteStateCache,
         active: &mut Connection,
         positions: &mut crate::workspace_view::WorkspaceViewSync,
         workbench: &mut workbench::Workbench,
@@ -767,7 +796,7 @@ impl ClientCommands {
                 ui.show_notice("Resolve pending document conflicts before editing the workspace");
                 continue;
             }
-            let Some((action, completion)) = command.action.prepare(&mut workbench.documents, ui)
+            let Some((action, completion)) = command.action.prepare(workbench, &remote.state, ui)
             else {
                 continue;
             };
@@ -804,7 +833,7 @@ impl ClientCommands {
             }
             let message = ClientMessage::Command {
                 request_id,
-                server_instance: server.clone(),
+                server_instance: remote.server_instance.clone(),
                 action,
             };
             // A review contains multiple independently bounded excerpts and comments.

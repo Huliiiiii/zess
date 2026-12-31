@@ -23,7 +23,7 @@ fn state() -> SessionSnapshot {
                 kind: BufferKind::Text { path: None },
                 modified: false,
                 deleted: false,
-                lsp: zess_protocol::LanguageServerCapabilities::default(),
+                language: zess_protocol::LanguageCapabilities::default(),
                 diagnostics: None,
             })
             .collect(),
@@ -1536,7 +1536,7 @@ fn gd_opens_the_definition_buffer_at_the_target_character_when_supported() {
     assert!(workbench.apply_key("g", &state, 80).unwrap().is_empty());
     assert!(workbench.apply_key("d", &state, 80).unwrap().is_empty());
 
-    state.buffers[0].lsp.definition = true;
+    state.buffers[0].language.definition = true;
     assert!(workbench.apply_key("g", &state, 80).unwrap().is_empty());
     let [
         Effect::DocumentJump {

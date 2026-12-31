@@ -13,7 +13,8 @@ fn session() -> ServerMessage {
         ViewContent::Text { lines: Vec::new() },
         &["global", "text"],
     );
-    state.buffers[0].lsp.code_action = true;
+    state.buffers[0].language.code_action = true;
+    state.buffers[0].language.format = true;
     let mut registry = Registry::<()>::default();
     for (scope, mode, keys, command) in [
         ("text", "normal", &["i"][..], "insert"),
@@ -21,6 +22,12 @@ fn session() -> ServerMessage {
         ("text", "normal", &[":"], "command-prompt"),
         ("text", "normal", &["%"], "select-all"),
         ("text", "normal", &["f"], "flip-selections"),
+        (
+            zess_protocol::FORMAT_KEY_SCOPE,
+            "normal",
+            &["space", "f"],
+            zess_protocol::FORMAT_COMMAND,
+        ),
         (
             CODE_ACTION_KEY_SCOPE,
             "normal",
@@ -184,6 +191,73 @@ fn edits(sent: &[ClientMessage]) -> Vec<(u64, &str)> {
             Some((*base_version, change.insert.as_str()))
         })
         .collect()
+}
+
+#[test]
+fn formatting_waits_for_the_edited_version_and_blocks_input_until_the_result() {
+    let mut updated = source();
+    updated.version = 3;
+    updated.text = "formatted".into();
+    updated.modified = true;
+    let sent = run(
+        vec![
+            (
+                6,
+                vec![ServerMessage::Document(DocumentEvent::Applied {
+                    buffer_id: 7,
+                    sequence: 1,
+                    version: 2,
+                    modified: true,
+                })],
+            ),
+            (
+                10,
+                vec![
+                    ServerMessage::Document(DocumentEvent::Snapshot(updated)),
+                    completed(
+                        1,
+                        CommandOutcome::ProjectEdited {
+                            transaction: ProjectTransaction {
+                                id: ProjectTransactionId(42),
+                                title: "Format".into(),
+                                documents: vec![ProjectDocumentEdit {
+                                    buffer_id: 7,
+                                    version: 3,
+                                    modified_before_edit: true,
+                                    ranges: std::iter::once(0..9).collect(),
+                                }],
+                            },
+                            error: None,
+                        },
+                    ),
+                ],
+            ),
+        ],
+        VecDeque::from([
+            key(KeyCode::Char('i')),
+            key(KeyCode::Char('A')),
+            key(KeyCode::Esc),
+            key(KeyCode::Char(' ')),
+            key(KeyCode::Char('f')),
+            key(KeyCode::Char('i')),
+            key(KeyCode::Char('B')),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]),
+    );
+    assert!(matches!(
+        actions(&sent).as_slice(),
+        [CommandAction::FormatDocument {
+            buffer_id: 7,
+            version: 2
+        }]
+    ));
+    assert_eq!(edits(&sent), [(1, "A"), (3, "B")]);
 }
 
 #[test]
@@ -600,7 +674,7 @@ fn a_commit_started_during_replay_receives_the_remaining_input() {
         kind: BufferKind::Text {
             path: message.path.clone(),
         },
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         ..state.buffers[0].clone()
     });
     state.client_actions.push(zess_protocol::ClientAction {

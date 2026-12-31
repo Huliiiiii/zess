@@ -149,7 +149,7 @@ fn git_arguments_are_forwarded_to_the_session_even_when_the_subcommand_is_missin
             kind: BufferKind::Text { path: None },
             modified: false,
             deleted: false,
-            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            language: zess_protocol::LanguageCapabilities::default(),
             diagnostics: None,
         }],
         ..Default::default()
@@ -402,7 +402,7 @@ fn restoring_a_closed_document_layer_returns_to_its_page() {
             kind: BufferKind::Text { path: None },
             modified: false,
             deleted: false,
-            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            language: zess_protocol::LanguageCapabilities::default(),
             diagnostics: None,
         }],
         ..Default::default()
@@ -436,7 +436,7 @@ fn reconnecting_returns_to_the_previous_document_when_an_unsaved_file_layer_join
                 kind: BufferKind::Text { path: None },
                 modified: false,
                 deleted: false,
-                lsp: zess_protocol::LanguageServerCapabilities::default(),
+                language: zess_protocol::LanguageCapabilities::default(),
                 diagnostics: None,
             },
             zess_protocol::BufferSummary {
@@ -446,7 +446,7 @@ fn reconnecting_returns_to_the_previous_document_when_an_unsaved_file_layer_join
                 },
                 modified: true,
                 deleted: false,
-                lsp: zess_protocol::LanguageServerCapabilities::default(),
+                language: zess_protocol::LanguageCapabilities::default(),
                 diagnostics: None,
             },
         ],

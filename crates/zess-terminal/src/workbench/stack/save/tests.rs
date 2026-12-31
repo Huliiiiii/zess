@@ -14,7 +14,7 @@ fn mixed_stack() -> (Workbench, SessionSnapshot, Vec<u64>) {
             kind: BufferKind::Text { path: None },
             modified: true,
             deleted: false,
-            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            language: zess_protocol::LanguageCapabilities::default(),
             diagnostics: None,
         });
         workbench.documents.open(buffer_id);

@@ -323,6 +323,7 @@ impl<C: Clipboard> ClientSession<C> {
                 }
                 workbench::Effect::Restart(_)
                 | workbench::Effect::CodeActions(_)
+                | workbench::Effect::FormatDocument(_)
                 | workbench::Effect::OpenDocument { .. }
                 | workbench::Effect::DocumentJump { .. }
                     if !synchronized =>
@@ -331,6 +332,9 @@ impl<C: Clipboard> ClientSession<C> {
                 }
                 workbench::Effect::CodeActions(query) => {
                     self.code_actions.open(query, Instant::now());
+                }
+                workbench::Effect::FormatDocument(source) => {
+                    self.commands.enqueue_format(source);
                 }
                 workbench::Effect::OpenDocument { view_id, path } => {
                     self.commands.enqueue(
@@ -450,7 +454,7 @@ impl<C: Clipboard> ClientSession<C> {
                 self.detach.leaving(),
             )?;
             self.commands.submit_ready(
-                &remote.server_instance,
+                remote,
                 active,
                 &mut self.positions,
                 &mut self.workbench,

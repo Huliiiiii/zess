@@ -846,7 +846,7 @@ fn staging_an_insertion_in_the_unstaged_view_advances_to_the_shifted_deletion() 
             },
             modified: false,
             deleted: false,
-            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            language: zess_protocol::LanguageCapabilities::default(),
             diagnostics: None,
         }],
         ..Default::default()

@@ -114,7 +114,7 @@ fn preferred_action_syncs_its_edit_before_granting_the_command_permission_to_edi
     wait_for_server(&fixture, &mut session, |session| {
         session.snapshot().buffers.iter().any(|summary| {
             summary.id == buffer
-                && summary.lsp.code_action
+                && summary.language.code_action
                 && summary
                     .diagnostics
                     .as_ref()
@@ -183,7 +183,7 @@ respond(request, [{"title": "Replace", "edit": {"changes": {doc["uri"]: [
             .snapshot()
             .buffers
             .iter()
-            .any(|summary| summary.id == buffer && summary.lsp.code_action)
+            .any(|summary| summary.id == buffer && summary.language.code_action)
     });
     let (menu, _) = actions(&fixture, &mut session, buffer);
     let apply = CommandAction::ApplyCodeAction { menu, index: 0 };
@@ -232,7 +232,7 @@ respond(request, [{"title": "Fix", "edit": {"changes": {doc["uri"]: [
             .snapshot()
             .buffers
             .iter()
-            .any(|summary| summary.id == buffer && summary.lsp.code_action)
+            .any(|summary| summary.id == buffer && summary.language.code_action)
     });
     let (menu, items) = actions(&fixture, &mut session, buffer);
     assert_eq!(items.len(), 1);
@@ -253,7 +253,7 @@ fn fixer_session(fixture: &Fixture, scenario: &str) -> (Session, u64) {
             .snapshot()
             .buffers
             .iter()
-            .any(|summary| summary.id == buffer && summary.lsp.code_action)
+            .any(|summary| summary.id == buffer && summary.language.code_action)
     });
     (session, buffer)
 }

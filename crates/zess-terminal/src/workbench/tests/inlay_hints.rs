@@ -7,7 +7,7 @@ use zess_protocol::{
 fn editor(text: &str) -> Terminal {
     let mut terminal = Terminal::document(text);
     terminal.workbench.documents.mark_subscribed(7);
-    terminal.state.buffers[0].lsp.inlay_hints = true;
+    terminal.state.buffers[0].language.inlay_hints = true;
     terminal
 }
 
@@ -265,19 +265,19 @@ fn capability_changes_during_a_prefix_keep_valid_bindings_and_consume_cancelled_
             TOGGLE_INLAY_HINTS_COMMAND,
         ),
     ]);
-    terminal.state.buffers[0].lsp.code_action = true;
+    terminal.state.buffers[0].language.code_action = true;
     terminal.key("space");
-    terminal.state.buffers[0].lsp.inlay_hints = false;
+    terminal.state.buffers[0].language.inlay_hints = false;
     assert!(matches!(
         terminal.key("a").as_slice(),
         [super::Effect::CodeActions(_)]
     ));
     for key in ["a", "i"] {
-        terminal.state.buffers[0].lsp.inlay_hints = true;
-        terminal.state.buffers[0].lsp.code_action = true;
+        terminal.state.buffers[0].language.inlay_hints = true;
+        terminal.state.buffers[0].language.code_action = true;
         terminal.key("space");
-        terminal.state.buffers[0].lsp.inlay_hints = false;
-        terminal.state.buffers[0].lsp.code_action = false;
+        terminal.state.buffers[0].language.inlay_hints = false;
+        terminal.state.buffers[0].language.code_action = false;
         assert!(terminal.key(key).is_empty());
         assert_eq!(
             terminal.workbench.documents.mode(7, terminal.active_view()),

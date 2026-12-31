@@ -225,13 +225,44 @@ fn applying_a_delta_updates_text_and_selection_together() {
 }
 
 #[test]
-fn buffer_summary_advertises_only_supported_language_server_capabilities() {
+fn buffer_summary_advertises_only_supported_language_capabilities() {
     for (field, expected) in [
-        (None, (false, false, false, false)),
-        (Some("definition_supported"), (true, false, false, false)),
-        (Some("references_supported"), (false, true, false, false)),
-        (Some("code_action_supported"), (false, false, true, false)),
-        (Some("inlay_hints_supported"), (false, false, false, true)),
+        (None, LanguageCapabilities::default()),
+        (
+            Some("definition_supported"),
+            LanguageCapabilities {
+                definition: true,
+                ..Default::default()
+            },
+        ),
+        (
+            Some("references_supported"),
+            LanguageCapabilities {
+                references: true,
+                ..Default::default()
+            },
+        ),
+        (
+            Some("code_action_supported"),
+            LanguageCapabilities {
+                code_action: true,
+                ..Default::default()
+            },
+        ),
+        (
+            Some("format_supported"),
+            LanguageCapabilities {
+                format: true,
+                ..Default::default()
+            },
+        ),
+        (
+            Some("inlay_hints_supported"),
+            LanguageCapabilities {
+                inlay_hints: true,
+                ..Default::default()
+            },
+        ),
     ] {
         let wire = {
             let mut wire = serde_json::json!({
@@ -246,16 +277,7 @@ fn buffer_summary_advertises_only_supported_language_server_capabilities() {
         };
 
         let summary: BufferSummary = serde_json::from_value(wire.clone()).unwrap();
-        let lsp = &summary.lsp;
-        assert_eq!(
-            (
-                lsp.definition,
-                lsp.references,
-                lsp.code_action,
-                lsp.inlay_hints
-            ),
-            expected
-        );
+        assert_eq!(summary.language, expected);
         assert_eq!(serde_json::to_value(summary).unwrap(), wire);
     }
 }

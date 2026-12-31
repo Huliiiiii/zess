@@ -453,7 +453,7 @@ fn git_borrows_a_new_scratch_and_keeps_the_file_beneath_it() {
         kind: BufferKind::Text { path: None },
         modified: false,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     workbench.document_opened(scratch.view_id, scratch.buffer_id, &state);
@@ -1317,7 +1317,7 @@ fn a_late_file_comparison_does_not_replace_a_new_document_visit() {
         },
         modified: false,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     workbench.document_opened(pane.view_id, 8, &state);

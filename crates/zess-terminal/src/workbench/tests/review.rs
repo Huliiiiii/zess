@@ -14,8 +14,10 @@ fn a_review_draft_blocks_plugin_language_edits_to_the_file_underneath() {
     file.kind = BufferKind::Text {
         path: Some("/project/main.rs".into()),
     };
-    file.lsp.code_action = true;
+    file.language.format = true;
+    file.language.code_action = true;
     terminal.render();
+    assert!(terminal.workbench.format_source(&terminal.state).is_some());
     assert!(
         terminal
             .workbench
@@ -24,16 +26,21 @@ fn a_review_draft_blocks_plugin_language_edits_to_the_file_underneath() {
     );
 
     terminal.native("comment");
-    let action = HostRequest::Action {
-        name: zess_protocol::CODE_ACTION_COMMAND.into(),
-        argument: Value::Null,
-    };
-    assert!(
-        terminal
-            .workbench
-            .apply_request(action, &terminal.state)
-            .is_err()
-    );
+    for command in [
+        zess_protocol::FORMAT_COMMAND,
+        zess_protocol::CODE_ACTION_COMMAND,
+    ] {
+        let action = HostRequest::Action {
+            name: command.into(),
+            argument: Value::Null,
+        };
+        assert!(
+            terminal
+                .workbench
+                .apply_request(action, &terminal.state)
+                .is_err()
+        );
+    }
 }
 
 #[test]

@@ -13,7 +13,7 @@ fn references_session(fixture: &Fixture, scenario: &str) -> (Session, u64) {
             .snapshot()
             .buffers
             .iter()
-            .any(|summary| summary.id == buffer && summary.lsp.references)
+            .any(|summary| summary.id == buffer && summary.language.references)
     });
     (session, buffer)
 }

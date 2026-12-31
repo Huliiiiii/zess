@@ -157,6 +157,58 @@ fn wait_for_completion(fixture: &Fixture, session: &mut Session, id: &str) -> Co
     outcome
 }
 
+#[test]
+fn formatting_discards_edits_after_the_document_changes() {
+    let fixture = Fixture::new();
+    let (mut session, buffer) = language_server_session(
+        &fixture,
+        "foo\n",
+        r#"(options (name "fixer") (only-features (array "format")))"#,
+        r#"
+document = open_document(documentFormattingProvider=True)
+request = expect("textDocument/formatting")
+assert request["params"]["textDocument"]["uri"] == document["uri"]
+assert request["params"]["options"] == {"tabSize": 4, "insertSpaces": True}
+Path("requested").touch()
+expect("textDocument/didChange")
+respond(request, [{"range": {"start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 3}},
+                   "newText": "bar"}])
+"#,
+    );
+    wait_for_server(&fixture, &mut session, |session| {
+        session
+            .snapshot()
+            .buffers
+            .iter()
+            .any(|summary| summary.id == buffer && summary.language.format)
+    });
+    let action = CommandAction::FormatDocument {
+        buffer_id: buffer,
+        version: session.document(buffer).unwrap().document_version(),
+    };
+    assert!(session.begin_operation("format", &action).is_none());
+    wait_for_server(&fixture, &mut session, |_| {
+        fixture.0.join("requested").exists()
+    });
+    session
+        .edit_document(
+            buffer,
+            &[DocumentChange {
+                start: 3,
+                end: 3,
+                insert: "!".into(),
+            }],
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        wait_for_completion(&fixture, &mut session, "format"),
+        CommandOutcome::Failed { .. }
+    ));
+    assert_eq!(session.document(buffer).unwrap().text(), "foo!\n");
+}
+
 const DEFINITION_SERVER: &str = r#"
 try:
     init = receive()
@@ -434,7 +486,7 @@ fn definitions_use_the_current_document_and_the_servers_selection_range() {
             .iter()
             .find(|summary| summary.id == buffer)
             .unwrap()
-            .lsp
+            .language
             .definition
     );
     assert!(matches!(binding(&session), KeyResolution::Unbound));
@@ -443,7 +495,7 @@ fn definitions_use_the_current_document_and_the_servers_selection_range() {
             .snapshot()
             .buffers
             .iter()
-            .any(|summary| summary.id == buffer && summary.lsp.definition)
+            .any(|summary| summary.id == buffer && summary.language.definition)
     });
     assert!(
         matches!(binding(&session), KeyResolution::Command(command) if command == zess_protocol::GOTO_DEFINITION_COMMAND)
@@ -549,7 +601,7 @@ fn diagnostic_keys_select_versioned_language_server_ranges_until_the_server_clea
             .iter()
             .find(|summary| summary.id == buffer)
             .unwrap()
-            .lsp
+            .language
             .definition
     );
 
@@ -623,7 +675,7 @@ fn attaching_a_document_restores_definitions_after_the_server_exits() {
             .snapshot()
             .buffers
             .iter()
-            .any(|summary| summary.id == buffer && summary.lsp.definition)
+            .any(|summary| summary.id == buffer && summary.language.definition)
     };
     let request = CommandAction::GotoDefinition {
         buffer_id: buffer,

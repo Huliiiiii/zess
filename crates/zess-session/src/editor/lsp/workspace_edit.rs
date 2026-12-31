@@ -263,6 +263,63 @@ enum Source {
     File(FileWatch),
 }
 
+pub(super) fn text_edit_transaction(
+    rope: &Rope,
+    path: &Path,
+    edits: Vec<TextEdit>,
+    encoding: Encoding,
+) -> Result<Transaction> {
+    let offset = |position| {
+        encoding
+            .strict_offset(rope, position)
+            .with_context(|| format!("invalid edit position in {}", path.display()))
+    };
+    let mut changes = edits
+        .into_iter()
+        .map(|edit| {
+            let start = offset(edit.range.start)?;
+            let end = offset(edit.range.end)?;
+            ensure!(start <= end, "reversed edit range in {}", path.display());
+            let replacement = if edit.new_text.is_empty() {
+                None
+            } else {
+                Some(edit.new_text.into())
+            };
+            Ok((start, end, replacement))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Preserve the server's order for insertions at the same offset.
+    changes.sort_by_key(|&(start, _, _)| start);
+    ensure!(
+        changes.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+        "overlapping edits in {}",
+        path.display()
+    );
+    let changes_text = |(start, end, insert): &helix_core::Change| {
+        rope.slice(*start..*end) != insert.as_deref().unwrap_or_default()
+    };
+    let transaction = Transaction::change(rope, changes.into_iter().filter(changes_text));
+    // Helix combines adjacent changes. A replacement and a deletion can
+    // restore the original span even when both edits change it in isolation.
+    let mut transaction =
+        Transaction::change(rope, transaction.changes_iter().filter(changes_text));
+    // Disjoint edits can also cancel by shifting repeated text.
+    let length = rope.len_chars();
+    if !transaction.changes().is_empty()
+        && transaction.changes().map_pos(length, Assoc::After) == length
+    {
+        let mut edited = rope.clone();
+        assert!(
+            transaction.apply(&mut edited),
+            "the transaction was built from this document"
+        );
+        if &edited == rope {
+            transaction = Transaction::new(rope);
+        }
+    }
+    Ok(transaction)
+}
+
 struct PreparedEdit {
     path: PathBuf,
     target: Target,
@@ -307,58 +364,7 @@ impl PreparedEdit {
                 (Target::File(watch, rope.clone()), rope)
             }
         };
-        let offset = |position| {
-            encoding
-                .strict_offset(&rope, position)
-                .with_context(|| format!("invalid workspace edit position in {}", path.display()))
-        };
-        let mut changes = edits
-            .into_iter()
-            .map(|edit| {
-                let start = offset(edit.range.start)?;
-                let end = offset(edit.range.end)?;
-                ensure!(
-                    start <= end,
-                    "reversed workspace edit range in {}",
-                    path.display()
-                );
-                let replacement = if edit.new_text.is_empty() {
-                    None
-                } else {
-                    Some(edit.new_text.into())
-                };
-                Ok((start, end, replacement))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // Preserve the server's order for insertions at the same offset.
-        changes.sort_by_key(|&(start, _, _)| start);
-        ensure!(
-            changes.windows(2).all(|pair| pair[0].1 <= pair[1].0),
-            "overlapping workspace edits in {}",
-            path.display()
-        );
-        let changes_text = |(start, end, insert): &helix_core::Change| {
-            rope.slice(*start..*end) != insert.as_deref().unwrap_or_default()
-        };
-        let transaction = Transaction::change(&rope, changes.into_iter().filter(changes_text));
-        // Helix combines adjacent changes. A replacement and a deletion can
-        // restore the original span even when both edits change it in isolation.
-        let mut transaction =
-            Transaction::change(&rope, transaction.changes_iter().filter(changes_text));
-        // Disjoint edits can also cancel by shifting repeated text.
-        let length = rope.len_chars();
-        if !transaction.changes().is_empty()
-            && transaction.changes().map_pos(length, Assoc::After) == length
-        {
-            let mut edited = rope.clone();
-            assert!(
-                transaction.apply(&mut edited),
-                "the transaction was built from this document"
-            );
-            if edited == rope {
-                transaction = Transaction::new(&rope);
-            }
-        }
+        let transaction = text_edit_transaction(&rope, &path, edits, encoding)?;
         Ok(Self {
             path,
             target,
@@ -409,7 +415,7 @@ impl PreparedEdit {
     }
 }
 
-fn background<T: Send + 'static>(
+pub(super) fn background<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<Receiver<Result<T>>> {
     let (result_tx, result_rx) = mpsc::channel();
@@ -421,7 +427,7 @@ fn background<T: Send + 'static>(
     Ok(result_rx)
 }
 
-fn poll<T>(result_rx: &Receiver<Result<T>>) -> Result<Option<T>> {
+pub(super) fn poll<T>(result_rx: &Receiver<Result<T>>) -> Result<Option<T>> {
     match result_rx.try_recv() {
         Ok(result) => result.map(Some),
         Err(TryRecvError::Empty) => Ok(None),

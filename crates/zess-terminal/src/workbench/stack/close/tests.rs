@@ -17,7 +17,7 @@ fn split() -> (Workbench, SessionSnapshot) {
             },
             modified: true,
             deleted: false,
-            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            language: zess_protocol::LanguageCapabilities::default(),
             diagnostics: None,
         });
     }

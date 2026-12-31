@@ -220,6 +220,7 @@ impl Server {
                         "textDocument": {
                             "definition": { "linkSupport": true },
                             "references": {},
+                            "formatting": {},
                             "publishDiagnostics": { "versionSupport": true, "dataSupport": true },
                             "codeAction": {
                                 "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [
@@ -290,6 +291,10 @@ impl Server {
             ),
             Feature::GotoReference => matches!(
                 caps.references_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            Feature::Format => matches!(
+                caps.document_formatting_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
             Feature::CodeAction => matches!(

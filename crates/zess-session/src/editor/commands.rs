@@ -5,7 +5,7 @@ use zess_plugin::{
     ProjectEditsCommand, RestartTarget, StackCommand,
 };
 use zess_protocol::{
-    CODE_ACTION_COMMAND, GOTO_DEFINITION_COMMAND, GOTO_REFERENCES_COMMAND,
+    CODE_ACTION_COMMAND, FORMAT_COMMAND, GOTO_DEFINITION_COMMAND, GOTO_REFERENCES_COMMAND,
     TOGGLE_INLAY_HINTS_COMMAND,
 };
 use zess_text::{DiagnosticDirection, SourceCopyCommand};
@@ -56,6 +56,7 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     GotoDefinition => (GOTO_DEFINITION_COMMAND, "Go to definition"),
     GotoReferences => (GOTO_REFERENCES_COMMAND, "Find references including the declaration"),
     CodeAction => (CODE_ACTION_COMMAND, "Show code actions for the selection"),
+    Format => (FORMAT_COMMAND, "Format the current file"),
     ToggleInlayHints => (TOGGLE_INLAY_HINTS_COMMAND, "Toggle inlay hints"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
     CommandPrompt => ("command-prompt", "Enter a command"),
@@ -320,6 +321,7 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             &[zess_protocol::REFERENCES_KEY_SCOPE]
         }
         NativeAction::Editor(EditorCommand::CodeAction) => &[zess_protocol::CODE_ACTION_KEY_SCOPE],
+        NativeAction::Editor(EditorCommand::Format) => &[zess_protocol::FORMAT_KEY_SCOPE],
         NativeAction::Editor(EditorCommand::ToggleInlayHints) => {
             &[zess_protocol::INLAY_HINTS_KEY_SCOPE]
         }
@@ -402,6 +404,7 @@ pub(super) const ALIASES: &[(&str, &str)] = &[
     ("bprev", "buffer-previous"),
     ("rl", "reload"),
     ("lang", "set-language"),
+    ("fmt", FORMAT_COMMAND),
 ];
 
 impl Session {
@@ -682,8 +685,9 @@ impl Session {
             EditorCommand::GotoDefinition => self.goto_definition(origin)?,
             EditorCommand::GotoReferences
             | EditorCommand::CodeAction
+            | EditorCommand::Format
             | EditorCommand::ToggleInlayHints => {
-                bail!("this language server command requires a terminal client")
+                bail!("this language command requires a terminal client")
             }
             EditorCommand::Reload => {
                 let buffer = self.client_state.views[&origin].location.buffer;

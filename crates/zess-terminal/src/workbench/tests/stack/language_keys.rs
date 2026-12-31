@@ -5,7 +5,7 @@ use zess_protocol::{CODE_ACTION_COMMAND, CODE_ACTION_KEY_SCOPE};
 fn switching_documents_with_the_same_bindings_cancels_the_pending_code_action() {
     let (mut workbench, mut state) = documents(&[7, 8]);
     for buffer in &mut state.buffers {
-        buffer.lsp.code_action = true;
+        buffer.language.code_action = true;
     }
     let mut registry = Registry::<()>::default();
     for (scope, keys, command) in [
@@ -50,9 +50,9 @@ fn a_binding_uncovered_by_a_capability_change_requires_a_new_prefix() {
             CODE_ACTION_COMMAND,
         ),
     ]);
-    terminal.state.buffers[0].lsp.code_action = true;
+    terminal.state.buffers[0].language.code_action = true;
     terminal.key("space");
-    terminal.state.buffers[0].lsp.code_action = false;
+    terminal.state.buffers[0].language.code_action = false;
     assert!(terminal.key("a").is_empty());
     assert!(!terminal.workbench.editor.prompt_active());
 

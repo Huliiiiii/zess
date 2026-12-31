@@ -21,7 +21,7 @@ fn initial() -> (Vec<ServerMessage>, DocumentSnapshot) {
         ViewContent::Text { lines: Vec::new() },
         &["global", "text"],
     );
-    state.buffers[0].lsp.references = true;
+    state.buffers[0].language.references = true;
     let mut other = source.clone();
     other.buffer_id = 8;
     other.path = Some("src/lib.rs".into());

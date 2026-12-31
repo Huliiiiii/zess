@@ -219,7 +219,7 @@ fn opening_project_source_and_jumping_back_restores_the_deleted_line() {
         },
         modified: false,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     let frame = workbench.render(&state, 100, 12).unwrap();

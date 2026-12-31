@@ -100,7 +100,7 @@ fn a_diff_keeps_its_unsaved_worktree_while_waiting_for_the_first_snapshot() {
         kind: BufferKind::Text { path: None },
         modified: true,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     let [read] = comparison_reads(&workbench).try_into().unwrap();
@@ -521,7 +521,7 @@ fn staging_selected_additions_advances_within_the_same_combined_and_unstaged_hun
             },
             modified: false,
             deleted: false,
-            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            language: zess_protocol::LanguageCapabilities::default(),
             diagnostics: None,
         }],
         ..Default::default()
@@ -1307,7 +1307,7 @@ fn the_file_gutter_reuses_the_project_diff_after_switching_documents() {
                 },
                 modified: false,
                 deleted: false,
-                lsp: zess_protocol::LanguageServerCapabilities::default(),
+                language: zess_protocol::LanguageCapabilities::default(),
                 diagnostics: None,
             })
             .into(),
@@ -1408,7 +1408,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
             },
             modified: false,
             deleted: false,
-            lsp: zess_protocol::LanguageServerCapabilities::default(),
+            language: zess_protocol::LanguageCapabilities::default(),
             diagnostics: None,
         }],
         ..Default::default()

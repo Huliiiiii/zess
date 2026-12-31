@@ -12,6 +12,7 @@ register-key-scope "project-results" "Search and references"
 register-key-scope "lsp-definition" "Language Server"
 register-key-scope "lsp-references" "References"
 register-key-scope "lsp-code-action" "Code Actions"
+register-key-scope "language-format" "Formatting"
 register-key-scope "lsp-code-action-picker" "Code action picker"
 register-key-scope "lsp-inlay-hints" "Inlay Hints"
 register-key-scope "data" "Items"
@@ -180,6 +181,8 @@ configure
     ("g" "r") "goto-references"
   keys lsp-code-action (normal select)
     ("space" "a") "code-action"
+  keys language-format (normal select)
+    ("space" "f") "format"
   keys lsp-code-action-picker prompt
     "A-?" "help"
   keys lsp-inlay-hints (normal select)

@@ -2754,7 +2754,7 @@ impl TextBuffer {
         self.language_id() == Some("rust")
     }
 
-    fn indentation(&self) -> (helix_core::indent::IndentStyle, usize) {
+    pub fn indentation(&self) -> (helix_core::indent::IndentStyle, usize) {
         self.language
             .as_ref()
             .and_then(LanguageAttachment::indentation)

@@ -1090,6 +1090,7 @@ fn shifting_lines_without_changing_the_count_keeps_the_previous_project_rows() {
     let before = project_frame_with_deletion(&mut workbench, &state, "original");
     mouse(&mut workbench, &state, &before, MouseKind::Press, "first");
     mouse(&mut workbench, &state, &before, MouseKind::Release, "first");
+    assert!(workbench.format_source(&state).is_some());
     assert!(workbench.code_action_target(&state).is_some());
     workbench
         .apply_document(
@@ -1112,12 +1113,14 @@ fn shifting_lines_without_changing_the_count_keeps_the_previous_project_rows() {
     );
     let waiting = workbench.render(&state, 100, 12).unwrap();
     assert_eq!(hit(&waiting, "first"), hit(&before, "first"));
+    assert!(workbench.format_source(&state).is_none());
     assert!(workbench.code_action_target(&state).is_none());
     let position = workbench.documents.position(7, 1);
     mouse(&mut workbench, &state, &waiting, MouseKind::Press, "third");
     assert_eq!(workbench.documents.position(7, 1), position);
     let ready = wait_for_diff_text(&mut workbench, &state, "fourth", true);
     assert!(hit(&ready, "second").1 < hit(&ready, "third").1);
+    assert!(workbench.format_source(&state).is_some());
     assert!(workbench.code_action_target(&state).is_some());
 }
 

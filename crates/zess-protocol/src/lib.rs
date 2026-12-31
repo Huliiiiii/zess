@@ -275,7 +275,7 @@ pub struct DocumentDiagnostics {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct LanguageServerCapabilities {
+pub struct LanguageCapabilities {
     #[serde(
         rename = "definition_supported",
         default,
@@ -295,6 +295,12 @@ pub struct LanguageServerCapabilities {
     )]
     pub code_action: bool,
     #[serde(
+        rename = "format_supported",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub format: bool,
+    #[serde(
         rename = "inlay_hints_supported",
         default,
         skip_serializing_if = "std::ops::Not::not"
@@ -310,7 +316,7 @@ pub struct BufferSummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
     #[serde(flatten)]
-    pub lsp: LanguageServerCapabilities,
+    pub language: LanguageCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DocumentDiagnostics>,
 }
@@ -318,11 +324,13 @@ pub struct BufferSummary {
 pub const DEFINITION_KEY_SCOPE: &str = "lsp-definition";
 pub const REFERENCES_KEY_SCOPE: &str = "lsp-references";
 pub const CODE_ACTION_KEY_SCOPE: &str = "lsp-code-action";
+pub const FORMAT_KEY_SCOPE: &str = "language-format";
 pub const INLAY_HINTS_KEY_SCOPE: &str = "lsp-inlay-hints";
 pub use zess_plugin::FILTER_LIST_KEY_SCOPE;
 pub const GOTO_DEFINITION_COMMAND: &str = "goto-definition";
 pub const GOTO_REFERENCES_COMMAND: &str = "goto-references";
 pub const CODE_ACTION_COMMAND: &str = "code-action";
+pub const FORMAT_COMMAND: &str = "format";
 pub const TOGGLE_INLAY_HINTS_COMMAND: &str = "toggle-inlay-hints";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -843,6 +851,10 @@ pub enum CommandAction {
     ApplyCodeAction {
         menu: CodeActionMenuId,
         index: usize,
+    },
+    FormatDocument {
+        buffer_id: u64,
+        version: u64,
     },
     DiscardScratch {
         buffer_id: u64,

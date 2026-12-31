@@ -105,6 +105,7 @@ pub(in crate::editor) struct ClientRequests {
     pub(super) messages: Vec<ServerMessage>,
     actions: Actions,
     execution: Option<Execution>,
+    pub(super) formatting: Vec<super::formatting::Formatting>,
 }
 
 #[derive(Default)]

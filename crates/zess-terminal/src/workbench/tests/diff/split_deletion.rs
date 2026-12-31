@@ -75,18 +75,18 @@ fn language_edits_ignore_the_original_text_under_right_column_padding() {
     click(&mut workbench, &state, &frame, column, row);
 
     assert!(workbench.code_action_target(&state).is_none());
-    let mut effects = Vec::new();
-    assert!(
-        workbench
-            .native(
-                zess_protocol::CODE_ACTION_COMMAND,
-                Value::Null,
-                &state,
-                &mut effects
-            )
-            .is_err()
-    );
-    assert!(effects.is_empty());
+    for name in [
+        zess_protocol::FORMAT_COMMAND,
+        zess_protocol::CODE_ACTION_COMMAND,
+    ] {
+        let mut effects = Vec::new();
+        assert!(
+            workbench
+                .native(name, Value::Null, &state, &mut effects)
+                .is_err()
+        );
+        assert!(effects.is_empty());
+    }
 
     workbench.key("j", &state, 100).unwrap();
     let query = workbench.code_action_target(&state).unwrap();
@@ -97,6 +97,10 @@ fn language_edits_ignore_the_original_text_under_right_column_padding() {
             anchor: 14,
             head: 15
         }
+    );
+    let effects = command(&mut workbench, &state, zess_protocol::FORMAT_COMMAND);
+    assert!(
+        matches!(effects.as_slice(), [Effect::FormatDocument(source)] if source == &query.source)
     );
 }
 
@@ -421,7 +425,7 @@ fn a_split_and_a_restored_view_follow_the_current_side_between_two_deletions() {
         kind: BufferKind::Text { path: None },
         modified: false,
         deleted: false,
-        lsp: zess_protocol::LanguageServerCapabilities::default(),
+        language: zess_protocol::LanguageCapabilities::default(),
         diagnostics: None,
     });
     let saved = serde_json::to_vec(&ClientMessage::SaveWorkspaceView {

@@ -207,10 +207,13 @@ impl Session {
                 }
             },
         };
-        if let HostRequest::Action { name, .. } = &request
+        if matches!(invocation, TargetedCommand::Registered(..))
+            && let HostRequest::Action { name, .. } = &request
             && matches!(
                 name.as_str(),
-                zess_protocol::CODE_ACTION_COMMAND | zess_protocol::TOGGLE_INLAY_HINTS_COMMAND
+                zess_protocol::CODE_ACTION_COMMAND
+                    | zess_protocol::FORMAT_COMMAND
+                    | zess_protocol::TOGGLE_INLAY_HINTS_COMMAND
             )
         {
             return Ok(CommandOutcome::ClientRequest { request });
@@ -556,6 +559,9 @@ impl Session {
                 direction,
             } => self.apply_project_history(*transaction, *direction),
             CommandAction::ApplyCodeAction { menu, index } => self.apply_code_action(*menu, *index),
+            CommandAction::FormatDocument { buffer_id, version } => {
+                self.format_document(*buffer_id, *version)
+            }
             CommandAction::GotoDefinition {
                 buffer_id,
                 row,
