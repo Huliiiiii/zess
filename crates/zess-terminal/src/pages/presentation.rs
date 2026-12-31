@@ -797,18 +797,16 @@ impl Previews {
         if !self.has_interactive_focus() {
             return false;
         }
-        let Some((preview, _)) = self.diff_view() else {
-            return false;
-        };
-        let Some(text) = &mut preview.text else {
-            return false;
-        };
-        if !text.focus_side(side) {
-            return false;
+        if let Some((preview, _)) = self.diff_view()
+            && let Some(text) = &mut preview.text
+            && text.focus_side(side)
+        {
+            preview.selection = preview.patch_selection_at_cursor();
+            preview.follow_selection = true;
+            true
+        } else {
+            false
         }
-        preview.selection = preview.patch_selection_at_cursor();
-        preview.follow_selection = true;
-        true
     }
 
     const fn has_interactive_focus(&self) -> bool {

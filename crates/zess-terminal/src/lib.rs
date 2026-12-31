@@ -320,14 +320,14 @@ fn run_in_terminal(
         drop(terminal);
         let restart = result?;
         restored?;
-        let Some(restart) = restart else {
+        if let Some(restart) = restart
+            && let Some((failed, client)) = restart.launch()?
+        {
+            connection = failed;
+            resume = Some(client);
+        } else {
             return Ok(());
-        };
-        let Some((failed, client)) = restart.launch()? else {
-            return Ok(());
-        };
-        connection = failed;
-        resume = Some(client);
+        }
     }
 }
 

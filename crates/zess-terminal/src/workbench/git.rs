@@ -434,13 +434,11 @@ impl Workbench {
     }
 
     pub(super) fn render_host_git_sidebar(&mut self, frame: &mut Frame) {
-        let Some(git) = &mut self.git else {
-            return;
-        };
-        let Some(area) = git.area(frame.width, frame.height) else {
-            return;
-        };
-        self.render_git_sidebar(frame, area, 0);
+        if let Some(git) = &self.git
+            && let Some(area) = git.area(frame.width, frame.height)
+        {
+            self.render_git_sidebar(frame, area, 0);
+        }
     }
 
     pub(super) fn render_git_sidebar(

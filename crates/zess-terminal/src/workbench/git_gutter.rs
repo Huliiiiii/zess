@@ -421,14 +421,12 @@ impl Workbench {
         pane: DocumentPane,
         state: &SessionSnapshot,
     ) -> Result<bool> {
-        let Some(path) = file_path(state, pane.buffer_id) else {
-            return Ok(false);
-        };
-        let Some(gutter) = self
-            .git_gutter
-            .as_ref()
-            .filter(|gutter| gutter.workspace == state.workspace_root)
-        else {
+        let (Some(path), Some(gutter)) = (
+            file_path(state, pane.buffer_id),
+            self.git_gutter
+                .as_ref()
+                .filter(|gutter| gutter.workspace == state.workspace_root),
+        ) else {
             return Ok(false);
         };
         let Some(comparison) = gutter.comparison(pane.buffer_id, &path) else {

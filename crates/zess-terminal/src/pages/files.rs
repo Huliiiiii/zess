@@ -797,15 +797,15 @@ impl Pages {
     }
 
     pub(super) fn apply_local_file_filter(&mut self, filter: &PathFilter) -> bool {
-        let Some(page) = self.stack.last_mut() else {
-            return false;
-        };
-        let PageRows::WorkspaceFiles(files) = &mut page.rows else {
-            return false;
-        };
-        files.filter = filter.clone();
-        self.project_local_files();
-        true
+        if let Some(page) = self.stack.last_mut()
+            && let PageRows::WorkspaceFiles(files) = &mut page.rows
+        {
+            files.filter = filter.clone();
+            self.project_local_files();
+            true
+        } else {
+            false
+        }
     }
 
     fn project_local_files(&mut self) {

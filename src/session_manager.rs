@@ -191,10 +191,8 @@ impl Source {
 }
 
 fn remote_history() -> BTreeMap<String, Source> {
-    let Some(directory) = history_directory() else {
-        return BTreeMap::new();
-    };
-    let Ok(entries) = fs::read_dir(directory) else {
+    let Some(entries) = history_directory().and_then(|directory| fs::read_dir(directory).ok())
+    else {
         return BTreeMap::new();
     };
     let Ok(program) = NativePlatform.current_exe() else {

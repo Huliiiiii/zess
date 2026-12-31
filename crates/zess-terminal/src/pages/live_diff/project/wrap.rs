@@ -168,10 +168,7 @@ impl Editor {
     }
 
     pub(crate) fn enter_fragment(&mut self, documents: &mut Documents, layout: Layout, row: usize) {
-        let Some(wrap) = self.wrapping(layout) else {
-            return;
-        };
-        let Some(pair) = wrap.locate(row).1 else {
+        let Some(pair) = self.wrapping(layout).and_then(|wrap| wrap.locate(row).1) else {
             return;
         };
         let Some((source, position)) = self.section_point(documents) else {

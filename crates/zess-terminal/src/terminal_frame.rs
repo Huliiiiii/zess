@@ -565,14 +565,14 @@ impl PresentedFrame {
             _ => return false,
         };
 
-        let Some(pages) = &mut self.error_pages else {
-            return false;
-        };
-        let Some(start) = pages.target(key) else {
-            return false;
-        };
-        pages.start = start;
-        true
+        if let Some(pages) = &mut self.error_pages
+            && let Some(start) = pages.target(key)
+        {
+            pages.start = start;
+            true
+        } else {
+            false
+        }
     }
 }
 

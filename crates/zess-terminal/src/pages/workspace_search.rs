@@ -231,16 +231,16 @@ impl Page {
 
 impl Pages {
     pub(super) fn apply_workspace_search_filter(&mut self, filter: &Filter) -> bool {
-        let Some(page) = self.stack.last_mut() else {
-            return false;
-        };
-        let PageRows::WorkspaceSearch(search) = &mut page.rows else {
-            return false;
-        };
-        search.filter = filter.clone();
-        page.position.selection = ItemSelection::default();
-        page.project_workspace_search(self.height);
-        true
+        if let Some(page) = self.stack.last_mut()
+            && let PageRows::WorkspaceSearch(search) = &mut page.rows
+        {
+            search.filter = filter.clone();
+            page.position.selection = ItemSelection::default();
+            page.project_workspace_search(self.height);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn workspace_search_command(&mut self, name: &str) -> bool {

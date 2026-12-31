@@ -290,19 +290,15 @@ impl Pages {
             ),
         >,
     ) {
-        let Some(page) = self.stack.last_mut() else {
-            return;
-        };
-        let PageRows::ClientOutline(outline) = &mut page.rows else {
-            return;
-        };
-        let OutlineSource::MultiBuffer(documents) = &mut outline.source else {
-            return;
-        };
-        outline.symbols = documents.outline(symbols);
-        outline.waiting = false;
-        page.display.loading = false;
-        page.publish_outline_rows(Some(page.item_anchors()), self.height);
+        if let Some(page) = self.stack.last_mut()
+            && let PageRows::ClientOutline(outline) = &mut page.rows
+            && let OutlineSource::MultiBuffer(documents) = &mut outline.source
+        {
+            outline.symbols = documents.outline(symbols);
+            outline.waiting = false;
+            page.display.loading = false;
+            page.publish_outline_rows(Some(page.item_anchors()), self.height);
+        }
     }
 
     pub(crate) fn configure_outline(&self, catalog: &BindingCatalog) -> bool {
@@ -409,15 +405,15 @@ impl Pages {
     }
 
     pub(super) fn apply_outline_filter(&mut self, filter: &Filter) -> bool {
-        let Some(page) = self.stack.last_mut() else {
-            return false;
-        };
-        let PageRows::ClientOutline(outline) = &mut page.rows else {
-            return false;
-        };
-        outline.filter = filter.clone();
-        page.publish_outline_rows(None, self.height);
-        true
+        if let Some(page) = self.stack.last_mut()
+            && let PageRows::ClientOutline(outline) = &mut page.rows
+        {
+            outline.filter = filter.clone();
+            page.publish_outline_rows(None, self.height);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn outline_command(&mut self, name: &str) -> bool {

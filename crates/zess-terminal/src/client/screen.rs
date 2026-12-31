@@ -533,14 +533,13 @@ impl ClientScreen {
             .expect("the workbench receives input once a session snapshot is available")
             .state;
         if session.workbench.confirmation_active(state) {
-            let ReceivedInput::Key(key) = event else {
-                return Ok(InputOutcome::Continue);
-            };
-            let Some(key) = confirmation_key(key) else {
-                return Ok(InputOutcome::Continue);
-            };
-            let result = session.workbench.key(&key, state, width);
-            return session.accept_input(result, synchronized, ui);
+            if let ReceivedInput::Key(key) = event
+                && let Some(key) = confirmation_key(key)
+            {
+                let result = session.workbench.key(&key, state, width);
+                return session.accept_input(result, synchronized, ui);
+            }
+            return Ok(InputOutcome::Continue);
         }
         let result = match event {
             ReceivedInput::Key(key) => {

@@ -542,16 +542,15 @@ impl Session {
                         completed.push((id, comparisons.swap_remove(index), result));
                     }
                 }
-                let Some(SourceNavigation::Reading(pending)) = &mut page.source_navigation else {
-                    continue;
-                };
-                let Some(result) = pending.poll(&mut services) else {
-                    continue;
-                };
-                let Some(SourceNavigation::Reading(pending)) = page.source_navigation.take() else {
-                    unreachable!("the source read was just polled");
-                };
-                completed.push((id, pending, result));
+                if let Some(SourceNavigation::Reading(pending)) = &mut page.source_navigation
+                    && let Some(result) = pending.poll(&mut services)
+                {
+                    let Some(SourceNavigation::Reading(pending)) = page.source_navigation.take()
+                    else {
+                        unreachable!("the source read was just polled");
+                    };
+                    completed.push((id, pending, result));
+                }
             }
         }
         for (id, pending, result) in completed {

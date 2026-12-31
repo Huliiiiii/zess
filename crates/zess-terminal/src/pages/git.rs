@@ -593,15 +593,15 @@ impl Pages {
     }
 
     pub(super) fn apply_local_git_filter(&mut self, filter: &PathFilter) -> bool {
-        let Some(page) = self.stack.last_mut() else {
-            return false;
-        };
-        let PageRows::Git(files) = &mut page.rows else {
-            return false;
-        };
-        files.filter = filter.clone();
-        page.refresh_git_files(&self.transport.git_worktree.borrow(), self.height);
-        true
+        if let Some(page) = self.stack.last_mut()
+            && let PageRows::Git(files) = &mut page.rows
+        {
+            files.filter = filter.clone();
+            page.refresh_git_files(&self.transport.git_worktree.borrow(), self.height);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn git_items(&self) -> Option<SidebarItems> {

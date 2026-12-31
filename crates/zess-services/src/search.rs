@@ -51,10 +51,8 @@ impl Workspace {
         let mut bytes = Vec::new();
         for path in paths {
             cancellation.check()?;
-            let Ok(relative) = path.strip_prefix(&self.root) else {
-                continue;
-            };
-            let Some(relative_text) = relative.to_str() else {
+            let Some(relative_text) = path.strip_prefix(&self.root).ok().and_then(Path::to_str)
+            else {
                 continue;
             };
             let mut snapshot;

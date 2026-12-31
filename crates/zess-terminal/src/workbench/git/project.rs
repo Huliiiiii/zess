@@ -3508,10 +3508,12 @@ impl Workbench {
     }
 
     pub(in crate::workbench) fn finish_git_project_symbol(&mut self, effects: &mut Vec<Effect>) {
-        let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut) else {
-            return;
-        };
-        let Some(jump) = project.pending_symbol.take() else {
+        let Some(jump) = self
+            .git
+            .as_mut()
+            .and_then(GitWorkspace::project_mut)
+            .and_then(|project| project.pending_symbol.take())
+        else {
             return;
         };
         if !self.still_selects_symbol(jump.side, &jump.target, jump.selected) {
@@ -3940,16 +3942,12 @@ impl Workbench {
 
     fn select_project_item(&mut self, layer: Option<u64>, original: Option<&str>) {
         let git = self.git.as_mut().unwrap();
-        let Some(project) = git.projects.get_mut(&layer) else {
-            return;
-        };
-        let Some(file) = original
-            .and_then(|id| project.find(id))
-            .or_else(|| git.pages.primary_item().and_then(|id| project.find(id)))
-        else {
-            return;
-        };
-        if file != project.active {
+        if let Some(project) = git.projects.get_mut(&layer)
+            && let Some(file) = original
+                .and_then(|id| project.find(id))
+                .or_else(|| git.pages.primary_item().and_then(|id| project.find(id)))
+            && file != project.active
+        {
             project.jump(file);
             self.activate_git_project();
             self.read_git_project(ProjectRead::Active);

@@ -242,15 +242,13 @@ impl Session {
     }
 
     pub(super) fn rebind_file_watch(&mut self, buffer: BufferId) -> Result<()> {
-        let Some(Buffer::Text(text)) = self.buffers.get(&buffer) else {
-            return Ok(());
-        };
-        let Some(path) = text.path() else {
-            return Ok(());
-        };
-        let watch = FileWatch::after_read(path, &mut self.services.borrow_mut());
-        self.remove_file_watch(buffer);
-        self.file_watches.insert(buffer, watch?);
+        if let Some(Buffer::Text(text)) = self.buffers.get(&buffer)
+            && let Some(path) = text.path()
+        {
+            let watch = FileWatch::after_read(path, &mut self.services.borrow_mut());
+            self.remove_file_watch(buffer);
+            self.file_watches.insert(buffer, watch?);
+        }
         Ok(())
     }
 
