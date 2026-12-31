@@ -13,7 +13,7 @@ use zess_ui::{
 
 use super::StackState;
 use crate::items::{ItemChange, Items, Rows};
-use crate::workbench::{Workbench, presentation::span};
+use crate::workbench::{EditorLayer, Workbench, presentation::span};
 
 pub(in crate::workbench) struct Row {
     id: u64,
@@ -94,6 +94,22 @@ impl Workbench {
                         self.documents.is_modified(*buffer_id, state),
                     )
                 }
+                LayerContent::PageDocument { .. } => {
+                    let Some(EditorLayer::Document(doc)) = self.stack.editors.get(&layer.id) else {
+                        unreachable!("the document belongs to a live editor");
+                    };
+                    let buffer = doc.pane().buffer_id;
+                    let title = self
+                        .documents
+                        .text(buffer)
+                        .and_then(zess_text::TextBuffer::path)
+                        .map_or_else(
+                            || "Temporary document".into(),
+                            |path| path.display().to_string(),
+                        );
+                    (title, self.documents.is_modified(buffer, state))
+                }
+                LayerContent::Draft { .. } => ("Draft".into(), true),
                 LayerContent::Manager(_) => ("Stack Manager".into(), false),
                 LayerContent::Page(page) => {
                     let (title, _, modified) = self

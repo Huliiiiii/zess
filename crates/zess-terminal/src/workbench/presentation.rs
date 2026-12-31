@@ -130,7 +130,7 @@ impl Workbench {
     }
 
     fn pending_text_object(&mut self, state: &SessionSnapshot) -> Option<TextObjectPrompt> {
-        if let Some(draft) = &self.draft {
+        if let Some(draft) = self.active_draft() {
             return draft.text.pending_text_object(layer::VIEW);
         }
         if let Some((text, _)) = self.active_git_baseline() {
@@ -348,7 +348,7 @@ impl Workbench {
         &self,
         state: &SessionSnapshot,
     ) -> Option<DocumentPane> {
-        let pane = self.fullscreen.as_ref()?.pane();
+        let pane = self.fullscreen_pane()?;
         (self.statuslines.document_loading_deferred(pane)
             && !self.modal_input_active()
             && state.prompt.is_none())
@@ -665,7 +665,7 @@ impl Workbench {
                     PaneSurface::Comparison => {
                         self.render_git_comparison(pane, &mut frame, area, caret);
                     }
-                    PaneSurface::Fullscreen(_)
+                    PaneSurface::EditorDocument(_)
                     | PaneSurface::Document { .. }
                     | PaneSurface::PendingComparison => {
                         self.render_text(state, &mut frame, area, pane, focused);

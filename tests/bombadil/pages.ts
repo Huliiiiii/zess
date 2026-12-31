@@ -19,7 +19,7 @@ const files = (state: State) =>
   rows(state).some((row) => /^ NOR  Files(?:\s|$)/.test(row)) &&
   rows(state).some((row) => /^\s*diff\.txt(?:\s|$)/.test(row.split("│")[0]));
 const sidebarAndProjectDiff = (state: State) =>
-  /^ *M +diff\.txt +│ *diff\.txt/.test(line(state, 0)) &&
+  /^ *M +diff\.tx(?:t)? +(?:\+40 +-40)?│ *diff\.txt/.test(line(state, 0)) &&
   rows(state).some((row) => row.includes("WORKTREE_BETA_00"));
 const projectDiff = (state: State) =>
   line(state, 0).trimStart().startsWith("diff.txt") &&
@@ -282,16 +282,26 @@ const exploration = explore([
     reached: historicalSourceOpened,
   },
   {
+    name: "jump-back-restores-historical-preview",
+    action: text("\x0f"),
+    reached: historicalPreviewRestored,
+  },
+  {
+    name: "jump-forward-restores-historical-source",
+    action: text("\t"),
+    reached: historicalSourceOpened,
+  },
+  {
     name: "closing-historical-source-restores-preview-focus",
     action: text(":q\r"),
     reached: historicalPreviewRestored,
   },
   {
     name: "commit-preview-resized",
-    action: [resize(86, 25), resize(120, 36)],
+    action: [resize(120, 25), resize(140, 36)],
     reached: (state) =>
       historicalPreviewRestored(state) &&
-      [86, 120].includes(state.grid.size.columns),
+      [120, 140].includes(state.grid.size.columns),
   },
   {
     name: "files-from-commit-preview",

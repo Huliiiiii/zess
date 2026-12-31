@@ -7,7 +7,14 @@ impl Workbench {
             .context("the target layer was closed")?;
         if self.stack_top(view) != Some(id) {
             self.capture_stacks();
-            let layers = self.stack.remove(&[id]);
+            // Raising an editor brings its source immediately below it, even
+            // after navigation has exposed an older layer from the same pane.
+            let source = self.stack.layers[&view]
+                .iter()
+                .find(|layer| layer.id == id)
+                .and_then(|layer| layer.content.editor_source());
+            let mut layers = source.map_or_default(|source| self.stack.remove(&[source]));
+            layers.extend(self.stack.remove(&[id]));
             self.stack.layers.get_mut(&view).unwrap().extend(layers);
             self.project_stacks()?;
         }

@@ -209,6 +209,49 @@ fn git_sidebar_keeps_directory_and_file_colors_across_selection_and_filter_match
 }
 
 #[test]
+fn commit_navigation_returns_to_the_sidebar_without_finishing_the_editor() {
+    let (mut workbench, mut state) = open_two_file_project_diff();
+    let previous = workbench.active_pane();
+    open_commit_message(&mut workbench, &mut state);
+    for edit in [false, true] {
+        if edit {
+            command(&mut workbench, &state, "insert");
+            workbench.paste("pending ", &state).unwrap();
+            command(&mut workbench, &state, "escape");
+        }
+        let effects = command(&mut workbench, &state, "jump-backward");
+        assert!(effects.is_empty());
+        assert!(workbench.git_sidebar_focused());
+        assert_eq!(workbench.active_pane(), previous);
+        hit(&workbench.render(&state, 100, 12).unwrap(), "alpha live");
+        let layout = workbench.workspace_view(&state).text_panes;
+        assert!(
+            workbench
+                .native("stack.split-right", Value::Null, &state, &mut Vec::new())
+                .is_err()
+        );
+        assert_eq!(workbench.workspace_view(&state).text_panes, layout);
+        command(&mut workbench, &state, "jump-forward");
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        hit(
+            &frame,
+            if edit {
+                "pending Commit subject"
+            } else {
+                "Commit subject"
+            },
+        );
+    }
+    assert!(matches!(
+        command(&mut workbench, &state, "quit!").as_slice(),
+        [Effect::Command(CommandAction::ClosePageDocument {
+            buffer_id: 9,
+            force: true
+        })]
+    ));
+}
+
+#[test]
 fn writing_and_quitting_a_file_layer_returns_to_the_focused_git_sidebar_after_the_save() {
     let (mut workbench, mut state) = open_two_file_project_diff();
     let previous = workbench.active_pane();

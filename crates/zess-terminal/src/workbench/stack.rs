@@ -5,6 +5,8 @@ use manager::Manager;
 use zess_protocol::workspace_view::{Layer, LayerContent, layout::SplitRatio};
 mod close;
 mod commands;
+mod editor;
+pub(super) use editor::EditorLayer;
 mod excerpts;
 mod history;
 mod jumps;
@@ -23,6 +25,7 @@ pub(super) struct StackState {
     // so edits from another pane keep their selections in sync.
     mounted: BTreeMap<u64, (u64, u64)>,
     pub(super) hidden: BTreeMap<u64, u64>,
+    editors: BTreeMap<u64, EditorLayer>,
     managers: BTreeMap<u64, Manager>,
     pub(super) excerpts: BTreeMap<u64, super::excerpts::ExcerptView>,
     registers: BTreeMap<char, Vec<LayerContent>>,
@@ -32,6 +35,26 @@ pub(super) struct StackState {
     jumps: BTreeMap<u64, jumps::JumpHistory>,
     replay: Option<jumps::Replay>,
     saving: Option<save::PendingSave>,
+}
+
+// Inline drafts render over their source. Input and navigation still belong to
+// the top layer, while the underlying page keeps its subscription and viewport.
+pub(super) fn visible_layer(layers: &[Layer]) -> Option<&Layer> {
+    layers
+        .iter()
+        .rev()
+        .find(|layer| !matches!(layer.content, LayerContent::Draft { .. }))
+}
+
+// A full-screen document has its own view binding. Keep the underlying
+// document mounted when the editor covers it, including pending comparisons.
+pub(super) fn mounted_layer(layers: &[Layer]) -> Option<&Layer> {
+    layers.iter().rev().find(|layer| {
+        !matches!(
+            layer.content,
+            LayerContent::Draft { .. } | LayerContent::PageDocument { .. }
+        )
+    })
 }
 
 impl StackState {
@@ -51,11 +74,67 @@ impl StackState {
         id
     }
 
-    fn remove(&mut self, ids: &[u64]) -> Vec<Layer> {
+    pub(super) fn remove(&mut self, ids: &[u64]) -> Vec<Layer> {
         self.layers
             .values_mut()
             .flat_map(|layers| layers.extract_if(.., |l| ids.contains(&l.id)))
             .collect()
+    }
+
+    fn restore_contents(
+        &mut self,
+        saved: &WorkspaceView,
+        state: &SessionSnapshot,
+        mut draft: Option<(u64, Box<Draft>)>,
+    ) -> BTreeSet<u64> {
+        self.next_id = self.next_id.max(saved.layer_watermark);
+        self.layers.clone_from(&saved.stacks);
+        self.editors.clear();
+        let mut diffs = BTreeSet::new();
+        let mut document = Workbench::restored_page_document(saved, state);
+        for (&view, layers) in &mut self.layers {
+            layers.retain(|layer| {
+                self.next_id = self.next_id.max(layer.id);
+                match &layer.content {
+                    LayerContent::PageDocument { .. } => {
+                        let Some((_, pane)) =
+                            document.take_if(|(id, pane)| *id == layer.id && pane.view_id == view)
+                        else {
+                            return false;
+                        };
+                        self.editors
+                            .insert(layer.id, EditorLayer::Document(DocumentEditor::Page(pane)));
+                        true
+                    }
+                    LayerContent::Draft { .. } => {
+                        let Some((_, draft)) = draft.take_if(|(id, _)| *id == layer.id) else {
+                            return false;
+                        };
+                        self.editors.insert(layer.id, EditorLayer::Draft(draft));
+                        true
+                    }
+                    LayerContent::ProjectDiff { .. } => {
+                        diffs.insert(layer.id);
+                        true
+                    }
+                    LayerContent::Document { buffer_id, .. } => is_document(state, *buffer_id),
+                    LayerContent::ProjectEdits { .. } | LayerContent::Results { .. } => layer
+                        .content
+                        .document_ids()
+                        .all(|&id| is_document(state, id)),
+                    _ => true,
+                }
+            });
+        }
+
+        if let Some((_, draft)) = draft {
+            let view = saved
+                .text_panes
+                .as_ref()
+                .map_or(0, |panes| panes.active().view_id);
+            self.push_editor(view, EditorLayer::Draft(draft));
+        }
+        diffs
     }
 
     pub(super) fn is_initial_document(&self, view: u64) -> bool {
@@ -71,8 +150,31 @@ impl StackState {
             })
     }
 
+    pub(super) fn protect_editors(&self, mut selected: impl FnMut(u64, u64) -> bool) -> Result<()> {
+        if self.editors.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            !self
+                .layers
+                .iter()
+                .any(|(&view, layers)| layers.iter().any(|layer| {
+                    self.editors.contains_key(&layer.id) && selected(view, layer.id)
+                        || layer
+                            .content
+                            .editor_source()
+                            .is_some_and(|id| selected(view, id))
+                })),
+            "Resume the editor with Ctrl-I before moving or closing its source."
+        );
+        Ok(())
+    }
+
     pub(super) fn forget(&mut self, view: u64) {
         if let Some(layers) = self.layers.remove(&view) {
+            for layer in &layers {
+                self.editors.remove(&layer.id);
+            }
             self.history
                 .forget_layers(&layers.iter().map(|l| l.id).collect::<Vec<_>>());
         }
@@ -109,6 +211,9 @@ impl Workbench {
     }
     pub(crate) fn stack_documents(&self) -> BTreeSet<u64> {
         let mut documents = BTreeSet::new();
+        if let Some(editor) = self.stored_document_editor() {
+            documents.insert(editor.pane().buffer_id);
+        }
         for pane in self.panes.iter().flat_map(DocumentPanes::panes) {
             let Some(layers) = self.stack.layers.get(&pane.view_id) else {
                 documents.insert(pane.buffer_id);
@@ -180,9 +285,6 @@ impl Workbench {
     }
 
     pub(super) fn sync_stack_pages(&mut self) -> Result<()> {
-        if self.fullscreen.is_some() {
-            return Ok(());
-        }
         let mut changed = false;
         for pane in self.panes.as_ref().map_or_default(DocumentPanes::panes) {
             changed |= self.page_navigation(pane);
@@ -194,7 +296,7 @@ impl Workbench {
     }
 
     fn capture_layers(&self, view: u64, layers: &mut [Layer]) {
-        let top = layers.last().map(|layer| layer.id);
+        let top = mounted_layer(layers).map(|layer| layer.id);
         for layer in layers {
             match &mut layer.content {
                 LayerContent::Document {
@@ -336,27 +438,20 @@ impl Workbench {
         self.stack.history = History::default();
         self.stack.mounted.clear();
         self.stack.managers.clear();
-        self.stack.next_id = self.stack.next_id.max(saved.layer_watermark);
-        self.stack.layers.clone_from(&saved.stacks);
-        let mut diffs = BTreeSet::new();
-        for layers in self.stack.layers.values_mut() {
-            layers.retain(|layer| {
-                self.stack.next_id = self.stack.next_id.max(layer.id);
-                match &layer.content {
-                    LayerContent::Document { buffer_id, .. } => is_document(state, *buffer_id),
-                    LayerContent::ProjectEdits { .. } | LayerContent::Results { .. } => layer
-                        .content
-                        .document_ids()
-                        .all(|&id| is_document(state, id)),
-                    LayerContent::ProjectDiff { .. } => {
-                        diffs.insert(layer.id);
-                        true
-                    }
-                    _ => true,
-                }
-            });
+        let draft = saved
+            .draft
+            .as_ref()
+            .map(|draft| self.restore_draft(draft))
+            .transpose()?;
+        let diffs = self.stack.restore_contents(saved, state, draft);
+        if let Some((_, editor)) = self.stack.document_editor() {
+            let pane = editor.pane();
+            self.documents.open(pane.buffer_id);
+            if let Some(position) = &saved.page_document_position {
+                self.positions
+                    .insert((pane.buffer_id, pane.view_id), position.clone().into());
+            }
         }
-
         if let Some(panes) = saved.text_panes.clone() {
             self.restore_panes(panes, saved, state);
         }
@@ -365,7 +460,7 @@ impl Workbench {
             self.documents.open(buffer_id);
         }
         for (&view, layers) in &mut self.stack.layers {
-            let top = layers.last().map(|layer| layer.id);
+            let top = mounted_layer(layers).map(|layer| layer.id);
             for layer in layers {
                 match &mut layer.content {
                     LayerContent::Document {
@@ -412,11 +507,12 @@ impl Workbench {
         for pane in panes.panes() {
             let view = pane.view_id;
             let layers = self.stack.layers.get(&view);
-            let temporary = self
-                .fullscreen
-                .as_ref()
-                .is_some_and(|layer| layer.pane().view_id == view);
-            if layers.is_some_and(Vec::is_empty) && !temporary {
+            if layers.is_some_and(Vec::is_empty)
+                && self
+                    .stack
+                    .document_editor()
+                    .is_none_or(|(_, editor)| editor.pane().view_id != view)
+            {
                 self.stack.layers.remove(&view);
                 if panes.close(view) {
                     continue;
@@ -520,7 +616,13 @@ impl Workbench {
     fn unmount_documents(&mut self) {
         let mounted = std::mem::take(&mut self.stack.mounted);
         for (view, (id, buffer)) in mounted {
-            if self.stack_top(view) == Some(id) {
+            if self
+                .stack
+                .layers
+                .get(&view)
+                .and_then(|layers| mounted_layer(layers))
+                .is_some_and(|layer| layer.id == id)
+            {
                 self.stack.mounted.insert(view, (id, buffer));
                 continue;
             }
@@ -551,7 +653,17 @@ impl Workbench {
             false
         });
         for layers in self.stack.layers.values() {
-            for layer in layers.iter().rev().skip(1) {
+            for layer in layers
+                .iter()
+                .rev()
+                .skip_while(|layer| {
+                    matches!(
+                        layer.content,
+                        LayerContent::Draft { .. } | LayerContent::PageDocument { .. }
+                    )
+                })
+                .skip(1)
+            {
                 let LayerContent::Document {
                     buffer_id,
                     position: Some(position),
@@ -578,7 +690,7 @@ impl Workbench {
         Ok(())
     }
 
-    fn project_stacks(&mut self) -> Result<()> {
+    pub(super) fn project_stacks(&mut self) -> Result<()> {
         self.restore_hidden_views()?;
         self.restore_excerpts()?;
         let mut resources = crate::pages::PageResources::default();
@@ -587,7 +699,7 @@ impl Workbench {
             .stack
             .layers
             .values()
-            .filter_map(|layers| match &layers.last()?.content {
+            .filter_map(|layers| match &visible_layer(layers)?.content {
                 LayerContent::Page(p) => Some(p.page_id),
                 _ => None,
             })
@@ -614,9 +726,9 @@ impl Workbench {
                     _ => None,
                 })
                 .collect();
-            let top = layers.last().cloned();
+            let top = mounted_layer(layers).cloned();
             let suspended = !matches!(
-                top.as_ref().map(|l| &l.content),
+                visible_layer(layers).map(|l| &l.content),
                 Some(LayerContent::Page(_))
             );
             if let Some(pages) = self.pages_mut(view) {

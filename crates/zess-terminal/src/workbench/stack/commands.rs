@@ -81,6 +81,9 @@ impl Workbench {
             .values()
             .flatten()
             .all(|layer| ids.contains(&layer.id));
+        if last_group {
+            self.stack.protect_editors(|_, id| ids.contains(&id))?;
+        }
         if last_group && force {
             let (buffers, models) = self.save_targets(self.stack.layers.values().flatten(), state);
             effects.push(Effect::Command(CommandAction::ForceClientExit {
@@ -299,6 +302,12 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
+        if matches!(
+            command,
+            StackCommand::Yank(_) | StackCommand::Delete(_) | StackCommand::SaveAndRemove
+        ) {
+            self.stack.protect_editors(|_, id| ids.contains(&id))?;
+        }
         let register = self.stack.register.take().unwrap_or('"');
         match command {
             StackCommand::Move(side) | StackCommand::Split(side) => {

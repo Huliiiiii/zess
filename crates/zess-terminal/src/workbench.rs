@@ -60,12 +60,12 @@ mod quote;
 mod result_loading;
 mod review;
 mod stack;
-use stack::CursorNavigation;
+use stack::{CursorNavigation, EditorLayer};
 mod surface;
 mod workspace_search;
 use presentation::DocumentHits;
 pub(crate) use presentation::text_view_options;
-use surface::{Fullscreen, PaneSurface, WriteOrQuit};
+use surface::{DocumentEditor, PaneSurface, WriteOrQuit};
 
 #[cfg(test)]
 mod tests;
@@ -130,6 +130,17 @@ impl From<DocumentPane> for TextTarget {
     fn from(pane: DocumentPane) -> Self {
         Self::Document(pane)
     }
+}
+
+struct SubmittedPrompt {
+    subscription_id: u64,
+    purpose: String,
+    owner: PromptOwner,
+}
+
+enum PromptOwner {
+    Minibuffer,
+    Draft(u64),
 }
 
 enum PromptTarget {
@@ -233,16 +244,14 @@ pub(super) struct Workbench {
     positions: BTreeMap<(u64, u64), DeferredView>,
     host_document: Option<u64>,
     discarding_scratch: BTreeMap<u64, u64>,
-    fullscreen: Option<Fullscreen>,
     initial_lines: BTreeMap<(u64, u64), (usize, CursorNavigation)>,
     jump_generation: u64,
     document_jump: Option<DocumentJump>,
     result_loading: result_loading::ResultLoading,
     prompt: Option<PromptTarget>,
     clipboard: Option<(TextTarget, ClipboardRead, CursorNavigation)>,
-    draft: Option<Draft>,
     review: review::ReviewDrafts,
-    submitted_prompt: Option<(u64, String)>,
+    submitted_prompt: Option<SubmittedPrompt>,
     page_count: CommandCount,
 }
 
@@ -345,7 +354,7 @@ impl Workbench {
             return None;
         }
         match self.active_surface() {
-            PaneSurface::Fullscreen(pane) => Some(pane),
+            PaneSurface::EditorDocument(pane) => Some(pane),
             PaneSurface::Page => None,
             PaneSurface::Excerpts(id) => self.excerpt_document(id),
             PaneSurface::ProjectDiff => self.git_project_document(self.active_pane()?),
@@ -418,7 +427,7 @@ impl Workbench {
     }
 
     fn command_count(&self, state: &SessionSnapshot) -> CommandCount {
-        if let Some(draft) = &self.draft {
+        if let Some(draft) = self.active_draft() {
             draft.text.view(layer::VIEW).command_count()
         } else if let Some((text, _)) = self.active_git_baseline() {
             text.view(BASELINE_VIEW).command_count()
@@ -432,7 +441,7 @@ impl Workbench {
     }
 
     fn cancel_active_command(&mut self, state: &SessionSnapshot) {
-        if let Some(draft) = &mut self.draft {
+        if let Some(draft) = self.active_draft_mut() {
             draft.text.cancel_pending_command(layer::VIEW);
         } else if let Some((text, _)) = self.active_git_baseline_mut() {
             text.cancel_pending_command(BASELINE_VIEW);
@@ -460,7 +469,7 @@ impl Workbench {
             Some("stack-manager")
         } else if self.git_sidebar_focused() {
             Some("git-sidebar")
-        } else if self.draft.is_some() || self.active_document(state).is_some() {
+        } else if self.active_draft().is_some() || self.active_document(state).is_some() {
             None
         } else {
             self.pages
@@ -470,7 +479,7 @@ impl Workbench {
     }
 
     fn focused_filter_list(&self) -> Option<(PageId, Option<u64>)> {
-        if self.draft.is_some() || self.editor.help_focused() {
+        if self.active_draft().is_some() || self.editor.help_focused() {
             return None;
         }
         let pages = if self.git_sidebar_focused() {
@@ -500,7 +509,7 @@ impl Workbench {
         let identities = self.pages.identities();
         let scope_id = |name: &str| identities.intern_scope(name);
         let mode_id = |name: &str| identities.intern_mode(name);
-        if let Some(draft) = &self.draft {
+        if let Some(draft) = self.active_draft() {
             return (
                 vec![scope_id("global"), scope_id("text")],
                 mode_id(draft.mode()),
@@ -660,7 +669,7 @@ impl Workbench {
             && self.git_project_visible())
             || (scopes.contains(&scope_id("git-diff-editor")) && self.active_git_comparison())
             || (!self.git_sidebar_focused() && self.pages.has_git_preview());
-        if self.draft.is_none() && can_change_layout {
+        if self.active_draft().is_none() && can_change_layout {
             scopes.push(scope_id("git-diff-layout"));
         }
         // Page bindings take precedence over defaults for a particular hunk or selection.
@@ -669,7 +678,7 @@ impl Workbench {
             .position(|id| *id == scope_id("git-project-diff"))
             .map(|index| scopes.remove(index));
         let git_operations_start = scopes.len();
-        if self.draft.is_none() && matches!(mode, ModeId::NORMAL | ModeId::SELECT) {
+        if self.active_draft().is_none() && matches!(mode, ModeId::NORMAL | ModeId::SELECT) {
             self.git_operation_key_scopes(state, &mut scopes);
         }
         let git_operations = git_operations_start..scopes.len();
@@ -798,19 +807,19 @@ impl Workbench {
         apply: impl FnOnce(&mut zess_text::TextBuffer, u64) -> T,
     ) -> Option<T> {
         match target {
-            TextTarget::Draft => Some(apply(&mut self.draft.as_mut()?.text, layer::VIEW)),
+            TextTarget::Draft => Some(apply(&mut self.active_draft_mut()?.text, layer::VIEW)),
             TextTarget::Preview(id)
-                if self.draft.is_none() && self.pages.subscription() == Some(id) =>
+                if self.active_draft().is_none() && self.pages.subscription() == Some(id) =>
             {
                 let (text, view) = self.pages.preview_text()?;
                 Some(apply(text, view))
             }
-            TextTarget::GitBaseline(pane) if self.draft.is_none() => {
+            TextTarget::GitBaseline(pane) if self.active_draft().is_none() => {
                 let (text, active) = self.active_git_baseline_mut()?;
                 (active == pane).then(|| apply(text, BASELINE_VIEW))
             }
             TextTarget::Document(pane)
-                if self.draft.is_none()
+                if self.active_draft().is_none()
                     && self.active_document(state) == Some(pane)
                     && !self.documents.is_reloading(pane.buffer_id) =>
             {
@@ -918,9 +927,9 @@ impl Workbench {
                 .then_some(summary.id)
             })
             .collect::<Vec<_>>();
-        if let Some(layer) = &self.fullscreen
+        if let Some(layer) = self.stored_document_editor()
             && (!documents.contains(&layer.pane().buffer_id)
-                || (matches!(layer, Fullscreen::File(_))
+                || (matches!(layer, DocumentEditor::File(_))
                     && is_workspace_document(state, layer.pane().buffer_id)))
         {
             self.page_document_closed(layer.pane().buffer_id);
@@ -944,7 +953,7 @@ impl Workbench {
         let host = host_view(state);
         let host_text = host.filter(|view| documents.contains(&view.buffer_id));
         if let Some(view) = host_text {
-            if self.host_document != Some(view.buffer_id) && self.fullscreen.is_none() {
+            if self.host_document != Some(view.buffer_id) && self.workspace_available() {
                 let panes = self
                     .panes
                     .get_or_insert_with(|| DocumentPanes::new(view.view_id, view.buffer_id));
@@ -998,13 +1007,19 @@ impl Workbench {
         effects
     }
 
-    fn restored_page_pane(saved: &WorkspaceView, state: &SessionSnapshot) -> Option<DocumentPane> {
+    fn restored_page_document(
+        saved: &WorkspaceView,
+        state: &SessionSnapshot,
+    ) -> Option<(u64, DocumentPane)> {
         let layer = saved.page_document?;
         (is_document(state, layer.buffer_id) && !is_workspace_document(state, layer.buffer_id))
-            .then_some(DocumentPane {
-                view_id: layer.previous.view_id,
-                buffer_id: layer.buffer_id,
-            })
+            .then_some((
+                layer.layer_id,
+                DocumentPane {
+                    view_id: layer.previous.view_id,
+                    buffer_id: layer.buffer_id,
+                },
+            ))
     }
 
     pub(super) fn restore(&mut self, saved: &WorkspaceView, state: &SessionSnapshot) -> Result<()> {
@@ -1015,17 +1030,7 @@ impl Workbench {
         self.pages.restore_page_watermarks(&saved.page_watermarks);
         self.pages.take_requests();
         self.other_pages.clear();
-        self.fullscreen = Self::restored_page_pane(saved, state).map(Fullscreen::Page);
         self.restore_stacks(saved, state)?;
-        if let Some(layer) = &self.fullscreen {
-            let pane = layer.pane();
-            self.documents.open(pane.buffer_id);
-            if let Some(position) = &saved.page_document_position {
-                self.positions
-                    .insert((pane.buffer_id, pane.view_id), position.clone().into());
-            }
-        }
-
         let active = self.active_pane().map_or(0, |pane| pane.view_id);
         let layout = self.panes.as_ref().map_or_default(DocumentPanes::panes);
         let views = layout
@@ -1066,12 +1071,9 @@ impl Workbench {
                 continue;
             }
             let covered = !matches!(
-                layers.last().map(|layer| &layer.content),
+                stack::visible_layer(layers).map(|layer| &layer.content),
                 Some(LayerContent::Page(_))
-            ) || self
-                .fullscreen
-                .as_ref()
-                .is_some_and(|layer| layer.pane().view_id == view_id);
+            );
             workspace.suspended = covered;
             workspace.modified_models = workspace
                 .positions()
@@ -1082,10 +1084,7 @@ impl Workbench {
         }
 
         self.review.drafts.clone_from(&saved.review_drafts);
-        self.draft = None;
-        if let Some(draft) = &saved.draft {
-            self.restore_draft(draft)?;
-        }
+        self.restore_editor_history();
         self.sync_git_stack();
         self.reconcile_text_prompt(state);
         Ok(())
@@ -1100,23 +1099,26 @@ impl Workbench {
             text_panes: self.persistent_git_panes(state),
             layer_watermark: self.stack.next_id,
             page_watermarks: self.pages.page_watermarks(),
-            draft: self.draft.as_ref().map(Draft::snapshot),
+            draft: self.stack.draft().map(|(id, draft)| draft.snapshot(id)),
             review_drafts: self.review.drafts.clone(),
             ..Default::default()
         };
         self.snapshot_stacks(&mut saved);
-        if let Some(layer) = &self.fullscreen
+        if let Some((layer_id, layer)) = self.stack.document_editor()
             && let Some(panes) = &mut saved.text_panes
         {
             let pane = layer.pane();
             if let Some(previous) = panes.get(pane.view_id) {
                 saved.page_document = Some(DocumentLayer {
+                    layer_id,
                     buffer_id: pane.buffer_id,
                     previous,
                 });
                 saved.page_document_position =
                     self.documents.view_state(pane.buffer_id, pane.view_id);
-                panes.set_buffer(pane.view_id, pane.buffer_id);
+                if self.fullscreen_pane() == Some(pane) {
+                    panes.set_buffer(pane.view_id, pane.buffer_id);
+                }
             }
         }
         saved
@@ -1124,7 +1126,7 @@ impl Workbench {
 
     pub(super) fn focus_opened(&mut self, state: &SessionSnapshot) {
         if let Some(view) = host_view(state).filter(|v| is_document(state, v.buffer_id)) {
-            if self.fullscreen.is_some() {
+            if self.fullscreen_pane().is_some() {
                 return;
             }
             if let Some(pane) = self.active_pane() {
@@ -1159,8 +1161,7 @@ impl Workbench {
             .as_ref()
             .is_some_and(|panes| panes.panes().iter().any(|pane| pane.buffer_id == buffer_id))
             || self
-                .fullscreen
-                .as_ref()
+                .stored_document_editor()
                 .is_some_and(|layer| layer.pane().buffer_id == buffer_id);
         let discard = !in_use
             && state.buffers.iter().any(|buffer| {
@@ -1201,9 +1202,11 @@ impl Workbench {
             return self.discard_unused_scratch(buffer_id, replacement, state);
         };
         if self
-            .fullscreen
-            .as_ref()
-            .is_some_and(|layer| layer.pane().view_id == view_id)
+            .stack
+            .layers
+            .get(&view_id)
+            .and_then(|layers| layers.last())
+            .is_some_and(|layer| self.stack.is_editor(layer.id))
         {
             return self.discard_unused_scratch(buffer_id, previous.buffer_id, state);
         }
@@ -1440,9 +1443,9 @@ impl Workbench {
         saved: Option<&WorkspaceView>,
     ) -> Option<String> {
         // While synchronization is pending, defer the decision until the server confirms the view.
-        if let Some(Fullscreen::Page(pane)) = &self.fullscreen
+        if let Some((id, DocumentEditor::Page(pane))) = self.stack.document_editor()
             && saved.is_none_or(|view| {
-                Self::restored_page_pane(view, state) == Some(*pane)
+                Self::restored_page_document(view, state) == Some((id, *pane))
                     && view.page_document_position.is_some()
             })
         {
@@ -1461,7 +1464,7 @@ impl Workbench {
         if let Some(notice) = self.document_leave_notice() {
             return Some(notice);
         }
-        let layer = self.fullscreen.as_ref()?.pane();
+        let layer = self.stored_document_editor()?.pane();
         let modified = self.documents.is_modified(layer.buffer_id, state);
         modified.then(|| {
             "Unsaved fullscreen file. Save with :w or discard with :q! before leaving.".into()
@@ -1478,11 +1481,13 @@ impl Workbench {
 
     pub(super) fn offline_leave_notice(&self, state: &SessionSnapshot) -> Option<String> {
         self.leave_notice(state).or_else(|| {
-            (!self.detach_synchronized() || self.draft.is_some() || !self.review.drafts.is_empty())
-                .then(|| {
-                    "Workspace unavailable; reconnect to synchronize pending changes before leaving"
-                        .into()
-                })
+            (!self.detach_synchronized()
+                || self.stored_draft().is_some()
+                || !self.review.drafts.is_empty())
+            .then(|| {
+                "Workspace unavailable; reconnect to synchronize pending changes before leaving"
+                    .into()
+            })
         })
     }
 
@@ -1728,7 +1733,7 @@ impl Workbench {
         // a landing still mounted in the requested pane may update its history.
         if matches!(
             self.pane_surface(view),
-            PaneSurface::Document { buffer_id } | PaneSurface::Fullscreen(DocumentPane { buffer_id, .. })
+            PaneSurface::Document { buffer_id } | PaneSurface::EditorDocument(DocumentPane { buffer_id, .. })
                 if buffer_id == buffer
         ) {
             self.finish_navigation(navigation);
@@ -2032,7 +2037,11 @@ impl Workbench {
                             subscription_id, ..
                         } = &action
                         {
-                            self.submitted_prompt = Some((*subscription_id, purpose.clone()));
+                            self.submitted_prompt = Some(SubmittedPrompt {
+                                subscription_id: *subscription_id,
+                                purpose: purpose.clone(),
+                                owner: PromptOwner::Minibuffer,
+                            });
                         }
                         effects.push(Effect::Command(action));
                     }
@@ -2129,7 +2138,7 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
         ensure!(
-            self.draft.is_none() && !self.git_sidebar_focused(),
+            self.active_draft().is_none() && !self.git_sidebar_focused(),
             "Copying source information requires a text buffer"
         );
         let git_path = if self.active_git_comparison() {
@@ -2276,7 +2285,7 @@ impl Workbench {
     fn modal_input_active(&self) -> bool {
         self.prompt.is_some()
             || self.editor.prompt_active()
-            || self.draft.is_some()
+            || self.active_draft().is_some()
             || self.editor.help_focused()
     }
 
@@ -2306,8 +2315,9 @@ impl Workbench {
             HostRequest::MiniBuffer { purpose, .. } | HostRequest::Layer { purpose, .. }
                 if !foreground
                     || (self.modal_input_active()
-                        && !self.submitted_prompt.as_ref().is_some_and(|(id, pending)| {
-                            *id == subscription_id && pending == purpose
+                        && !self.submitted_prompt.as_ref().is_some_and(|pending| {
+                            pending.subscription_id == subscription_id
+                                && pending.purpose == *purpose
                         })) =>
             {
                 let origin = if sidebar {
@@ -2398,7 +2408,7 @@ impl Workbench {
         let sidebar = self.git_sidebar_subscription(subscription_id);
         if (!sidebar && owner.is_none() && self.pages.subscription() != Some(subscription_id))
             || (document.fullscreen
-                && (self.fullscreen.is_some() || (owner.is_some() && self.modal_input_active())))
+                && (self.stack.has_editor() || (owner.is_some() && self.modal_input_active())))
         {
             return Ok(false);
         }
@@ -2414,14 +2424,11 @@ impl Workbench {
             .and_then(|view| panes.panes().into_iter().find(|pane| pane.view_id == view))
             .unwrap_or_else(|| panes.active());
         let navigation = if document.fullscreen {
-            self.show_fullscreen(Fullscreen::Page(DocumentPane {
+            self.show_fullscreen(DocumentEditor::Page(DocumentPane {
                 buffer_id: document.buffer_id,
                 ..previous
             }));
-            CursorNavigation::Jump {
-                view: previous.view_id,
-                origin: None,
-            }
+            CursorNavigation::Move
         } else {
             let navigation = if sidebar {
                 self.begin_jump()
@@ -3006,7 +3013,10 @@ impl Workbench {
                 if self.panes.is_some()
                     && (doc.is_some() || page_focused || self.active_manager().is_some()) =>
             {
-                if self.fullscreen.is_none() && self.draft.is_none() && self.prompt.is_none() {
+                if self.fullscreen_pane().is_none()
+                    && self.active_draft().is_none()
+                    && self.prompt.is_none()
+                {
                     self.focus_pane_by_command(name);
                 }
             }
@@ -3100,7 +3110,7 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Result<()> {
         let current = doc.filter(|pane| {
-            self.draft.is_none()
+            self.active_draft().is_none()
                 && self.active_git_baseline().is_none()
                 && !self.documents.is_reloading(pane.buffer_id)
                 && self
@@ -3200,8 +3210,8 @@ impl Workbench {
 
     fn client_outline_source(&self, state: &SessionSnapshot) -> Option<u64> {
         if !self.pages.can_open_client_outline()
-            || self.draft.is_some()
-            || self.fullscreen.is_some()
+            || self.active_draft().is_some()
+            || self.fullscreen_pane().is_some()
             || self.pages.scope().is_some()
         {
             return None;
@@ -3413,7 +3423,7 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
-        if self.draft.is_some() {
+        if self.active_draft().is_some() {
             return self.layer_pending(key, effects);
         }
         if let Some((text, pane)) = self.active_git_baseline() {

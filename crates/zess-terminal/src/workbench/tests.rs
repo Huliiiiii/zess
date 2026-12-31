@@ -222,6 +222,72 @@ fn workspace_search_from_git_history_sends_the_submitted_pattern_to_the_server()
 }
 
 #[test]
+fn queued_navigation_keeps_following_keys_in_order_while_the_editor_is_covered() {
+    use crate::{ReceivedInput, client_commands::DeferredInput};
+    let mut terminal = fixtures::Terminal::document("origin");
+    let mut summary = terminal.state.buffers[0].clone();
+    summary.id = 8;
+    terminal.state.buffers.push(summary);
+    let events = VecDeque::from([ReceivedInput::Paste("after jump".into())]);
+    assert!(
+        terminal
+            .workbench
+            .open_file_layer(8, &terminal.state, events)
+    );
+    terminal.native("jump-backward");
+    assert_eq!(terminal.workbench.active_pane().unwrap().buffer_id, 7);
+    assert!(terminal.workbench.has_pending_file_input());
+    assert!(
+        matches!(terminal.workbench.next_file_input(),Some(DeferredInput::Event(ReceivedInput::Paste(body))) if body=="after jump")
+    );
+    assert!(!terminal.workbench.has_pending_file_input());
+}
+
+#[test]
+fn draft_navigation_preserves_the_unsent_input() {
+    let mut terminal = fixtures::Terminal::document("source");
+    terminal.bindings(&[
+        ("global", "prompt", &["Esc"], "prompt.cancel"),
+        ("global", "normal", &["C-o"], "jump-backward"),
+        ("global", "normal", &["C-i"], "jump-forward"),
+    ]);
+    let subscription = terminal.open_files(vec![fixtures::item("source")], vec![]);
+    terminal
+        .workbench
+        .open_layer("commit".into(), "edit me", false)
+        .unwrap();
+    terminal.native("escape");
+    let before = terminal.workbench.workspace_view(&terminal.state).draft;
+    assert!(terminal.key("C-o").is_empty());
+    fixtures::cell(&terminal.render(), "source");
+    terminal.workbench.plugin_prompt(
+        "rename".into(),
+        String::new(),
+        zess_plugin::MiniBufferMode::Text,
+        None,
+        None,
+    );
+    assert!(terminal.key("Esc").iter().any(|event|matches!(
+        event, Effect::Command(CommandAction::PagePrompt{subscription_id,cancelled:true,..})if *subscription_id==subscription)));
+    terminal.workbench.page_prompt_result(
+        subscription,
+        "rename",
+        &zess_protocol::CommandOutcome::Applied,
+    );
+    assert!(!terminal.workbench.editor.prompt_active());
+    assert_eq!(
+        terminal.workbench.workspace_view(&terminal.state).draft,
+        before
+    );
+    terminal.key("C-i");
+    fixtures::cell(&terminal.render(), "edit me");
+    assert_eq!(
+        terminal.workbench.workspace_view(&terminal.state).draft,
+        before
+    );
+}
+
+#[test]
 fn client_restart_allows_an_unsaved_fullscreen_page_only_with_a_restorable_view() {
     let mut terminal = fixtures::Terminal::document("underlying");
     terminal.state.buffers.push(zess_protocol::BufferSummary {
@@ -243,7 +309,9 @@ fn client_restart_allows_an_unsaved_fullscreen_page_only_with_a_restorable_view(
         history: zess_protocol::document::DocumentHistory::default(),
         text: "unsaved".into(),
     };
-    terminal.workbench.show_fullscreen(Fullscreen::Page(pane));
+    terminal
+        .workbench
+        .show_fullscreen(DocumentEditor::Page(pane));
     terminal
         .workbench
         .apply_document(DocumentEvent::Snapshot(document.clone()), &terminal.state)
@@ -272,6 +340,29 @@ fn client_restart_allows_an_unsaved_fullscreen_page_only_with_a_restorable_view(
         .unwrap();
     assert_eq!(resumed.active_pane(), Some(pane));
     assert_eq!(resumed.documents.position(8, 1), Some((0, 1)));
+    resumed
+        .native("jump-backward", Value::Null, state, &mut vec![])
+        .unwrap();
+    assert_eq!(resumed.active_pane().unwrap().buffer_id, 7);
+    let covered = resumed.workspace_view(state);
+    let mut restored = Workbench::default();
+    restored.restore(&covered, state).unwrap();
+    assert_eq!(restored.active_pane().unwrap().buffer_id, 7);
+    restored
+        .native("jump-forward", Value::Null, state, &mut vec![])
+        .unwrap();
+    assert_eq!(restored.active_pane(), Some(pane));
+    restored
+        .apply_document(DocumentEvent::Snapshot(document.clone()), state)
+        .unwrap();
+    assert_eq!(restored.documents.position(8, 1), Some((0, 1)));
+    let mut stale = saved.clone();
+    stale.page_document.as_mut().unwrap().layer_id += 1;
+    assert!(
+        workbench
+            .restart_client_notice(state, Some(&stale))
+            .is_some()
+    );
     let mut incomplete = saved;
     incomplete.page_document_position = None;
     assert!(
@@ -301,7 +392,7 @@ fn restoring_a_closed_document_layer_returns_to_its_page() {
         ..Workbench::default()
     };
     workbench.pages.open("git-history", json!({}));
-    workbench.show_fullscreen(Fullscreen::Page(DocumentPane {
+    workbench.show_fullscreen(DocumentEditor::Page(DocumentPane {
         buffer_id: 8,
         view_id: 1,
     }));
@@ -390,8 +481,19 @@ fn restoring_the_workspace_view_adopts_its_draft() {
     workbench.open_layer("commit".into(), "old", false).unwrap();
     let mut saved = workbench.workspace_view(&state);
     saved.draft.as_mut().unwrap().text = "new".into();
+    saved.layer_watermark += 1;
+    saved.stacks.get_mut(&0).unwrap().insert(
+        0,
+        zess_protocol::workspace_view::Layer {
+            id: saved.layer_watermark,
+            temporary: false,
+            content: zess_protocol::workspace_view::LayerContent::Draft { source: None },
+        },
+    );
 
     workbench.restore(&saved, &state).unwrap();
+    assert_eq!(workbench.active_draft().unwrap().text.text(), "new");
+    assert_eq!(workbench.workspace_view(&state).stacks[&0].len(), 1);
     assert_eq!(workbench.workspace_view(&state).draft, saved.draft);
 
     saved.draft = None;

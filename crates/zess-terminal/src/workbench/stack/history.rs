@@ -300,6 +300,7 @@ impl Workbench {
         state: &SessionSnapshot,
         destination: impl FnOnce(&mut Self) -> Result<u64>,
     ) -> Result<()> {
+        self.stack.protect_editors(|_, id| ids.contains(&id))?;
         if self.stack.layers[&source].len() == ids.len() {
             self.check_stack_move(state, |view, _| view == source)?;
         }
@@ -317,6 +318,7 @@ impl Workbench {
         index: usize,
         previous_focus: u64,
     ) -> Result<()> {
+        self.stack.protect_editors(|_, id| ids.contains(&id))?;
         let unchanged = source == target
             && self.stack.layers[&source][index..index + ids.len()]
                 .iter()

@@ -5,7 +5,9 @@ use super::*;
 impl Workbench {
     pub(crate) fn selected_lines(&self, state: &SessionSnapshot) -> Result<SelectedLines> {
         ensure!(
-            self.draft.is_none() && !self.editor.help_focused() && !self.git_sidebar_focused(),
+            self.active_draft().is_none()
+                && !self.editor.help_focused()
+                && !self.git_sidebar_focused(),
             "Focus a source file or diff"
         );
         match self.active_surface() {
@@ -14,7 +16,7 @@ impl Workbench {
             PaneSurface::PendingComparison => {
                 anyhow::bail!("Wait for the Git comparison to finish")
             }
-            PaneSurface::Fullscreen(_)
+            PaneSurface::EditorDocument(_)
             | PaneSurface::Document { .. }
             | PaneSurface::Excerpts(_) => {}
             PaneSurface::Hidden | PaneSurface::Manager(_) | PaneSurface::GitSidebar => {

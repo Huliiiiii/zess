@@ -31,7 +31,7 @@ impl Workbench {
 
     fn event_selection(&self, state: &SessionSnapshot) -> Option<(EventSource, EditorSelection)> {
         let source = self.event_source(state)?;
-        let selection = if let Some(draft) = &self.draft {
+        let selection = if let Some(draft) = self.active_draft() {
             EditorSelection::Text {
                 cursors: draft.text.selections(layer::VIEW),
             }
@@ -110,9 +110,9 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
         let DocumentPane { buffer_id, view_id } = pane;
-        if let Some(Fullscreen::File(layer)) = &mut self.fullscreen
+        if self.documents.is_waiting_for_document(buffer_id)
+            && let Some(DocumentEditor::File(layer)) = self.active_document_editor_mut()
             && layer.pane == pane
-            && self.documents.is_waiting_for_document(buffer_id)
         {
             layer.waiting_edit = Some(edit);
             return Ok(());

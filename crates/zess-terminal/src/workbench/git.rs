@@ -361,7 +361,9 @@ impl Workbench {
     }
 
     fn visible_git(&self) -> Option<&GitWorkspace> {
-        self.git.as_ref().filter(|_| self.fullscreen.is_none())
+        self.git
+            .as_ref()
+            .filter(|_| self.fullscreen_pane().is_none())
     }
 
     pub(super) fn git_sidebar_focused(&self) -> bool {
@@ -630,10 +632,10 @@ impl Workbench {
         let Some(id) = self.git.as_ref().and_then(|git| git.comparison_layer) else {
             return;
         };
-        let Some(view) = self
-            .stack_layer_view(id)
-            .filter(|&view| self.stack_top(view) == Some(id))
-        else {
+        let Some(view) = self.stack_layer_view(id).filter(|&view| {
+            crate::workbench::stack::mounted_layer(&self.stack.layers[&view])
+                .is_some_and(|layer| layer.id == id)
+        }) else {
             self.close_document_comparison();
             return;
         };
@@ -754,7 +756,7 @@ impl Workbench {
         scroll_lines: usize,
         state: &SessionSnapshot,
     ) -> Result<Option<PageMouseHit>> {
-        if self.fullscreen.is_some() {
+        if self.fullscreen_pane().is_some() {
             return Ok(None);
         }
         let pressing = matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick);
@@ -1699,7 +1701,10 @@ impl Workbench {
                     .is_some_and(|git| git.sidebar_layer.is_some())
                     && (self.git_sidebar_focused() || self.active_git_project()) =>
             {
-                if self.fullscreen.is_none() && self.draft.is_none() && self.prompt.is_none() {
+                if self.fullscreen_pane().is_none()
+                    && self.active_draft().is_none()
+                    && self.prompt.is_none()
+                {
                     self.focus_pane_by_command(name);
                 }
             }

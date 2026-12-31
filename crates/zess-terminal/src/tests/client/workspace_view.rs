@@ -121,7 +121,18 @@ fn detach_waiting_for_workspace_positions_is_cancelled_when_a_fullscreen_file_is
     };
     let workspace_view = WorkspaceView {
         text_panes: Some(DocumentPanes::new(3, 8)),
+        layer_watermark: 1,
+        stacks: [(
+            3,
+            vec![Layer {
+                id: 1,
+                temporary: false,
+                content: LayerContent::PageDocument { source: None },
+            }],
+        )]
+        .into(),
         page_document: Some(DocumentLayer {
+            layer_id: 1,
             buffer_id: 8,
             previous: DocumentPane {
                 buffer_id: 7,
@@ -241,7 +252,17 @@ fn detach_is_resent_after_reconnect_and_workspace_save() {
     ] {
         let initial = WorkspaceView {
             layer_watermark: 5,
+            stacks: [(
+                0,
+                vec![Layer {
+                    id: 5,
+                    temporary: false,
+                    content: LayerContent::Draft { source: None },
+                }],
+            )]
+            .into(),
             draft: Some(WorkspaceDraft {
+                layer_id: 5,
                 target,
                 text: "editing".into(),
                 position: DocumentViewState {

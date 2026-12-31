@@ -193,18 +193,61 @@ impl Workbench {
         }
     }
 
+    pub(in crate::workbench) fn record_layer_jump(&mut self, view: u64, layer: u64) {
+        self.stack
+            .jumps
+            .entry(view)
+            .or_default()
+            .record(JumpLocation {
+                view,
+                layer,
+                position: Position::Layer,
+            });
+    }
+
+    pub(in crate::workbench) fn restore_editor_history(&mut self) {
+        for (&view, layers) in &self.stack.layers {
+            if let Some(layer) = layers
+                .last()
+                .and_then(|layer| layer.content.editor_source())
+            {
+                self.stack
+                    .jumps
+                    .entry(view)
+                    .or_default()
+                    .record(JumpLocation {
+                        view,
+                        layer,
+                        position: Position::Layer,
+                    });
+            }
+        }
+    }
+
     fn jump_location(&mut self) -> Option<JumpLocation> {
-        self.pane_jump_location(self.active_pane()?)
+        let pane = self.active_pane()?;
+        let view = pane.view_id;
+        self.pane_jump_location(pane).or_else(|| {
+            Some(JumpLocation {
+                view,
+                layer: self.stack_top(view)?,
+                position: Position::Layer,
+            })
+        })
     }
 
     fn pane_jump_location(&mut self, pane: DocumentPane) -> Option<JumpLocation> {
-        if !self.workspace_available() {
-            return None;
-        }
         self.initialize_stack(pane);
         self.page_navigation(pane);
         let view = pane.view_id;
         let layer = self.stack_top(view)?;
+        if self.active_draft().is_some() {
+            return Some(JumpLocation {
+                view,
+                layer,
+                position: Position::Layer,
+            });
+        }
         let position = match self.pane_surface(view) {
             PaneSurface::Excerpts(id) => Position::Excerpts(
                 self.stack
@@ -224,7 +267,8 @@ impl Workbench {
                     None => return None,
                 }
             }
-            PaneSurface::Document { buffer_id } => {
+            PaneSurface::Document { buffer_id }
+            | PaneSurface::EditorDocument(DocumentPane { buffer_id, .. }) => {
                 let text = self.documents.text_for_view(pane)?;
                 Position::Document {
                     buffer: buffer_id,
@@ -295,7 +339,7 @@ impl Workbench {
         };
         let pane = match self.pane_surface(view) {
             PaneSurface::Hidden => return,
-            PaneSurface::Fullscreen(pane) => pane,
+            PaneSurface::EditorDocument(pane) => pane,
             _ => {
                 let Some(pane) = self.panes.as_ref().and_then(|panes| panes.get(view)) else {
                     return;
@@ -320,7 +364,7 @@ impl Workbench {
     fn reveal_jump_destination(&mut self, mut pane: DocumentPane) {
         match self.pane_surface(pane.view_id) {
             PaneSurface::Document { .. } => {}
-            PaneSurface::Fullscreen(active) => pane = active,
+            PaneSurface::EditorDocument(active) => pane = active,
             PaneSurface::Excerpts(id) => {
                 let Some(active) = self.excerpt_document(id) else {
                     return;
@@ -385,10 +429,17 @@ impl Workbench {
     }
 
     fn fold_jump_layer(&mut self, origin: &JumpLocation, state: &SessionSnapshot) -> Result<()> {
+        let layers = &self.stack.layers[&origin.view];
+        let Some(layer) = layers
+            .iter()
+            .find(|layer| layer.id == origin.layer && layer.temporary)
+        else {
+            return Ok(());
+        };
         if self.stack_top(origin.view) == Some(origin.layer)
-            || !self.stack.layers[&origin.view]
+            || layers
                 .iter()
-                .any(|layer| layer.id == origin.layer && layer.temporary)
+                .any(|layer| layer.content.editor_source() == Some(origin.layer))
         {
             return Ok(());
         }
@@ -405,6 +456,9 @@ impl Workbench {
                 Folded::Document
             }
             Position::Item(_) | Position::Layer => {
+                if !matches!(layer.content, LayerContent::Page(_)) {
+                    return Ok(());
+                }
                 let mut removed = self.stack.remove(&[origin.layer]);
                 self.project_stacks()?;
                 self.release_removed_pages(&removed);
@@ -672,11 +726,18 @@ impl Workbench {
 
     fn commit_jump(
         &mut self,
-        origin: JumpLocation,
+        mut origin: JumpLocation,
         forward: bool,
         state: &SessionSnapshot,
     ) -> Result<()> {
-        if !forward {
+        // Returning to a covered editor preserves its source in place. In
+        // particular a live comparison does not need another resource request.
+        if self
+            .stack_top(origin.view)
+            .is_some_and(|id| id != origin.layer && self.stack.is_editor(id))
+        {
+            origin.position = Position::Layer;
+        } else if !forward {
             self.fold_jump_layer(&origin, state)?;
         }
         self.finish_navigation(CursorNavigation::Restore { origin, forward });
@@ -715,6 +776,36 @@ impl Workbench {
         })
     }
 
+    fn take_jump(&mut self, origin: &JumpLocation, forward: bool) -> Option<JumpLocation> {
+        let view = origin.view;
+        if let Some(target) = self
+            .stack
+            .jumps
+            .get_mut(&view)
+            .and_then(|history| history.direction(forward).pop())
+        {
+            return Some(target);
+        }
+        if !forward {
+            return None;
+        }
+        // A new jump clears the forward branch. A live editor can still
+        // be reached from its source, including after a reconnect.
+        let layer = self
+            .stack
+            .layers
+            .get(&view)?
+            .iter()
+            .rev()
+            .find(|entry| entry.content.editor_source() == Some(origin.layer))?
+            .id;
+        Some(JumpLocation {
+            view,
+            layer,
+            position: Position::Layer,
+        })
+    }
+
     pub(in crate::workbench) fn navigate_jumps(
         &mut self,
         forward: bool,
@@ -730,17 +821,13 @@ impl Workbench {
             let Some(origin) = origin else {
                 break;
             };
-            let view = origin.view;
             loop {
-                let Some(target) = self
-                    .stack
-                    .jumps
-                    .get_mut(&view)
-                    .and_then(|history| history.direction(forward).pop())
-                else {
+                let Some(target) = self.take_jump(&origin, forward) else {
                     return Ok(());
                 };
-                if target == origin {
+                if target == origin
+                    || target.layer == origin.layer && target.position == Position::Layer
+                {
                     continue;
                 }
                 match self.restore_jump(&target, state)? {

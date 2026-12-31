@@ -427,6 +427,7 @@ fn a_new_terminal_recovers_the_last_confirmed_workspace_view() {
         )]
         .into(),
         draft: Some(WorkspaceDraft {
+            layer_id: 2,
             target: zess_protocol::workspace_view::WorkspaceDraftTarget::Page {
                 purpose: "commit-message".into(),
                 inline: false,

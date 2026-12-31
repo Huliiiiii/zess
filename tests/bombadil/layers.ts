@@ -40,7 +40,7 @@ const exploration = explore([
     name: "git-reuses-both-panes",
     action: text(" gg"),
     reached: (state) =>
-      /^ *M +diff\.txt +│ *diff\.txt/.test(line(state, 0)) &&
+      /^ *M +diff\.txt +(?:\+40 +-40)?│ *diff\.txt/.test(line(state, 0)) &&
       !status(state).includes("[scratch]") &&
       rows(state).some((row) => row.includes("WORKTREE_BETA_00")),
   },
@@ -82,11 +82,52 @@ const exploration = explore([
     reached: (state) => status(state).includes("COMMIT_EDITMSG"),
   },
   {
+    name: "unedited-message-returns-to-comparison",
+    action: text("\x0f"),
+    reached: comparison,
+  },
+  {
+    name: "unedited-message-resumed",
+    action: text("\t"),
+    reached: (state) => status(state).includes("COMMIT_EDITMSG"),
+  },
+  {
     name: "commit-message-edited",
     action: text(`iUpdate diff fixture${escape}`),
     reached: (state) =>
       body(state, "Update diff fixture") &&
       fileStatus(state, ".git/COMMIT_EDITMSG [+]"),
+  },
+  {
+    name: "unsaved-message-returns-to-comparison",
+    action: text("\x0f"),
+    reached: comparison,
+  },
+  {
+    name: "unsaved-message-resumed",
+    action: text("\t"),
+    reached: (state) =>
+      body(state, "Update diff fixture") &&
+      fileStatus(state, ".git/COMMIT_EDITMSG [+]"),
+  },
+  {
+    name: "commit-message-saved",
+    action: text(":w\r"),
+    reached: (state) =>
+      body(state, "Update diff fixture") &&
+      fileStatus(state, ".git/COMMIT_EDITMSG"),
+  },
+  {
+    name: "saved-message-returns-to-comparison",
+    action: text("\x0f"),
+    reached: comparison,
+  },
+  {
+    name: "saved-message-resumed",
+    action: text("\t"),
+    reached: (state) =>
+      body(state, "Update diff fixture") &&
+      fileStatus(state, ".git/COMMIT_EDITMSG"),
   },
   {
     name: "commit-restores-file-comparison",

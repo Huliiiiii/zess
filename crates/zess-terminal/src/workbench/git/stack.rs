@@ -308,7 +308,8 @@ impl Workbench {
         }
         for (layer, view) in projects {
             let stack = &self.stack.layers[&view];
-            let visible = stack.last().is_some_and(|top| top.id == layer);
+            let visible =
+                crate::workbench::stack::mounted_layer(stack).is_some_and(|top| top.id == layer);
             let Some(Layer {
                 content: LayerContent::ProjectDiff { position, .. },
                 ..

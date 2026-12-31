@@ -1406,6 +1406,7 @@ fn a_restarted_client_recovers_its_private_unsaved_fullscreen_document() {
         buffer_id: initial.workspace.current.unwrap(),
     };
     let layer = DocumentLayer {
+        layer_id: 1,
         buffer_id,
         previous,
     };
@@ -1512,6 +1513,7 @@ fn a_page_document_survives_lost_delivery_until_its_result_is_acknowledged() {
             client.send(&ClientMessage::SaveWorkspaceView {
                 view: WorkspaceView {
                     page_document: Some(DocumentLayer {
+                        layer_id: 1,
                         buffer_id: document.buffer_id,
                         previous: DocumentPane {
                             view_id: initial.focused_view.unwrap(),

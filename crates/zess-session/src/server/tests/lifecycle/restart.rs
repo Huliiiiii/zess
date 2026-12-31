@@ -201,6 +201,7 @@ fn session_restart_rechecks_identity_and_other_attachments_before_stopping() {
 
 fn input_draft() -> WorkspaceDraft {
     WorkspaceDraft {
+        layer_id: 1,
         target: zess_protocol::workspace_view::WorkspaceDraftTarget::Page {
             purpose: "commit-message".into(),
             inline: false,

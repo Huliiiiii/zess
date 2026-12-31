@@ -43,7 +43,7 @@ impl Workbench {
     }
 
     pub(super) fn maximized_pane(&self) -> Option<DocumentPane> {
-        if self.fullscreen.is_some() || self.pane_zoomed {
+        if self.fullscreen_pane().is_some() || self.pane_zoomed {
             self.active_pane()
         } else {
             None
@@ -64,41 +64,56 @@ impl Workbench {
             .map_or_default(|panes| panes.rectangles(area))
     }
 
+    fn layout_panes(&mut self) -> Result<&mut DocumentPanes> {
+        self.require_workspace()?;
+        self.panes.as_mut().context("no split panes are open")
+    }
+
     pub(super) fn pane_command(
         &mut self,
         command: PaneCommand,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
-        self.require_workspace()?;
         ensure!(
-            !self.modal_input_active(),
+            self.prompt.is_none() && !self.editor.prompt_active() && !self.editor.help_focused(),
             "return to a pane before running a pane command"
         );
         let count = self.command_count(state).value().unwrap_or(1);
         self.cancel_active_command(state);
 
         let area = self.editor_area(self.width, self.editor.source_height(self.height));
-        let panes = self.panes.as_mut().context("no split panes are open")?;
         let cells = i32::try_from(count).unwrap_or(i32::MAX);
         match command {
-            PaneCommand::JumpBackward => return self.navigate_jumps(false, count, state),
-            PaneCommand::JumpForward => return self.navigate_jumps(true, count, state),
-            PaneCommand::Close => self.close_active_pane(state)?,
-            PaneCommand::Only => self.close_other_panes(state)?,
+            PaneCommand::JumpBackward | PaneCommand::JumpForward => {
+                return self.navigate_jumps(
+                    matches!(command, PaneCommand::JumpForward),
+                    count,
+                    state,
+                );
+            }
+            PaneCommand::Close => {
+                self.require_workspace()?;
+                self.close_active_pane(state)?;
+            }
+            PaneCommand::Only => {
+                self.require_workspace()?;
+                self.close_other_panes(state)?;
+            }
             PaneCommand::Zoom => {
+                self.require_workspace()?;
                 self.toggle_pane_zoom();
                 if self.pane_zoomed {
                     effects.push(Effect::Notice("Pane zoomed".into()));
                 }
                 return Ok(());
             }
-            PaneCommand::Swap(direction) => panes.swap_direction(direction, area),
-            PaneCommand::Equalize => panes.equalize(),
-            PaneCommand::Narrower => panes.resize(Axis::Vertical, -cells, area),
-            PaneCommand::Wider => panes.resize(Axis::Vertical, cells, area),
-            PaneCommand::Shorter => panes.resize(Axis::Horizontal, -cells, area),
-            PaneCommand::Taller => panes.resize(Axis::Horizontal, cells, area),
+            PaneCommand::Swap(direction) => self.layout_panes()?.swap_direction(direction, area),
+            PaneCommand::Equalize => self.layout_panes()?.equalize(),
+            PaneCommand::Narrower => self.layout_panes()?.resize(Axis::Vertical, -cells, area),
+            PaneCommand::Wider => self.layout_panes()?.resize(Axis::Vertical, cells, area),
+            PaneCommand::Shorter => self.layout_panes()?.resize(Axis::Horizontal, -cells, area),
+            PaneCommand::Taller => self.layout_panes()?.resize(Axis::Horizontal, cells, area),
         }
         self.pane_zoomed = false;
         Ok(())
@@ -295,7 +310,7 @@ impl Workbench {
         let pressing = matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick);
         if pressing
             && self.active_pane() != Some(pane)
-            && (self.prompt.is_some() || self.draft.is_some())
+            && (self.prompt.is_some() || self.active_draft().is_some())
         {
             return Ok(Some(PageMouseHit::Handled));
         }

@@ -49,8 +49,7 @@ impl Workbench {
     }
 
     fn editing_review(&self) -> bool {
-        self.draft
-            .as_ref()
+        self.stored_draft()
             .is_some_and(|draft| matches!(draft.target, WorkspaceDraftTarget::Review(_)))
     }
 
@@ -83,7 +82,7 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
         ensure!(
-            self.draft.is_none(),
+            self.stored_draft().is_none(),
             "Save or discard the current draft first"
         );
         match command {

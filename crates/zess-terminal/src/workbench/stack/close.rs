@@ -64,6 +64,7 @@ impl Workbench {
         state: &SessionSnapshot,
         removal: Removal<'_>,
     ) -> Result<()> {
+        self.stack.protect_editors(|_, id| ids.contains(&id))?;
         if matches!(removal, Removal::CachePage) && !self.pages.has_multi_buffer_outline() {
             return Ok(());
         }
@@ -103,6 +104,7 @@ impl Workbench {
         state: &SessionSnapshot,
         moving: impl Fn(u64, u64) -> bool,
     ) -> Result<()> {
+        self.stack.protect_editors(&moving)?;
         let closing = self.closing_contents(|view, id| {
             if moving(view, id) {
                 LayerDisposition::Move

@@ -32,6 +32,7 @@ pub struct DocumentViewState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DocumentLayer {
+    pub layer_id: u64,
     pub buffer_id: u64,
     pub previous: DocumentPane,
 }
@@ -221,6 +222,13 @@ pub struct SidebarPosition {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LayerContent {
+    /// The private document and draft payloads have independent session ownership.
+    PageDocument {
+        source: Option<u64>,
+    },
+    Draft {
+        source: Option<u64>,
+    },
     Document {
         buffer_id: u64,
         position: Option<DocumentViewState>,
@@ -247,6 +255,13 @@ pub enum LayerContent {
 }
 
 impl LayerContent {
+    pub const fn editor_source(&self) -> Option<u64> {
+        match self {
+            Self::Draft { source } | Self::PageDocument { source } => *source,
+            _ => None,
+        }
+    }
+
     pub fn document_ids(&self) -> impl Iterator<Item = &u64> {
         let (ids, ranges): (&[u64], &[DocumentRanges]) = match self {
             Self::Document { buffer_id, .. } => (std::slice::from_ref(buffer_id), &[]),
@@ -261,7 +276,11 @@ impl LayerContent {
                 };
                 (hidden, documents)
             }
-            Self::Page(_) | Self::Manager(_) | Self::GitSidebar { .. } => (&[], &[]),
+            Self::PageDocument { .. }
+            | Self::Draft { .. }
+            | Self::Page(_)
+            | Self::Manager(_)
+            | Self::GitSidebar { .. } => (&[], &[]),
         };
         ids.iter().chain(ranges.iter().map(|doc| &doc.buffer_id))
     }
@@ -284,6 +303,7 @@ pub enum WorkspaceDraftTarget {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceDraft {
+    pub layer_id: u64,
     pub target: WorkspaceDraftTarget,
     pub text: String,
     pub position: DocumentViewState,

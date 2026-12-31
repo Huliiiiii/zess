@@ -15,8 +15,19 @@ pub(super) struct Draft {
 }
 
 impl Draft {
-    pub(super) fn snapshot(&self) -> WorkspaceDraft {
+    const fn new(target: WorkspaceDraftTarget, text: TextBuffer) -> Self {
+        Self {
+            target,
+            text,
+            origin_y: 0,
+            positions: Vec::new(),
+            dragging: false,
+        }
+    }
+
+    pub(super) fn snapshot(&self, layer_id: u64) -> WorkspaceDraft {
         WorkspaceDraft {
+            layer_id,
             target: self.target.clone(),
             text: self.text.text(),
             position: self.text.view(VIEW).workspace_state(),
@@ -34,39 +45,45 @@ impl Workbench {
     }
 
     pub(super) fn open_draft(&mut self, target: WorkspaceDraftTarget, value: &str) -> Result<()> {
-        ensure!(self.draft.is_none(), "view already has a layer");
+        ensure!(
+            !self.stack.has_editor(),
+            "Return to the existing draft before opening another."
+        );
         let mut text = self.documents.draft(value);
         text.execute(VIEW, TextCommand::Insert)?;
         self.pages.focus_changed();
-        self.editor.reset_input();
-        self.draft = Some(Draft {
-            target,
-            text,
-            origin_y: 0,
-            positions: Vec::new(),
-            dragging: false,
-        });
+        self.push_editor(EditorLayer::Draft(Box::new(Draft::new(target, text))));
         Ok(())
     }
 
-    pub(super) fn restore_draft(&mut self, saved: &WorkspaceDraft) -> Result<()> {
-        self.open_draft(saved.target.clone(), &saved.text)?;
+    pub(super) fn restore_draft(&self, saved: &WorkspaceDraft) -> Result<(u64, Box<Draft>)> {
+        let mut text = self.documents.draft(&saved.text);
         let position = &saved.position;
-        self.draft.as_mut().unwrap().text.restore_view(
+        text.restore_view(
             VIEW,
             &position.ranges,
             position.primary,
             &position.mode,
             position.scroll,
             position.horizontal_scroll,
-        )
+        )?;
+        Ok((
+            saved.layer_id,
+            Box::new(Draft::new(saved.target.clone(), text)),
+        ))
+    }
+
+    pub(super) fn close_draft(&mut self) {
+        if let Some((id, _)) = self.stack.draft() {
+            self.remove_editor(id);
+        }
     }
 
     pub(crate) fn reconcile_detached_drafts(&mut self, saved: Option<&WorkspaceView>) {
         // Detach was sent after the last checkpoint. The editor and review queue
         // may have changed owners independently before this terminal reattached.
-        if saved.is_none_or(|view| view.draft.is_none()) && self.draft.take().is_some() {
-            self.editor.reset_input();
+        if saved.is_none_or(|view| view.draft.is_none()) {
+            self.close_draft();
         }
         if saved.is_none_or(|view| view.review_drafts.is_empty()) {
             self.review.drafts.clear();
@@ -74,7 +91,7 @@ impl Workbench {
     }
 
     pub(super) fn layer_command(&mut self, name: &str, effects: &mut Vec<Effect>) -> Result<bool> {
-        let Some(draft) = &mut self.draft else {
+        let Some(draft) = self.active_draft_mut() else {
             return Ok(false);
         };
         if let Some(command) = TextCommand::parse(name) {
@@ -90,7 +107,7 @@ impl Workbench {
         command: &WriteOrQuit<'_>,
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
-        let Some(draft) = &self.draft else {
+        let Some(draft) = self.active_draft() else {
             return Ok(false);
         };
         let cancel = matches!(command, WriteOrQuit::Quit { force: true });
@@ -112,21 +129,27 @@ impl Workbench {
                         "Draft saved. Use :review-send to publish.".into(),
                     ));
                 }
-                self.draft = None;
-                self.editor.reset_input();
+                self.close_draft();
                 return Ok(true);
             }
         };
-        if let Some(action) = self
-            .pages
-            .submit_input(purpose, None, &draft.text.text(), cancel)
+        let purpose = purpose.clone();
+        let body = draft.text.text();
+        if let Some(action) = self.pages.submit_input(&purpose, None, &body, cancel)
             && let CommandAction::PagePrompt {
                 subscription_id,
                 purpose,
                 ..
             } = &action
         {
-            self.submitted_prompt = Some((*subscription_id, purpose.clone()));
+            self.submitted_prompt = Some(SubmittedPrompt {
+                subscription_id: *subscription_id,
+                purpose: purpose.clone(),
+                owner: PromptOwner::Draft(
+                    self.active_editor_id()
+                        .expect("the submitted draft owns the top layer"),
+                ),
+            });
             effects.push(Effect::Command(action));
         }
         Ok(true)
@@ -134,8 +157,7 @@ impl Workbench {
 
     pub(super) fn layer_pending(&mut self, key: &str, effects: &mut Vec<Effect>) -> Result<bool> {
         let Some(draft) = self
-            .draft
-            .as_mut()
+            .active_draft_mut()
             .filter(|draft| draft.text.has_pending_input(VIEW))
         else {
             return Ok(false);
@@ -146,7 +168,7 @@ impl Workbench {
     }
 
     pub(super) fn layer_input(&mut self, key: &str, effects: &mut Vec<Effect>) -> Result<bool> {
-        let Some(draft) = self.draft.as_mut() else {
+        let Some(draft) = self.active_draft_mut() else {
             return Ok(false);
         };
         if draft.mode() == "insert" {
@@ -157,7 +179,7 @@ impl Workbench {
     }
 
     pub(super) fn layer_paste(&mut self, text: &str, effects: &mut Vec<Effect>) -> Result<bool> {
-        let Some(draft) = self.draft.as_mut() else {
+        let Some(draft) = self.active_draft_mut() else {
             return Ok(false);
         };
         let effect = draft.text.paste_text(VIEW, text)?;
@@ -166,7 +188,7 @@ impl Workbench {
     }
 
     pub(super) fn layer_mouse(&mut self, event: &MouseEvent, scroll_lines: usize) -> bool {
-        let Some(draft) = self.draft.as_mut() else {
+        let Some(draft) = self.active_draft_mut() else {
             return false;
         };
         let line = usize::from(event.row).checked_sub(draft.origin_y);
@@ -200,8 +222,10 @@ impl Workbench {
     }
 
     pub(super) fn render_layer(&mut self, frame: &mut Frame) {
-        let Some(draft) = &mut self.draft else { return };
         let height = usize::from(frame.height.saturating_sub(1));
+        let Some(draft) = self.active_draft_mut() else {
+            return;
+        };
         let rows = if matches!(
             draft.target,
             WorkspaceDraftTarget::Page { inline: false, .. }
@@ -245,20 +269,22 @@ impl Workbench {
         purpose: &str,
         outcome: &zess_protocol::CommandOutcome,
     ) {
-        if !self
+        let Some(submission) = self
             .submitted_prompt
-            .as_ref()
-            .is_some_and(|(sub, origin)| *sub == id && origin == purpose)
-        {
+            .take_if(|pending| pending.subscription_id == id && pending.purpose == purpose)
+        else {
             return;
-        }
-        self.submitted_prompt = None;
+        };
         if let zess_protocol::CommandOutcome::Failed { error } = outcome {
             self.editor.set_prompt_error(error.message.clone());
             return;
         }
-        self.draft = None;
-        self.prompt = None;
-        self.editor.reset_input();
+        match submission.owner {
+            PromptOwner::Draft(layer) => self.remove_editor(layer),
+            PromptOwner::Minibuffer => {
+                self.prompt = None;
+                self.editor.reset_input();
+            }
+        }
     }
 }

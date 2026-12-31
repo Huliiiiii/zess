@@ -38,7 +38,7 @@ impl Workbench {
     pub(crate) fn code_action_target(&self, state: &SessionSnapshot) -> Option<CodeActionQuery> {
         if self.terminal_unfocused
             || self.prompt.is_some()
-            || self.draft.is_some()
+            || self.active_draft().is_some()
             || self.editor.help_focused()
             || (self.editor.prompt_active() && !self.editor.command_prompt_active())
         {
