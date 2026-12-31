@@ -1,4 +1,6 @@
 configure
+  language rust
+    injection-regex "rs|(?i:rust)"
   language wisp
     scope "source.wisp"
     file-types : array "w" "wisp"

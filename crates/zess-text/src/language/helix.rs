@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     ops::Range,
     path::Path,
     sync::{Arc, Mutex, OnceLock},
@@ -8,7 +9,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use helix_core::{
     ChangeSet, Language, Rope, RopeSlice,
     movement::{self, Direction},
-    syntax::{LanguageLoader, Loader, QueryMatchIterEvent, Syntax},
+    syntax::{Highlight, LanguageLoader, Loader, QueryMatchIterEvent, Syntax},
 };
 use zess_platform::{FileSystem, NativeFileSystem, NativePlatform, Platform};
 use zess_plugin::OutlineSymbol;
@@ -23,12 +24,19 @@ fn language_loader(config: toml::Value) -> Result<Loader> {
     Loader::new(config).context("invalid language file types")
 }
 
+#[derive(Default)]
+struct HighlightScopes {
+    names: Arc<Vec<String>>,
+    locals_version: usize,
+}
+
 /// Loads Helix grammars and queries from the host runtime.
 pub struct HelixSyntaxProvider {
     platform: Arc<dyn Platform>,
     filesystem: Arc<dyn FileSystem>,
     loader: Loader,
-    registration: Mutex<()>,
+    locals_registered_at: Box<[OnceLock<Option<usize>>]>,
+    scopes: Mutex<HighlightScopes>,
     configuration_error: Option<anyhow::Error>,
 }
 
@@ -66,8 +74,9 @@ impl HelixSyntaxProvider {
         Self {
             platform,
             filesystem,
+            locals_registered_at: loader.languages().map(|_| OnceLock::new()).collect(),
             loader,
-            registration: Mutex::new(()),
+            scopes: Mutex::default(),
             configuration_error,
         }
     }
@@ -107,21 +116,67 @@ impl HelixSyntaxProvider {
     }
 
     // Appending preserves highlight IDs while other buffers are being rendered.
-    fn register_scopes(&self, language: Language) {
-        let _registration = self.registration.lock().unwrap();
-        let Some(config) = self.loader.get_config(language) else {
-            return;
-        };
-        let mut scopes = self.loader.scopes().as_ref().clone();
-        let previous_len = scopes.len();
-        for (_, name) in config.highlight_query.query.captures() {
-            if !scopes.iter().any(|scope| scope == name) {
-                scopes.push(name.to_owned());
+    fn register_scopes(&self, language: Language) -> Option<usize> {
+        *self.locals_registered_at[language.idx()].get_or_init(|| {
+            let config = self.loader.get_config(language)?;
+            let mut scopes = self.scopes.lock().unwrap();
+            let mut has_locals = false;
+            config.configure(|name| {
+                has_locals |= name.starts_with("local.definition.");
+                let index = scopes
+                    .names
+                    .iter()
+                    .position(|scope| scope == name)
+                    .unwrap_or_else(|| {
+                        Arc::make_mut(&mut scopes.names).push(name.to_owned());
+                        scopes.names.len() - 1
+                    });
+                Some(Highlight::new(u32::try_from(index).unwrap()))
+            });
+            has_locals.then(|| {
+                scopes.locals_version += 1;
+                scopes.locals_version
+            })
+        })
+    }
+
+    fn parse_tree(&self, rope: &Rope, language: Language) -> Result<Syntax> {
+        Syntax::new(rope.slice(..), language, &self.loader)
+            .map_err(|error| anyhow!(error))
+            .with_context(|| format!("parse {} syntax tree", self.config(language).language_id))
+    }
+
+    fn register_injected_scopes(
+        &self,
+        syntax: &mut Syntax,
+        rope: &Rope,
+        locals_version: usize,
+    ) -> Result<()> {
+        let mut reparse = false;
+        let mut visited = HashSet::new();
+        let mut pending = Vec::new();
+        let mut layer = syntax.layer(syntax.root_layer());
+        loop {
+            for injection in layer.injections_at_byte_idx(0) {
+                if visited.insert(injection.layer) {
+                    pending.push(injection.layer);
+                }
             }
+            let Some(next) = pending.pop() else {
+                break;
+            };
+            layer = syntax.layer(next);
+            // Local references are resolved during parsing, before injected languages
+            // can be discovered. Reparse if this layer's locals were configured since
+            // parsing began, even if another thread configured them.
+            reparse |= self
+                .register_scopes(layer.language)
+                .is_some_and(|version| version > locals_version);
         }
-        if scopes.len() != previous_len {
-            self.loader.set_scopes(scopes);
+        if reparse {
+            *syntax = self.parse_tree(rope, syntax.root_language())?;
         }
+        Ok(())
     }
 }
 
@@ -156,10 +211,10 @@ impl SyntaxProvider for HelixSyntaxProvider {
             "document exceeds the maximum size supported by Helix syntax"
         );
         self.initialize_runtime()?;
-        let syntax = Syntax::new(rope.slice(..), language, &self.loader)
-            .map_err(|error| anyhow!(error))
-            .with_context(|| format!("parse {} syntax tree", self.config(language).language_id))?;
         self.register_scopes(language);
+        let locals_version = self.scopes.lock().unwrap().locals_version;
+        let mut syntax = self.parse_tree(rope, language)?;
+        self.register_injected_scopes(&mut syntax, rope, locals_version)?;
         Ok(syntax)
     }
 
@@ -174,10 +229,12 @@ impl SyntaxProvider for HelixSyntaxProvider {
             u32::try_from(new.len_bytes()).is_ok(),
             "document exceeds the maximum size supported by Helix syntax"
         );
+        let locals_version = self.scopes.lock().unwrap().locals_version;
         syntax
             .update(old.slice(..), new.slice(..), changes, &self.loader)
             .map_err(|error| anyhow!(error))
-            .context("update syntax tree")
+            .context("update syntax tree")?;
+        self.register_injected_scopes(syntax, new, locals_version)
     }
 
     fn highlights(
@@ -272,6 +329,6 @@ impl SyntaxProvider for HelixSyntaxProvider {
     }
 
     fn scopes(&self) -> Arc<Vec<String>> {
-        Arc::clone(&self.loader.scopes())
+        Arc::clone(&self.scopes.lock().unwrap().names)
     }
 }
