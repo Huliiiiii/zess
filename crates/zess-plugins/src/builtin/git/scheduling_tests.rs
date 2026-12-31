@@ -76,7 +76,7 @@ fn publishing_git_line_counts_updates_files_and_totals_under_the_same_selection_
     }]));
     snapshot.line_counts = GitLineCountPhase::Pending;
     services.borrow_mut().observe_git_worktree(&snapshot);
-    let pending = git.update(&input).unwrap();
+    let pending = git.update(&input, &mut crate::TestHost).unwrap();
     let display = pending.display.unwrap();
     assert!(display.loading);
     assert!(display.rows[1].cells.is_empty());
@@ -87,7 +87,7 @@ fn publishing_git_line_counts_updates_files_and_totals_under_the_same_selection_
         deletions: 3,
     });
     services.borrow_mut().observe_git_worktree(&snapshot);
-    let counted = git.update(&input).unwrap();
+    let counted = git.update(&input, &mut crate::TestHost).unwrap();
     let counted_display = counted.display.unwrap();
     assert_eq!(counted.item_source_revision, pending.item_source_revision);
     assert!(!counted_display.loading);
@@ -152,7 +152,7 @@ fn changing_filter_syntax_rebuilds_rows_for_the_same_query_text() {
             kind,
             text: ".".into(),
         });
-        let output = git.update(&input).unwrap();
+        let output = git.update(&input, &mut crate::TestHost).unwrap();
         let display = output.display.unwrap();
         assert_eq!(
             display
@@ -206,12 +206,16 @@ fn filtering_the_sidebar_preserves_the_complete_comparison_inventory() {
     let mut input = input();
     input.event = "filter_changed".into();
     input.query = Some(Query::default());
-    let Some(GitWorktreeUpdate::Snapshot(full)) = git.update(&input).unwrap().git_worktree else {
+    let Some(GitWorktreeUpdate::Snapshot(full)) = git
+        .update(&input, &mut crate::TestHost)
+        .unwrap()
+        .git_worktree
+    else {
         panic!("the first status publication should contain the complete inventory");
     };
 
     input.query.as_mut().unwrap().text = "a.txt".into();
-    let filtered = git.update(&input).unwrap();
+    let filtered = git.update(&input, &mut crate::TestHost).unwrap();
     let display = filtered.display.unwrap();
     assert_eq!(display.rows.len(), 1);
     assert_eq!(display.rows[0].id, "file:a.txt");
@@ -261,7 +265,7 @@ fn filesystem_notifications_reuse_the_running_file_list_query() {
     );
     let before = next_handle(&services);
 
-    git.update(&input()).unwrap();
+    git.update(&input(), &mut crate::TestHost).unwrap();
 
     assert_eq!(next_handle(&services), before + 1);
 }
@@ -272,12 +276,12 @@ fn a_failed_file_list_keeps_its_error_visible_across_navigation() {
     let mut input = input();
     input.event = "init".into();
     input.argument = json!({"commit": "not-a-commit"});
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     input.event = "tick".into();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !matches!(git.models[&1].list.result, LoadResult::Failed(_)) {
         assert!(Instant::now() < deadline, "commit query did not finish");
-        git.update(&input).unwrap();
+        git.update(&input, &mut crate::TestHost).unwrap();
         std::thread::yield_now();
     }
     let LoadResult::Failed(error) = &git.models[&1].list.result else {
@@ -287,7 +291,7 @@ fn a_failed_file_list_keeps_its_error_visible_across_navigation() {
     assert!(error.starts_with("git.commit-files:"));
     for event in ["select", "tick", "render"] {
         input.event = event.into();
-        let output = git.update(&input).unwrap();
+        let output = git.update(&input, &mut crate::TestHost).unwrap();
         let display = output.display.unwrap();
         assert!(display.header.ends_with(&error));
         assert_eq!(display.status["error"], error);

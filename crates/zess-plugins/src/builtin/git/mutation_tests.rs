@@ -60,7 +60,7 @@ fn ready_files(git: &mut GitCommitFiles, input: &mut PluginInput) -> PluginOutpu
     input.event = "tick".into();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let output = git.update(input).unwrap();
+        let output = git.update(input, &mut crate::TestHost).unwrap();
         if git.views.active[&(1, 1)].load.is_none() {
             return output;
         }
@@ -73,7 +73,7 @@ fn ready(git: &mut GitSidebar, input: &mut PluginInput) -> PluginOutput {
     input.event = "tick".into();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let output = git.update(input).unwrap();
+        let output = git.update(input, &mut crate::TestHost).unwrap();
         if matches!(git.models[&1].mutation, MutationState::Idle { .. })
             && git.views.active[&(1, 1)].load.is_none()
         {
@@ -86,7 +86,7 @@ fn ready(git: &mut GitSidebar, input: &mut PluginInput) -> PluginOutput {
 fn initialize(git: &mut GitSidebar) -> PluginInput {
     let mut input = input();
     input.event = "init".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready(git, &mut input);
     input
 }
@@ -103,13 +103,13 @@ fn staging_in_the_sidebar_preserves_selection_and_refreshes_only_the_changed_com
     input.selection.selected.push("file:second.txt".into());
     input.event = "stage".into();
     let fs_revision = git.services.borrow().fs_revision();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
 
     let mut refreshes = Vec::new();
     input.event = "tick".into();
     let deadline = Instant::now() + Duration::from_secs(10);
     let final_output = loop {
-        let output = git.update(&input).unwrap();
+        let output = git.update(&input, &mut crate::TestHost).unwrap();
         if let Some(GitWorktreeUpdate::Delta(delta)) = &output.git_worktree {
             refreshes.extend(delta.changed_comparisons.iter().cloned());
             assert!(
@@ -189,7 +189,7 @@ fn sidebar_entries_with_non_utf8_paths_keep_other_files_actionable() {
     assert!(display.rows[0].text.contains("good-source"));
     input.selection = browser::single(Some("file:note-\u{fffd}".into()));
     input.event = "stage".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready(&mut git, &mut input);
     assert_eq!(workspace.git(&["show", ":note-\u{fffd}"]), "unicode\n");
     assert_eq!(
@@ -230,7 +230,7 @@ fn commit_files_with_non_utf8_paths_keep_other_files_and_counts() {
     input.event = "init".into();
     let oid = workspace.git(&["rev-parse", "HEAD"]);
     input.argument = json!({"commit": oid.trim()});
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     let display = ready_files(&mut git, &mut input).display.unwrap();
     assert!(
         display
@@ -264,7 +264,7 @@ fn a_sidebar_range_crossing_a_directory_only_stages_the_selected_files() {
         selected: vec!["file:a/x".into(), "directory:b".into(), "file:b/y".into()],
     };
     input.event = "stage".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready(&mut git, &mut input);
     assert_eq!(
         workspace.git(&["diff", "--cached", "--name-only"]),
@@ -286,10 +286,10 @@ fn staging_a_directory_includes_changes_hidden_by_the_filter() {
         text: "visible".into(),
         ..zess_filter::Query::default()
     });
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     input.selection = browser::single(Some("directory:dir".into()));
     input.event = "stage".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready(&mut git, &mut input);
     assert_eq!(
         workspace.git(&["diff", "--cached", "--name-only"]),
@@ -318,7 +318,7 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
     let mut input = initialize(&mut git);
     input.selection = browser::single(Some("file:file".into()));
     input.event = "discard".into();
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     let (purpose, token) = output
         .requests
         .iter()
@@ -341,7 +341,7 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
     );
     input.event = "layer_result".into();
     input.argument = json!({"purpose":purpose, "confirmation":token, "text":"", "cancelled":true});
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     assert!(matches!(
         git.models[&1].mutation,
         MutationState::Idle { .. }
@@ -351,7 +351,7 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
         "worktree\n"
     );
     input.event = "discard".into();
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     let new_token = output
         .requests
         .iter()
@@ -362,7 +362,7 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
         .unwrap();
     input.event = "layer_result".into();
     input.argument = json!({"purpose":purpose, "confirmation":token, "text":"", "cancelled":false});
-    let Err(error) = git.update(&input) else {
+    let Err(error) = git.update(&input, &mut crate::TestHost) else {
         panic!("the cancelled confirmation must not apply to a new discard");
     };
     assert!(error.to_string().contains("confirmation expired"));
@@ -375,7 +375,7 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
     input.selection = browser::single(Some("file:other".into()));
     input.argument =
         json!({"purpose":purpose, "confirmation":new_token, "text":"", "cancelled":false});
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready(&mut git, &mut input);
     assert_eq!(
         fs::read_to_string(workspace.0.join("file")).unwrap(),
@@ -397,7 +397,7 @@ fn discard_warns_before_deleting_an_untracked_file() {
     let mut input = initialize(&mut git);
     input.selection = browser::single(Some("file:dir/nested/new".into()));
     input.event = "discard".into();
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     let HostRequest::MiniBuffer {
         purpose,
         confirmation,
@@ -415,7 +415,7 @@ fn discard_warns_before_deleting_an_untracked_file() {
     input.event = "layer_result".into();
     input.argument =
         json!({"purpose":purpose, "confirmation":confirmation, "text":"", "cancelled":false});
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     let output = ready(&mut git, &mut input);
     assert!(!workspace.0.join("dir/nested/new").exists());
     assert!(output.display.unwrap().rows.is_empty());
@@ -429,7 +429,7 @@ fn discard_warns_before_deleting_an_untracked_file() {
 fn stage_without_delivering_completion(git: &mut GitSidebar, input: &mut PluginInput) {
     input.selection = browser::single(Some("file:file".into()));
     input.event = "stage".into();
-    git.update(input).unwrap();
+    git.update(input, &mut crate::TestHost).unwrap();
     let MutationState::Writing { mutation, .. } = &mut git.models.get_mut(&1).unwrap().mutation
     else {
         panic!("the mutation did not start");
@@ -454,7 +454,7 @@ fn ignoring_a_sidebar_directory_writes_a_directory_rule_to_gitignore() {
     let mut input = initialize(&mut git);
     input.selection = browser::single(Some("directory:build".into()));
     input.event = "ignore".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready(&mut git, &mut input);
 
     assert_eq!(
@@ -483,7 +483,7 @@ fn ignoring_after_staging_waits_for_the_status_refresh() {
     stage_without_delivering_completion(&mut git, &mut input);
     input.selection = browser::single(Some("file:local".into()));
     input.event = "exclude".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready(&mut git, &mut input);
     assert_eq!(fs::read(exclude).unwrap(), expected);
     assert_eq!(workspace.git(&["check-ignore", "local"]), "local\n");
@@ -501,7 +501,7 @@ fn unstaging_after_staging_completes_uses_the_refreshed_index_status() {
     let mut input = initialize(&mut git);
     stage_without_delivering_completion(&mut git, &mut input);
     input.event = "unstage".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready(&mut git, &mut input);
     assert_eq!(workspace.git(&["show", ":file"]), "head\n");
     assert_eq!(
@@ -526,15 +526,15 @@ fn an_older_commit_query_cannot_replace_the_newer_shared_result() {
     let mut input = input();
     input.event = "init".into();
     input.argument = json!({"commit": first});
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     input.view_id = 2;
     input.argument = json!({"commit": second});
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     input.event = "tick".into();
     input.argument = serde_json::Value::Null;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let output = git.update(&input).unwrap();
+        let output = git.update(&input, &mut crate::TestHost).unwrap();
         if git.views.active[&(1, input.view_id)].load.is_none() {
             assert_eq!(
                 output
@@ -553,7 +553,7 @@ fn an_older_commit_query_cannot_replace_the_newer_shared_result() {
     }
     input.view_id = 1;
     loop {
-        let output = git.update(&input).unwrap();
+        let output = git.update(&input, &mut crate::TestHost).unwrap();
         if git.views.active[&(1, input.view_id)].load.is_none() {
             assert_eq!(
                 output
@@ -580,7 +580,7 @@ fn leaving_after_confirming_discard_preserves_the_started_write() {
     let mut input = initialize(&mut git);
     input.selection = browser::single(Some("file:file".into()));
     input.event = "discard".into();
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     let (purpose, token) = output
         .requests
         .iter()
@@ -596,9 +596,9 @@ fn leaving_after_confirming_discard_preserves_the_started_write() {
     input.event = "layer_result".into();
     input.argument =
         json!({"purpose": purpose, "confirmation": token, "text": "", "cancelled": false});
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     input.event = "view_leaving".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     input.event = "tick".into();
     ready(&mut git, &mut input);
     assert!(!workspace.0.join("file").exists());
@@ -617,14 +617,14 @@ fn concurrent_views_can_finish_their_initial_status_load() {
     input.event = "init".into();
     for view in [1, 2] {
         input.view_id = view;
-        git.update(&input).unwrap();
+        git.update(&input, &mut crate::TestHost).unwrap();
     }
     input.event = "tick".into();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         for view in [1, 2] {
             input.view_id = view;
-            git.update(&input).unwrap();
+            git.update(&input, &mut crate::TestHost).unwrap();
         }
         if git.views.active.values().all(|view| view.load.is_none()) {
             break;
@@ -637,7 +637,7 @@ fn concurrent_views_can_finish_their_initial_status_load() {
     }
     for view in [1, 2] {
         input.view_id = view;
-        let output = git.update(&input).unwrap();
+        let output = git.update(&input, &mut crate::TestHost).unwrap();
         assert_eq!(
             output
                 .display
@@ -660,7 +660,7 @@ fn leaving_cancels_an_unconfirmed_discard() {
     input.selection = browser::single(Some("file:file".into()));
     input.event = "discard".into();
     input.context.operation_id = Some("discard-operation".into());
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["discard-operation"]);
     assert!(output.completed_operations.is_empty());
     input.context.operation_id = None;
@@ -673,7 +673,7 @@ fn leaving_cancels_an_unconfirmed_discard() {
         })
         .unwrap();
     input.event = "view_leaving".into();
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     assert!(output.completed_operations.is_empty());
     let mut outputs = git.poll_operations();
     assert_eq!(outputs.len(), 1);
@@ -690,7 +690,7 @@ fn leaving_cancels_an_unconfirmed_discard() {
     ));
     input.event = "layer_result".into();
     input.argument = json!({"purpose": purpose, "confirmation": "discard-operation", "text": "", "cancelled": false});
-    let Err(error) = git.update(&input) else {
+    let Err(error) = git.update(&input, &mut crate::TestHost) else {
         panic!("expected an expired confirmation");
     };
     assert!(error.to_string().contains("confirmation expired"));
@@ -826,12 +826,12 @@ fn staging_a_directory_waiting_for_status_stages_only_the_files_in_the_original_
     let mut input = initialize(&mut git);
     let gate = QueryWorkerGate::occupy(&git.services);
     input.event = "refresh".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
 
     input.event = "stage".into();
     input.selection = browser::single(Some("directory:dir".into()));
     input.context.operation_id = Some("stage-directory".into());
-    let queued = git.update(&input).unwrap();
+    let queued = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(queued.pending_operations, ["stage-directory"]);
     assert!(queued.completed_operations.is_empty());
 
@@ -867,17 +867,21 @@ fn staging_a_directory_from_an_outdated_page_does_not_stage_its_new_members() {
     fs::write(workspace.0.join("dir/selected"), "file").unwrap();
     let mut git = workspace.plugin();
     let mut input = initialize(&mut git);
-    let revision = git.update(&input).unwrap().item_source_revision.unwrap();
+    let revision = git
+        .update(&input, &mut crate::TestHost)
+        .unwrap()
+        .item_source_revision
+        .unwrap();
 
     input.event = "refresh".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     assert_ne!(
         ready(&mut git, &mut input).item_source_revision,
         Some(revision)
     );
     fs::write(workspace.0.join("dir/new"), "new member").unwrap();
     input.event = "refresh".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     assert_ne!(
         ready(&mut git, &mut input).item_source_revision,
         Some(revision)
@@ -887,7 +891,7 @@ fn staging_a_directory_from_an_outdated_page_does_not_stage_its_new_members() {
     input.selection = browser::single(Some("directory:dir".into()));
     input.item_selection_source = zess_plugin::ItemSelectionSource::PageCommand(Some(revision));
     input.context.operation_id = Some("old-directory".into());
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     assert!(output.pending_operations.is_empty());
     assert!(matches!(
         output.completed_operations.as_slice(),
@@ -911,12 +915,12 @@ fn unstaging_a_rename_waiting_for_status_leaves_a_replacement_rename_staged() {
     let mut input = initialize(&mut git);
     let gate = QueryWorkerGate::occupy(&git.services);
     input.event = "refresh".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
 
     input.event = "unstage".into();
     input.selection = browser::single(Some("file:destination".into()));
     input.context.operation_id = Some("unstage-original-rename".into());
-    let queued = git.update(&input).unwrap();
+    let queued = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(queued.pending_operations, ["unstage-original-rename"]);
     assert!(queued.completed_operations.is_empty());
 
@@ -956,23 +960,23 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
     let mut input = initialize(&mut git);
     input.view_id = 2;
     input.event = "render".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
 
     let query_gate = QueryWorkerGate::occupy(&git.services);
     input.view_id = 1;
     input.selection = browser::single(Some("file:a".into()));
     input.event = "refresh".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     input.event = "stage".into();
     input.context.operation_id = Some("waiting-stage".into());
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["waiting-stage"]);
     assert!(output.completed_operations.is_empty());
     input.view_id = 2;
     input.selection = browser::single(Some("file:b".into()));
     input.event = "stage".into();
     input.context.operation_id = Some("failing-stage".into());
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["failing-stage"]);
     assert!(output.completed_operations.is_empty());
     input.context.operation_id = None;
@@ -983,7 +987,7 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
     input.event = "tick".into();
     let deadline = Instant::now() + Duration::from_secs(10);
     while git.views.active[&(1, 1)].load.is_some() {
-        git.update(&input).unwrap();
+        git.update(&input, &mut crate::TestHost).unwrap();
         assert!(
             Instant::now() < deadline,
             "the waiting status did not finish"
@@ -999,7 +1003,7 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
     let mut errors = Vec::new();
     let mut completions = Vec::new();
     loop {
-        let update = git.update(&input).unwrap();
+        let update = git.update(&input, &mut crate::TestHost).unwrap();
         for output in std::iter::once(update).chain(git.poll_operations()) {
             completions.extend(output.completed_operations);
             errors.extend(
@@ -1058,7 +1062,7 @@ fn another_view_uses_the_confirmed_worktree_before_unstaging() {
     let mut input = initialize(&mut git);
     input.view_id = 2;
     input.event = "refresh".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let load = git
@@ -1085,7 +1089,7 @@ fn another_view_uses_the_confirmed_worktree_before_unstaging() {
         // entries arrive and before publishing the complete result. If a worker
         // finishes between these polls, start another request to reach that pause.
         if load.task.poll().unwrap().is_some() {
-            git.update(&input).unwrap();
+            git.update(&input, &mut crate::TestHost).unwrap();
         }
         assert!(
             Instant::now() < deadline,
@@ -1097,12 +1101,12 @@ fn another_view_uses_the_confirmed_worktree_before_unstaging() {
     stage_without_delivering_completion(&mut git, &mut input);
     assert_eq!(workspace.git(&["show", ":file"]), "worktree\n");
     input.event = "view_leaving".into();
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
 
     // The other View still owns a status response from before the write.
     input.view_id = 2;
     input.event = "tick".into();
-    let publication = git.update(&input).unwrap();
+    let publication = git.update(&input, &mut crate::TestHost).unwrap();
     let Some(GitWorktreeUpdate::Delta(delta)) = publication.git_worktree else {
         panic!("the staged file should publish an incremental status update");
     };
@@ -1118,7 +1122,7 @@ fn another_view_uses_the_confirmed_worktree_before_unstaging() {
     input.item_selection_source =
         zess_plugin::ItemSelectionSource::PageCommand(publication.item_source_revision);
     input.event = "unstage".into();
-    let mut output = git.update(&input).unwrap();
+    let mut output = git.update(&input, &mut crate::TestHost).unwrap();
     input.event = "tick".into();
     loop {
         assert!(
@@ -1141,7 +1145,7 @@ fn another_view_uses_the_confirmed_worktree_before_unstaging() {
             "the second View did not finish unstaging"
         );
         std::thread::yield_now();
-        output = git.update(&input).unwrap();
+        output = git.update(&input, &mut crate::TestHost).unwrap();
     }
     assert_eq!(workspace.git(&["show", ":file"]), "head\n");
     assert_eq!(
@@ -1170,13 +1174,17 @@ fn a_started_write_reports_its_actual_failure_after_its_buffer_is_removed() {
     input.event = "stage".into();
     input.selection = browser::single(Some("file:b".into()));
     input.context.operation_id = Some("blocked-stage".into());
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["blocked-stage"]);
     assert!(output.completed_operations.is_empty());
     gate.wait_until_entered();
     input.event = "render".into();
     assert_eq!(
-        git.update(&input).unwrap().display.unwrap().status["git"]["write_command"],
+        git.update(&input, &mut crate::TestHost)
+            .unwrap()
+            .display
+            .unwrap()
+            .status["git"]["write_command"],
         "git … add -A --pathspec-from-file=- --pathspec-file-nul"
     );
     assert!(git.poll_operations().is_empty());
@@ -1280,13 +1288,13 @@ fn leaving_cancels_a_historical_file_waiting_for_its_contents() {
     let mut input = input();
     input.event = "init".into();
     input.argument = json!({ "commit": commit });
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready_files(&mut git, &mut input);
     let _gate = QueryWorkerGate::occupy(&git.services);
     input.selection = browser::single(Some("file:a".into()));
     input.event = "edit".into();
     input.context.operation_id = Some("historical-file".into());
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["historical-file"]);
     assert!(output.completed_operations.is_empty());
     assert!(
@@ -1297,7 +1305,7 @@ fn leaving_cancels_a_historical_file_waiting_for_its_contents() {
     );
     input.event = "view_leaving".into();
     input.context.operation_id = None;
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     assert!(output.completed_operations.is_empty());
     let mut outputs = git.poll_operations();
     assert_eq!(outputs.len(), 1);
@@ -1326,12 +1334,12 @@ fn opening_a_historical_file_reports_completion_with_the_loaded_snapshot() {
     let mut input = input();
     input.event = "init".into();
     input.argument = json!({ "commit": commit });
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready_files(&mut git, &mut input);
     input.selection = browser::single(Some("file:a".into()));
     input.event = "edit".into();
     input.context.operation_id = Some("historical-file".into());
-    let mut output = git.update(&input).unwrap();
+    let mut output = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["historical-file"]);
     input.event = "tick".into();
     input.context.operation_id = None;
@@ -1342,7 +1350,7 @@ fn opening_a_historical_file_reports_completion_with_the_loaded_snapshot() {
             "snapshot completion did not arrive"
         );
         std::thread::yield_now();
-        output = git.update(&input).unwrap();
+        output = git.update(&input, &mut crate::TestHost).unwrap();
     }
     assert_eq!(output.completed_operations.len(), 1);
     assert_eq!(
@@ -1368,7 +1376,7 @@ fn pending_writes_and_yanks_keep_their_own_results() {
     fs::write(workspace.0.join("file"), "worktree\n").unwrap();
     input.context.operation_id = Some("yank-operation".into());
     input.event = "yank-content".into();
-    let queued = git.update(&input).unwrap();
+    let queued = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(queued.pending_operations, ["yank-operation"]);
 
     let mut completions = queued.completed_operations;
@@ -1412,7 +1420,7 @@ fn sidebar_file_commands_open_the_selected_worktree_source() {
         ("edit-layer", SnapshotPresentation::Fullscreen),
     ] {
         input.event = event.into();
-        let output = git.update(&input).unwrap();
+        let output = git.update(&input, &mut crate::TestHost).unwrap();
         assert!(output.requests.iter().any(|request| matches!(
             request,
             HostRequest::OpenWorktreeSource { path, line: 0, presentation }
@@ -1433,16 +1441,16 @@ fn replacing_a_snapshot_keeps_the_cancelled_operation_separate_from_the_new_open
     let mut input = input();
     input.event = "init".into();
     input.argument = json!({ "commit": commit });
-    git.update(&input).unwrap();
+    git.update(&input, &mut crate::TestHost).unwrap();
     ready_files(&mut git, &mut input);
     let gate = QueryWorkerGate::occupy(&git.services);
     input.selection = browser::single(Some("file:a".into()));
     input.event = "edit".into();
     input.context.operation_id = Some("old-snapshot".into());
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["old-snapshot"]);
     input.context.operation_id = Some("new-snapshot".into());
-    let output = git.update(&input).unwrap();
+    let output = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["new-snapshot"]);
     assert!(output.completed_operations.is_empty());
     let outputs = git.poll_operations();
@@ -1462,7 +1470,7 @@ fn replacing_a_snapshot_keeps_the_cancelled_operation_separate_from_the_new_open
     input.context.operation_id = None;
     let deadline = Instant::now() + Duration::from_secs(10);
     let output = loop {
-        let output = git.update(&input).unwrap();
+        let output = git.update(&input, &mut crate::TestHost).unwrap();
         if !output.completed_operations.is_empty() {
             break output;
         }

@@ -13,6 +13,14 @@ use zess_plugin::{BindingCommand, ItemSelection, OUTLINE};
 mod configuration;
 mod status_layout;
 
+struct ScriptHost;
+
+impl PluginHost for ScriptHost {
+    fn save_workspace_document(&mut self, _: &str) -> Result<()> {
+        panic!("script updates should only issue host requests")
+    }
+}
+
 fn input(view_id: ViewId, event: &str) -> PluginInput {
     PluginInput {
         buffer_id: 1,
@@ -459,7 +467,9 @@ register-buffer "dynamic"
     let mut input = input(1, "refresh");
     input.argument = value.clone();
     input.options = value.clone();
-    let output = runtime.dispatch("dynamic", &input).unwrap();
+    let output = runtime
+        .dispatch("dynamic", &input, &mut ScriptHost)
+        .unwrap();
     assert_eq!(output.display.unwrap().status, value);
     assert!(matches!(
         output.watches.unwrap().as_slice(),
@@ -483,7 +493,9 @@ register-buffer "dynamic"
             argument: value.clone(),
         },
     ]));
-    let notification = runtime.dispatch("dynamic", &input).unwrap();
+    let notification = runtime
+        .dispatch("dynamic", &input, &mut ScriptHost)
+        .unwrap();
     assert_eq!(
         notification.display.unwrap().status,
         serde_json::json!({"queries": [{"operation": "echo", "argument": value}]}),
@@ -511,7 +523,9 @@ register-buffer "dynamic"
     ] {
         input.event = event.into();
         input.resource_argument = Some(argument);
-        let output = runtime.dispatch("dynamic", &input).unwrap();
+        let output = runtime
+            .dispatch("dynamic", &input, &mut ScriptHost)
+            .unwrap();
         assert_eq!(output.display.unwrap().status, expected);
     }
 }
@@ -624,14 +638,16 @@ register-buffer "deferred-yank"
         launch.register = register;
         assert!(
             runtime
-                .dispatch("deferred-yank", &launch)
+                .dispatch("deferred-yank", &launch, &mut ScriptHost)
                 .unwrap()
                 .requests
                 .is_empty()
         );
         let mut tick = input(1, "tick");
         tick.register = Some('z');
-        let output = runtime.dispatch("deferred-yank", &tick).unwrap();
+        let output = runtime
+            .dispatch("deferred-yank", &tick, &mut ScriptHost)
+            .unwrap();
         assert!(matches!(
             output.requests.as_slice(),
             [HostRequest::Yank { values, register: Some(destination) }]
@@ -828,12 +844,18 @@ register-buffer "counter"
 "#,
         ))
         .unwrap();
-    let output = runtime.dispatch("counter", &input(10, "init")).unwrap();
+    let output = runtime
+        .dispatch("counter", &input(10, "init"), &mut ScriptHost)
+        .unwrap();
     assert_eq!(output.display.unwrap().rows[0].text, "(1 1)");
     runtime.engine.run("(#%gc-collect)").unwrap();
-    let output = runtime.dispatch("counter", &input(20, "init")).unwrap();
+    let output = runtime
+        .dispatch("counter", &input(20, "init"), &mut ScriptHost)
+        .unwrap();
     assert_eq!(output.display.unwrap().rows[0].text, "(2 1)");
-    let output = runtime.dispatch("counter", &input(10, "render")).unwrap();
+    let output = runtime
+        .dispatch("counter", &input(10, "render"), &mut ScriptHost)
+        .unwrap();
     assert_eq!(output.display.unwrap().rows[0].text, "(3 2)");
 }
 
@@ -887,15 +909,19 @@ register-buffer "counter"
 "#,
         ))
         .unwrap();
-    runtime.dispatch("counter", &input(10, "init")).unwrap();
-    let Err(error) = runtime.dispatch("counter", &input(10, "invalid")) else {
+    runtime
+        .dispatch("counter", &input(10, "init"), &mut ScriptHost)
+        .unwrap();
+    let Err(error) = runtime.dispatch("counter", &input(10, "invalid"), &mut ScriptHost) else {
         panic!("counter should reject invalid script output");
     };
     assert_eq!(
         error.downcast_ref::<SteelErr>().unwrap().kind(),
         ErrorKind::ConversionError
     );
-    let output = runtime.dispatch("counter", &input(10, "render")).unwrap();
+    let output = runtime
+        .dispatch("counter", &input(10, "render"), &mut ScriptHost)
+        .unwrap();
     assert_eq!(output.display.unwrap().rows[0].text, "2");
 }
 
@@ -1177,7 +1203,7 @@ register-buffer "counter"
     };
     assert_eq!(
         runtime
-            .dispatch("counter", &first)
+            .dispatch("counter", &first, &mut ScriptHost)
             .unwrap()
             .display
             .unwrap()
@@ -1187,7 +1213,7 @@ register-buffer "counter"
     );
     assert_eq!(
         runtime
-            .dispatch("counter", &second)
+            .dispatch("counter", &second, &mut ScriptHost)
             .unwrap()
             .display
             .unwrap()
@@ -1198,7 +1224,7 @@ register-buffer "counter"
     runtime.remove_buffer_view(1, 10);
     assert_eq!(
         runtime
-            .dispatch("counter", &first)
+            .dispatch("counter", &first, &mut ScriptHost)
             .unwrap()
             .display
             .unwrap()
@@ -1208,7 +1234,7 @@ register-buffer "counter"
     );
     assert_eq!(
         runtime
-            .dispatch("counter", &second)
+            .dispatch("counter", &second, &mut ScriptHost)
             .unwrap()
             .display
             .unwrap()

@@ -155,7 +155,7 @@ impl BufferPlugin for GitHistory {
         self.views.remove_matching(|buffer, _| buffer == id);
     }
 
-    fn update(&mut self, input: &PluginInput) -> Result<PluginOutput> {
+    fn update(&mut self, input: &PluginInput, _host: &mut dyn PluginHost) -> Result<PluginOutput> {
         let event = Event::parse(&input.event);
         let (view, completions) = self.views.enter(event, input);
         let options = view.options.resolve(&input.options, GitOptions::parse)?;

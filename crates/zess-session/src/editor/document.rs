@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use zess_error::ErrorReport;
-use zess_plugin::BufferId;
+use zess_plugin::{BufferId, PluginHost};
 use zess_protocol::SessionStatus;
 use zess_protocol::document::{
     DocumentChange, DocumentHistoryAction, DocumentOrigin, DocumentSnapshot,
@@ -11,6 +11,15 @@ use zess_protocol::resource::DocumentStage;
 use zess_text::TextBuffer;
 
 use super::{Buffer, Session};
+
+impl PluginHost for Session {
+    fn save_workspace_document(&mut self, path: &str) -> Result<()> {
+        if let Some(buffer) = self.workspace_document_at(&self.workspace.join(path)) {
+            self.save_stage_document(buffer)?;
+        }
+        Ok(())
+    }
+}
 
 impl Session {
     pub(crate) fn document(&self, buffer: BufferId) -> Option<&TextBuffer> {
@@ -162,6 +171,25 @@ impl Session {
             request.index,
             request.lines,
         )
+    }
+
+    pub(crate) fn save_stage_document(&mut self, buffer: BufferId) -> Result<u64> {
+        let Some(Buffer::Text(text)) = self.buffers.get(&buffer) else {
+            bail!("staging requires an editable text buffer");
+        };
+        ensure!(
+            text.has_saved_file_snapshot()
+                && text
+                    .path()
+                    .is_some_and(|path| path.starts_with(&self.workspace)),
+            "staging requires an existing workspace file"
+        );
+        let version = text.document_version();
+        if text.modified() {
+            self.save_document(buffer, version, None)
+        } else {
+            Ok(version)
+        }
     }
 
     pub(super) fn set_document_language(&mut self, buffer: BufferId, argument: &str) -> Result<()> {

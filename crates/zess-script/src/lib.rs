@@ -18,7 +18,7 @@ use steel::{
 use zess_platform::{FileSystem, NativeFileSystem};
 use zess_plugin::{
     BufferBackend, BufferPluginHandle, CliHandler, CommandCatalog, CommandImplementation,
-    KeySequence, Keymap, PluginRegistrar, Registry,
+    KeySequence, Keymap, PluginHost, PluginRegistrar, Registry,
 };
 use zess_plugin::{
     BufferId, EditorOptions, HostRequest, PageDataSource, PluginInput, PluginOutput, ViewId,
@@ -292,18 +292,24 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    pub fn dispatch(&mut self, kind: &str, input: &PluginInput) -> Result<PluginOutput> {
+    pub fn dispatch(
+        &mut self,
+        kind: &str,
+        input: &PluginInput,
+        host: &mut dyn PluginHost,
+    ) -> Result<PluginOutput> {
         let kind = self
             .identities()
             .buffer_kind(kind)
             .ok_or_else(|| anyhow!("unknown buffer kind: {kind}"))?;
-        self.dispatch_by_id(kind, input)
+        self.dispatch_by_id(kind, input, host)
     }
 
     pub fn dispatch_by_id(
         &mut self,
         kind: BufferKindId,
         input: &PluginInput,
+        host: &mut dyn PluginHost,
     ) -> Result<PluginOutput> {
         let backend = self
             .registry
@@ -319,7 +325,7 @@ impl ScriptRuntime {
             })?;
         let handler = match backend {
             BufferBackend::External(handler) | BufferBackend::Outline(handler) => handler,
-            BufferBackend::Native(backend) => return backend.borrow_mut().update(input),
+            BufferBackend::Native(backend) => return backend.borrow_mut().update(input, host),
         };
         let mode = self.identities().mode_name(input.mode).to_string();
         let state = self

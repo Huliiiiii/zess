@@ -9,7 +9,7 @@ use zess_git::{
 };
 use zess_plugin::{
     HostRequest, ItemSelection, ItemSelectionSource, OperationCompletion, OperationResult,
-    PluginInput, PluginOutput,
+    PluginHost, PluginInput, PluginOutput,
 };
 
 use super::{

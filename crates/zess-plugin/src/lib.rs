@@ -111,6 +111,13 @@ use std::{cell::RefCell, rc::Rc};
 
 use anyhow::Result;
 
+/// Session operations whose result a native plugin needs during an update.
+pub trait PluginHost {
+    /// Saves the modified document at a workspace-relative path if it is open.
+    /// An open document must have an existing file in the workspace.
+    fn save_workspace_document(&mut self, path: &str) -> Result<()>;
+}
+
 /// A buffer backend owns its model and view-local plugin state. The host owns
 /// selection, layout and rendering, for both native and scripted backends.
 pub trait BufferPlugin {
@@ -127,7 +134,7 @@ pub trait BufferPlugin {
         Ok(())
     }
 
-    fn update(&mut self, input: &PluginInput) -> Result<PluginOutput>;
+    fn update(&mut self, input: &PluginInput, host: &mut dyn PluginHost) -> Result<PluginOutput>;
 
     fn poll_operations(&mut self) -> Vec<PluginOutput> {
         Vec::new()

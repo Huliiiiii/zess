@@ -133,7 +133,7 @@ fn the_sidebar_reveals_selected_files_in_collapsed_directories() {
     let mut input = super::scheduling_tests::input();
     input.event = "render".into();
     input.selection = browser::single(Some("file:src/z.txt".into()));
-    let tree = git.update(&input).unwrap();
+    let tree = git.update(&input, &mut crate::TestHost).unwrap();
     let Some(GitWorktreeUpdate::Snapshot(worktree)) = tree.git_worktree else {
         panic!("the first status publication should contain the complete inventory");
     };
@@ -160,16 +160,20 @@ fn the_sidebar_reveals_selected_files_in_collapsed_directories() {
     );
 
     input.event = "left".into();
-    input.selection = git.update(&input).unwrap().selection.unwrap();
+    input.selection = git
+        .update(&input, &mut crate::TestHost)
+        .unwrap()
+        .selection
+        .unwrap();
     assert_eq!(input.selection.primary.as_deref(), Some("directory:src"));
-    let collapsed = git.update(&input).unwrap();
+    let collapsed = git.update(&input, &mut crate::TestHost).unwrap();
     assert!(collapsed.git_worktree.is_none());
     let collapsed = collapsed.display.unwrap();
     assert_eq!(collapsed.rows[0].text, "▸ src");
     assert_eq!(collapsed.rows.len(), 2);
     input.event = "select".into();
     input.selection = browser::single(Some("file:src/nested/a.txt".into()));
-    let revealed = git.update(&input).unwrap();
+    let revealed = git.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(revealed.selection.unwrap().primary, input.selection.primary);
     assert!(
         revealed

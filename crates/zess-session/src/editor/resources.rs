@@ -983,7 +983,7 @@ impl Session {
             context: PluginContext::default(),
         };
         input.context = self.plugin_context(page.text_source, &fields);
-        let mut output = self.scripts.as_mut().unwrap().dispatch(kind, &input)?;
+        let mut output = self.dispatch_plugin(kind, &input)?;
         let changed_buffer = (output.changed && event != "render").then_some(input.buffer_id);
         let command_error = output.command_error.take();
         let replaceable = background_projection

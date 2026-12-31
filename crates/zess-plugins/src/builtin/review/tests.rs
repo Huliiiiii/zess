@@ -147,7 +147,10 @@ fn opening_an_older_projection_leaves_newer_replies_unread() {
         register: None,
         context: PluginContext::default(),
     };
-    let first = review.borrow_mut().update(&input).unwrap();
+    let first = review
+        .borrow_mut()
+        .update(&input, &mut crate::TestHost)
+        .unwrap();
     call(
         &["reply".into(), "C2".into()],
         Some(r#"{"body":"New reply","model":"beta","role":"writer"}"#),
@@ -155,7 +158,10 @@ fn opening_an_older_projection_leaves_newer_replies_unread() {
     .unwrap();
     input.event = "open".into();
     input.item_selection_source = ItemSelectionSource::PageCommand(first.item_source_revision);
-    let latest = review.borrow_mut().update(&input).unwrap();
+    let latest = review
+        .borrow_mut()
+        .update(&input, &mut crate::TestHost)
+        .unwrap();
     assert_eq!(review.borrow().unread_count(), 2);
     assert_eq!(latest.selection.unwrap().primary.as_deref(), Some("C2"));
     let [
@@ -184,7 +190,10 @@ fn opening_an_older_projection_leaves_newer_replies_unread() {
     );
 
     input.item_selection_source = ItemSelectionSource::PageCommand(latest.item_source_revision);
-    review.borrow_mut().update(&input).unwrap();
+    review
+        .borrow_mut()
+        .update(&input, &mut crate::TestHost)
+        .unwrap();
     let list = call(&["list".into()], None).unwrap();
     assert_eq!(list["threads"][0]["unread"], true);
     assert_eq!(list["threads"][1]["unread"], false);

@@ -208,7 +208,11 @@ impl Search {
 }
 
 impl BufferPlugin for Search {
-    fn update(&mut self, input: &PluginInput) -> Result<PluginOutput> {
+    fn update(
+        &mut self,
+        input: &PluginInput,
+        _: &mut dyn zess_plugin::PluginHost,
+    ) -> Result<PluginOutput> {
         let event = Event::parse(&input.event);
         let key = (input.buffer_id, input.view_id);
         if !self.views.contains_key(&key) {

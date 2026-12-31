@@ -78,7 +78,7 @@ fn git(path: &Path, arguments: &[&str]) {
 fn settle(plugin: &mut super::super::Files, input: &PluginInput) -> PluginOutput {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let output = plugin.update(input).unwrap();
+        let output = plugin.update(input, &mut crate::TestHost).unwrap();
         assert!(
             !output
                 .requests
@@ -115,7 +115,7 @@ fn changed_paths_decorate_existing_files_and_their_directories() {
     let (mut plugin, mut input) = fixture.plugin();
     input.event = "navigate".into();
     input.argument = serde_json::json!({"path":"folder/note.txt"});
-    plugin.update(&input).unwrap();
+    plugin.update(&input, &mut crate::TestHost).unwrap();
     input.event = "render".into();
     let output = settle(&mut plugin, &input);
     let files = output.workspace_files.unwrap();
@@ -271,7 +271,7 @@ fn disabling_decorations_restores_plain_file_rows() {
         Some(FileBadge::Untracked)
     );
     input.options = serde_json::json!({"git-status":false});
-    let output = plugin.update(&input).unwrap();
+    let output = plugin.update(&input, &mut crate::TestHost).unwrap();
     let files = output.workspace_files.unwrap();
     assert!(
         files.entries[""]
@@ -288,7 +288,11 @@ fn disabling_decorations_restores_plain_file_rows() {
     );
     input.options = serde_json::json!({"git-status":"false"});
     assert_eq!(
-        plugin.update(&input).err().unwrap().to_string(),
+        plugin
+            .update(&input, &mut crate::TestHost)
+            .err()
+            .unwrap()
+            .to_string(),
         "git-status must be a boolean"
     );
 }
@@ -320,7 +324,7 @@ fn non_utf8_names_keep_other_files_and_their_decorations_visible() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut notices = Vec::new();
     let files = loop {
-        let output = plugin.update(&input).unwrap();
+        let output = plugin.update(&input, &mut crate::TestHost).unwrap();
         notices.extend(
             output
                 .requests
@@ -365,7 +369,7 @@ fn broken_repositories_report_the_error_without_hiding_files() {
     let mut error = None;
     let mut visible = false;
     loop {
-        let output = plugin.update(&input).unwrap();
+        let output = plugin.update(&input, &mut crate::TestHost).unwrap();
         for request in output.requests {
             if let zess_plugin::HostRequest::Message { text } = request {
                 error = Some(text);
@@ -395,7 +399,7 @@ fn broken_repositories_report_the_error_without_hiding_files() {
     )["next_handle"]
         .as_u64()
         .unwrap();
-    let output = plugin.update(&input).unwrap();
+    let output = plugin.update(&input, &mut crate::TestHost).unwrap();
     assert!(
         !output
             .requests

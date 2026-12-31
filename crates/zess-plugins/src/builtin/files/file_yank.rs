@@ -49,7 +49,7 @@ impl Fixture {
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let output = plugin.update(&input).unwrap();
+            let output = plugin.update(&input, &mut crate::TestHost).unwrap();
             if output.workspace_files.unwrap().entries.contains_key("") {
                 return (plugin, input);
             }
@@ -131,7 +131,10 @@ fn path_yanks_preserve_each_selected_path() {
         ),
     ] {
         input.event = event.into();
-        assert_eq!(values(plugin.update(&input).unwrap()), [expected]);
+        assert_eq!(
+            values(plugin.update(&input, &mut crate::TestHost).unwrap()),
+            [expected]
+        );
     }
 }
 
@@ -144,11 +147,19 @@ fn queued_yanks_keep_their_original_selection_and_register() {
     select(&mut input, &["b.txt", "a.txt"]);
     input.event = "yank-content".into();
     input.register = Some('+');
-    let mut publications = plugin.update(&input).unwrap().requests;
+    let mut publications = plugin
+        .update(&input, &mut crate::TestHost)
+        .unwrap()
+        .requests;
     select(&mut input, &["a.txt"]);
     input.event = "yank-name".into();
     input.register = Some('a');
-    publications.extend(plugin.update(&input).unwrap().requests);
+    publications.extend(
+        plugin
+            .update(&input, &mut crate::TestHost)
+            .unwrap()
+            .requests,
+    );
     input.event = "render".into();
     input.register = Some('*');
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -158,7 +169,12 @@ fn queued_yanks_keep_their_original_selection_and_register() {
         .count()
         < 2
     {
-        publications.extend(plugin.update(&input).unwrap().requests);
+        publications.extend(
+            plugin
+                .update(&input, &mut crate::TestHost)
+                .unwrap()
+                .requests,
+        );
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
@@ -187,7 +203,7 @@ fn an_invalid_file_prevents_a_partial_content_yank() {
     select(&mut input, &["a.txt", "b.bin"]);
     input.event = "yank-content".into();
     input.context.operation_id = Some("binary-content".into());
-    let mut output = plugin.update(&input).unwrap();
+    let mut output = plugin.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["binary-content"]);
     let deadline = Instant::now() + Duration::from_secs(5);
     while output.completed_operations.is_empty() {
@@ -212,7 +228,7 @@ fn content_yanks_complete_without_further_view_updates() {
     input.event = "yank-content".into();
     input.register = Some('a');
     input.context.operation_id = Some("read-content".into());
-    let mut output = plugin.update(&input).unwrap();
+    let mut output = plugin.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["read-content"]);
     assert!(output.completed_operations.is_empty());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -241,12 +257,12 @@ fn a_failed_yank_does_not_share_its_output_with_a_successful_yank() {
     select(&mut input, &["b.bin"]);
     input.event = "yank-content".into();
     input.context.operation_id = Some("binary-content".into());
-    let output = plugin.update(&input).unwrap();
+    let output = plugin.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["binary-content"]);
     assert!(output.completed_operations.is_empty());
     select(&mut input, &["a.txt"]);
     input.context.operation_id = Some("text-content".into());
-    let output = plugin.update(&input).unwrap();
+    let output = plugin.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.pending_operations, ["text-content"]);
     assert!(output.completed_operations.is_empty());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -311,7 +327,7 @@ fn read_only_registers_cannot_queue_content_yanks() {
     input.event = "yank-content".into();
     for register in ['#', '.', '%'] {
         input.register = Some(register);
-        let Err(error) = plugin.update(&input) else {
+        let Err(error) = plugin.update(&input, &mut crate::TestHost) else {
             panic!("read-only target was accepted");
         };
         assert_eq!(
@@ -331,7 +347,7 @@ fn directories_are_rejected_before_content_queries_start() {
     select(&mut input, &["a.txt", "folder"]);
     for event in ["yank-content", "yank-diff"] {
         input.event = event.into();
-        assert!(plugin.update(&input).is_err());
+        assert!(plugin.update(&input, &mut crate::TestHost).is_err());
         assert!(plugin.views[&(1, 1)].yanks.is_empty());
     }
 }
@@ -345,7 +361,7 @@ fn leaving_the_view_prevents_later_yank_publications() {
     input.context.operation_id = Some("leaving-content".into());
     queue_content(&mut plugin, &input, "a.txt");
     input.event = "view_leaving".into();
-    let output = plugin.update(&input).unwrap();
+    let output = plugin.update(&input, &mut crate::TestHost).unwrap();
     assert!(matches!(
         output.completed_operations.as_slice(),
         [zess_plugin::OperationCompletion { operation_id, result: zess_plugin::OperationResult::Cancelled }]
@@ -354,7 +370,7 @@ fn leaving_the_view_prevents_later_yank_publications() {
     assert!(values(output).is_empty());
     assert!(plugin.views[&(1, 1)].yanks.is_empty());
     input.event = "view_entered".into();
-    assert!(values(plugin.update(&input).unwrap()).is_empty());
+    assert!(values(plugin.update(&input, &mut crate::TestHost).unwrap()).is_empty());
 }
 
 #[test]
@@ -366,16 +382,16 @@ fn a_failed_batch_rename_preserves_all_sources_and_can_be_retried() {
     let (mut plugin, mut input) = fixture.plugin();
     select(&mut input, &["a.txt", "b.txt"]);
     input.event = "rename".into();
-    plugin.update(&input).unwrap();
+    plugin.update(&input, &mut crate::TestHost).unwrap();
     input.event = "layer_result".into();
     input.argument = json!({"purpose": "rename", "text": "renamed-a.txt", "cancelled": false});
-    let first = plugin.update(&input).unwrap();
+    let first = plugin.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(first.modified, Some(false));
     assert!(first.requests.iter().any(|request| matches!(request,
         HostRequest::MiniBuffer { purpose, text, .. } if purpose == "rename" && text == "b.txt"
     )));
     input.argument = json!({"purpose": "rename", "text": "occupied.txt", "cancelled": false});
-    let Err(error) = plugin.update(&input) else {
+    let Err(error) = plugin.update(&input, &mut crate::TestHost) else {
         panic!("the conflicting destination was accepted");
     };
     assert_eq!(
@@ -383,7 +399,7 @@ fn a_failed_batch_rename_preserves_all_sources_and_can_be_retried() {
         "destination already exists: occupied.txt"
     );
     input.event = "save".into();
-    let output = plugin.update(&input).unwrap();
+    let output = plugin.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.modified, Some(false));
     assert_eq!(
         fs::read_to_string(fixture.0.join("a.txt")).unwrap(),
@@ -396,9 +412,21 @@ fn a_failed_batch_rename_preserves_all_sources_and_can_be_retried() {
     assert!(!fixture.0.join("renamed-a.txt").exists());
     input.event = "layer_result".into();
     input.argument = json!({"purpose": "rename", "text": "renamed-b.txt", "cancelled": false});
-    assert_eq!(plugin.update(&input).unwrap().modified, Some(true));
+    assert_eq!(
+        plugin
+            .update(&input, &mut crate::TestHost)
+            .unwrap()
+            .modified,
+        Some(true)
+    );
     input.event = "save".into();
-    assert_eq!(plugin.update(&input).unwrap().modified, Some(false));
+    assert_eq!(
+        plugin
+            .update(&input, &mut crate::TestHost)
+            .unwrap()
+            .modified,
+        Some(false)
+    );
     assert!(!fixture.0.join("a.txt").exists());
     assert!(!fixture.0.join("b.txt").exists());
     assert_eq!(
@@ -423,14 +451,20 @@ fn cancelling_a_batch_rename_keeps_earlier_destinations_unapplied() {
     let (mut plugin, mut input) = fixture.plugin();
     select(&mut input, &["a.txt", "b.txt"]);
     input.event = "rename".into();
-    plugin.update(&input).unwrap();
+    plugin.update(&input, &mut crate::TestHost).unwrap();
     input.event = "layer_result".into();
     input.argument = json!({"purpose": "rename", "text": "renamed-a.txt", "cancelled": false});
-    plugin.update(&input).unwrap();
+    plugin.update(&input, &mut crate::TestHost).unwrap();
     input.argument = json!({"purpose": "rename", "text": "b.txt", "cancelled": true});
-    assert_eq!(plugin.update(&input).unwrap().modified, Some(false));
+    assert_eq!(
+        plugin
+            .update(&input, &mut crate::TestHost)
+            .unwrap()
+            .modified,
+        Some(false)
+    );
     input.event = "save".into();
-    plugin.update(&input).unwrap();
+    plugin.update(&input, &mut crate::TestHost).unwrap();
     assert!(!fixture.0.join("renamed-a.txt").exists());
     assert_eq!(
         fs::read_to_string(fixture.0.join("a.txt")).unwrap(),

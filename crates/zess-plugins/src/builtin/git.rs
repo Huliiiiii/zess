@@ -12,8 +12,8 @@ use zess_git::{
 };
 use zess_plugin::{
     BufferId, HostRequest, ItemSourceRevision, ModeId, OperationCompletion, OperationResult,
-    PageDataSource, PathFilter, PluginInput, PluginOutput, QueryWatch, SnapshotPresentation,
-    ViewId,
+    PageDataSource, PathFilter, PluginHost, PluginInput, PluginOutput, QueryWatch,
+    SnapshotPresentation, ViewId,
 };
 use zess_services::{QueryRequest, QueryResult};
 use zess_ui::{ColumnAlignment, Display, DisplayRow};
@@ -73,7 +73,7 @@ impl GitOptions {
 pub(super) struct Gutter;
 
 impl BufferPlugin for Gutter {
-    fn update(&mut self, input: &PluginInput) -> Result<PluginOutput> {
+    fn update(&mut self, input: &PluginInput, _host: &mut dyn PluginHost) -> Result<PluginOutput> {
         let event = Event::parse(&input.event);
         let watches = if event == Event::ViewLeaving {
             Vec::new()

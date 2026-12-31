@@ -160,7 +160,7 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
     let mut input = input();
     input.event = "open".into();
     input.selection = browser::single(Some(first.oid));
-    let first_output = history.update(&input).unwrap();
+    let first_output = history.update(&input, &mut crate::TestHost).unwrap();
     let first_argument = first_output
         .requests
         .into_iter()
@@ -175,7 +175,7 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
     input.event = "view_entered".into();
     input.argument = first_argument;
     input.selection = ItemSelection::default();
-    let output = files.update(&input).unwrap();
+    let output = files.update(&input, &mut crate::TestHost).unwrap();
     let display = output.display.unwrap();
     assert_eq!(display.rows[0].id, "file:one");
     assert!(
@@ -191,7 +191,7 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
     input.event = "open".into();
     input.argument = serde_json::Value::Null;
     input.selection = browser::single(Some(second.oid));
-    let second_output = history.update(&input).unwrap();
+    let second_output = history.update(&input, &mut crate::TestHost).unwrap();
     let second_argument = second_output
         .requests
         .into_iter()
@@ -250,11 +250,11 @@ fn history_omits_the_previous_commits_totals_while_the_selected_commit_loads() {
         },
     );
 
-    let first_output = history.update(&input).unwrap();
+    let first_output = history.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(first_output.display.unwrap().status["git"]["additions"], 23);
 
     input.selection = browser::single(Some(second.oid.clone()));
-    let output = history.update(&input).unwrap();
+    let output = history.update(&input, &mut crate::TestHost).unwrap();
     assert_eq!(output.selection.unwrap().primary, Some(second.oid));
     let display = output.display.unwrap();
     assert!(display.status["git"].is_null());

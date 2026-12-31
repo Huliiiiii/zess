@@ -15,7 +15,11 @@ impl BufferPlugin for Review {
         true
     }
 
-    fn update(&mut self, input: &PluginInput) -> Result<PluginOutput> {
+    fn update(
+        &mut self,
+        input: &PluginInput,
+        _: &mut dyn zess_plugin::PluginHost,
+    ) -> Result<PluginOutput> {
         let event = Event::parse(&input.event);
         if event == Event::ViewLeaving {
             return Ok(PluginOutput::default());

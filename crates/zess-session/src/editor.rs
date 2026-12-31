@@ -3006,6 +3006,20 @@ impl Session {
         Ok(())
     }
 
+    fn dispatch_plugin(
+        &mut self,
+        kind: &str,
+        input: &PluginInput,
+    ) -> Result<zess_plugin::PluginOutput> {
+        let mut runtime = self
+            .scripts
+            .take()
+            .context("plugin runtime unavailable; fix configuration and :config-reload")?;
+        let output = runtime.dispatch(kind, input, self);
+        self.scripts = Some(runtime);
+        output
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Plugin output applies view changes, watches, and host requests in order while preserving completions and refreshing sibling views of the same buffer."
@@ -3076,11 +3090,7 @@ impl Session {
             return Ok(());
         }
         input.context = self.context(id, &fields);
-        let output = self
-            .scripts
-            .as_mut()
-            .context("plugin runtime unavailable; fix configuration and :config-reload")?
-            .dispatch(&kind, &input)?;
+        let output = self.dispatch_plugin(&kind, &input)?;
         #[cfg(test)]
         let (output, file_selection) = tests::project_workspace_files(
             output,

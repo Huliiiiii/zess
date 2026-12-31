@@ -155,7 +155,11 @@ fn directory_cache_entries_follow_the_registered_data_source() {
             true
         }
 
-        fn update(&mut self, _: &PluginInput) -> anyhow::Result<PluginOutput> {
+        fn update(
+            &mut self,
+            _: &PluginInput,
+            _: &mut dyn zess_plugin::PluginHost,
+        ) -> anyhow::Result<PluginOutput> {
             Ok(PluginOutput {
                 display: Some(zess_ui::Display {
                     rows: vec![zess_ui::DisplayRow {
