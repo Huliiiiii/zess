@@ -3,6 +3,50 @@ use zess_plugin::{StatusContent, StatusLine};
 use zess_protocol::ClientMessage;
 
 #[test]
+fn a_split_manager_follows_the_selected_layer_when_its_target_grows() {
+    let (mut workbench, state) = documents(&[7, 8, 9, 10, 11]);
+    let mut catalog = BindingCatalog::default();
+    catalog
+        .status
+        .view_options
+        .insert("stack-manager".into(), json!({"placement":"right"}));
+    workbench.set_catalog(catalog);
+    native(&mut workbench, &state, "stack.open-manager");
+    let host = workbench.active_pane().unwrap().view_id;
+    workbench.prepare_frame(&state, 64, 5);
+    native(&mut workbench, &state, "data.goto-last");
+
+    workbench.focus_pane(1);
+    native(&mut workbench, &state, "buffer-next");
+    native(&mut workbench, &state, "buffer-next");
+    workbench.focus_pane(host);
+    workbench.prepare_frame(&state, 64, 5);
+    let manager = workbench.active_manager().unwrap();
+    assert_eq!(
+        manager.position.selection.primary,
+        Some(ids(&workbench, 1)[0].to_string())
+    );
+    assert_eq!(manager.position.scroll, 5);
+    assert!(workbench.frame(&state).unwrap().cursor.is_some());
+}
+
+#[test]
+fn deleting_the_primary_layer_updates_the_manager_before_the_next_frame() {
+    let (mut workbench, state) = documents(&[7, 8, 9, 10, 11]);
+    native(&mut workbench, &state, "stack.open-manager");
+    workbench.prepare_frame(&state, 32, 5);
+    native(&mut workbench, &state, "data.goto-last");
+    native(&mut workbench, &state, "delete-without-yank");
+
+    let primary = workbench.stack_top(1).unwrap().to_string();
+    let position = &workbench.active_manager().unwrap().position;
+    assert_eq!(position.selection.primary.as_ref(), Some(&primary));
+    assert_eq!(position.scroll, 0);
+    let frame = workbench.frame(&state).unwrap();
+    assert_eq!(frame.cursor, Some((3, 0)));
+}
+
+#[test]
 fn explicit_ranges_select_rows_outside_the_outermost_selected_layers() {
     let (mut workbench, state) = documents(&[7, 8, 9, 10, 11]);
     native(&mut workbench, &state, "stack.open-manager");

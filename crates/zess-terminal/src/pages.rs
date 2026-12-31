@@ -9,9 +9,9 @@ use std::{
 use serde_json::{Value, json};
 use zess_git::DiffSide;
 use zess_plugin::{
-    BindingCatalog, HostRequest, IdentityRegistry, ItemFilterDomain, ItemNavigation, ItemSelection,
-    ItemSourceRevision, KeyScopeId, ModeId, Navigation, PageDataSource, PageNavigationSource,
-    StatusConfig,
+    BindingCatalog, DataCommand, HostRequest, IdentityRegistry, ItemFilterDomain, ItemNavigation,
+    ItemSelection, ItemSourceRevision, KeyScopeId, ModeId, Navigation, PageDataSource,
+    PageNavigationSource, StatusConfig,
 };
 use zess_protocol::{
     ClientMessage, CommandAction, CommandTarget,
@@ -26,6 +26,7 @@ use zess_protocol::{
 use zess_text::TextPromptKind;
 use zess_ui::{Display, Frame, MouseEvent, MouseKind, RowColumns};
 
+use crate::items::{ItemChange, ItemInput, Items, Rows};
 use crate::{documents::Documents, statusline::Statuslines, workbench::JumpRestore};
 
 mod cache;
@@ -406,22 +407,6 @@ impl Page {
             .is_some_and(|subscription| subscription.filter_pending)
     }
 
-    fn scroll_items(&self, scroll: usize, height: usize, kind: MouseKind, lines: usize) -> usize {
-        let lines = isize::try_from(lines).unwrap_or(isize::MAX);
-        let delta = if kind == MouseKind::ScrollUp {
-            -lines
-        } else {
-            lines
-        };
-        scroll
-            .saturating_add_signed(delta)
-            .min(zess_ui::scroll_limit_with_margin(
-                self.display.rows.len(),
-                height,
-                5,
-            ))
-    }
-
     fn item_rows(&self, height: u16) -> Range<usize> {
         let status = self.options.get("statusline").and_then(Value::as_str) != Some("");
         let end = usize::from(height.saturating_sub(1)).saturating_sub(usize::from(status));
@@ -461,21 +446,6 @@ impl Page {
                 ));
     }
 
-    fn begin_jump(&mut self, frame_height: u16) {
-        self.jump = zess_ui::ItemJump::new(
-            self.display
-                .rows
-                .iter()
-                .skip(self.position.scroll)
-                .take(self.item_rows(frame_height).len())
-                .map(|row| row.id.as_str()),
-        );
-    }
-
-    fn choose(&mut self, row: usize, extend: bool, height: usize) -> bool {
-        self.items(height).choose(row, extend)
-    }
-
     fn press_item(&mut self, event: &MouseEvent) -> PageMouseHit {
         if self.position.mode == ModeId::NORMAL
             && let Some(id) = self.selected_git_directory()
@@ -498,10 +468,11 @@ impl Page {
         PageMouseHit::Handled
     }
 
-    fn items(&mut self, height: usize) -> crate::items::Items<'_> {
-        crate::items::Items {
-            rows: crate::items::Rows::Page(&self.display.rows),
+    fn items(&mut self, height: usize) -> Items<'_> {
+        Items {
+            rows: Rows::Page(&self.display.rows),
             selection: &mut self.position.selection,
+            jump: &mut self.jump,
             selecting: self.position.mode == ModeId::SELECT,
             scroll: &mut self.position.scroll,
             height,
@@ -911,7 +882,8 @@ impl Pages {
     ) {
         if let Some(page) = self.stack.last().filter(|page| page.ready()) {
             let rows = page.item_rows(height);
-            position.scroll = page.scroll_items(position.scroll, rows.len(), kind, lines);
+            position.scroll =
+                Rows::Page(&page.display.rows).scroll(position.scroll, rows.len(), kind, lines);
         }
     }
 
@@ -2001,22 +1973,7 @@ impl Pages {
             self.update(ResourceEvent::Register);
             return true;
         }
-        let Some(jump) = page.jump.take() else {
-            return false;
-        };
-        match jump.input(key) {
-            zess_ui::JumpInput::Waiting(jump) => page.jump = Some(jump),
-            zess_ui::JumpInput::Cancelled => {}
-            zess_ui::JumpInput::Selected(id) => {
-                if let Some(row) = page.display.rows.iter().position(|r| r.id == id) {
-                    page.choose(row, false, page.item_rows(self.height).len());
-                    self.update(ResourceEvent::Select {
-                        navigation: ItemNavigation::Jump,
-                    });
-                }
-            }
-        }
-        true
+        self.update_items(ItemInput::Key(key))
     }
 
     pub(crate) fn escape_closes_page(&self) -> bool {
@@ -2061,38 +2018,48 @@ impl Pages {
         if self.preview_command(name, count) {
             return true;
         }
+        if let Some(command) = DataCommand::parse(name) {
+            return self.data_command(command, count);
+        }
         let Some(page) = self.stack.last_mut().filter(|page| page.ready()) else {
             return false;
         };
         match name {
-            "data.select-register" => {
-                page.register.begin();
-                true
-            }
-            "data.goto-word" => {
-                page.begin_jump(self.height);
-                true
-            }
             "q" | "quit" => self.quit_preview() || self.close(false),
             "q!" | "quit!" => self.quit_preview() || self.close(true),
-            "data.escape" | "preview.return" => {
+            "preview.return" => {
                 if page.previews.leave() {
                     self.focus_changed();
-                    return true;
                 }
-                if name == "preview.return" {
-                    return true;
-                }
-                if self.escape_closes_page() {
-                    return self.close(false);
-                }
-                self.navigate_items(name, count)
+                true
             }
-            "data.refresh" => {
+            _ => false,
+        }
+    }
+
+    pub(crate) fn data_command(&mut self, command: DataCommand, count: usize) -> bool {
+        let Some(page) = self.stack.last_mut().filter(|page| page.ready()) else {
+            return false;
+        };
+        if command == DataCommand::SelectRegister {
+            page.register.begin();
+            return true;
+        }
+        if command == DataCommand::Escape {
+            if page.previews.leave() {
+                self.focus_changed();
+                return true;
+            }
+            if self.escape_closes_page() {
+                return self.close(false);
+            }
+        }
+        match command {
+            DataCommand::Refresh => {
                 self.update(ResourceEvent::Refresh);
                 true
             }
-            _ => self.navigate_items(name, count),
+            _ => self.update_items(ItemInput::Command(command, count.max(1))),
         }
     }
 
@@ -2178,13 +2145,13 @@ impl Pages {
         self.update(event);
     }
 
-    fn navigate_items(&mut self, name: &str, count: usize) -> bool {
+    fn update_items(&mut self, input: ItemInput<'_>) -> bool {
         let Some(page) = self.stack.last_mut() else {
             return false;
         };
         let height = page.item_rows(self.height).len();
-        match page.items(height).navigate(name, count) {
-            Some(crate::items::ItemChange::Mode(selecting)) => {
+        match page.items(height).update(input) {
+            Some(ItemChange::Mode(selecting)) => {
                 page.position.mode = if selecting {
                     ModeId::SELECT
                 } else {
@@ -2192,10 +2159,10 @@ impl Pages {
                 };
                 self.update(ResourceEvent::ModeChanged);
             }
-            Some(crate::items::ItemChange::Select(navigation)) => {
+            Some(ItemChange::Select(navigation)) => {
                 self.update(ResourceEvent::Select { navigation });
             }
-            Some(crate::items::ItemChange::Unchanged) => {}
+            Some(ItemChange::Unchanged | ItemChange::Scroll) => {}
             None => return false,
         }
         true
@@ -2275,50 +2242,42 @@ impl Pages {
             return Some(PageMouseHit::Handled);
         }
         let mut hit = PageMouseHit::Handled;
-        match event.kind {
-            MouseKind::ScrollDown | MouseKind::ScrollUp => {
-                page.gesture = ItemGesture::Idle;
-                page.position.scroll =
-                    page.scroll_items(page.position.scroll, height, event.kind, scroll_lines);
+        if event.kind == MouseKind::Release {
+            if let ItemGesture::DirectoryPress { id, column, row } =
+                std::mem::take(&mut page.gesture)
+                && (event.column, event.row) == (column, row)
+                && page.selected_git_directory() == Some(&id)
+            {
+                hit = page.click_git_directory(&id, self.height);
             }
-            MouseKind::Press | MouseKind::DoubleClick | MouseKind::Drag => {
-                let extend = event.kind == MouseKind::Drag;
-                if extend && matches!(page.gesture, ItemGesture::Idle) {
-                    return Some(hit);
-                }
-                page.previews.leave();
-                let row = usize::from(event.row);
-                let chosen = if item_rows.contains(&row) {
-                    let row_offset = row - item_rows.start;
-                    let item_index = page.position.scroll + row_offset;
-                    page.choose(item_index, extend, height)
-                } else {
-                    false
-                };
-                if chosen {
-                    page.jump = None;
-                    if !extend {
-                        hit = page.press_item(event);
-                    }
-                    self.update(ResourceEvent::Select {
-                        navigation: ItemNavigation::Jump,
-                    });
-                } else if register_cleared {
-                    self.update(ResourceEvent::Register);
-                }
-                if previous_focus.is_some() {
-                    self.focus_changed();
-                }
+            return Some(hit);
+        }
+        if event.kind == MouseKind::Drag && matches!(page.gesture, ItemGesture::Idle) {
+            return Some(hit);
+        }
+
+        let scrolling = matches!(event.kind, MouseKind::ScrollDown | MouseKind::ScrollUp);
+        if scrolling {
+            page.gesture = ItemGesture::Idle;
+        } else {
+            page.previews.leave();
+        }
+
+        let input = ItemInput::Mouse {
+            kind: event.kind,
+            row: usize::from(event.row).checked_sub(item_rows.start),
+            lines: scroll_lines,
+        };
+        if let Some(ItemChange::Select(navigation)) = page.items(height).update(input) {
+            if event.kind != MouseKind::Drag {
+                hit = page.press_item(event);
             }
-            MouseKind::Release => {
-                if let ItemGesture::DirectoryPress { id, column, row } =
-                    std::mem::take(&mut page.gesture)
-                    && (event.column, event.row) == (column, row)
-                    && page.selected_git_directory() == Some(&id)
-                {
-                    hit = page.click_git_directory(&id, self.height);
-                }
-            }
+            self.update(ResourceEvent::Select { navigation });
+        } else if register_cleared {
+            self.update(ResourceEvent::Register);
+        }
+        if !scrolling && previous_focus.is_some() {
+            self.focus_changed();
         }
         Some(hit)
     }

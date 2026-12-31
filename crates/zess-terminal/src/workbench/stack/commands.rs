@@ -1,5 +1,5 @@
 use super::*;
-use zess_plugin::StackCommand;
+use zess_plugin::{DataCommand, StackCommand};
 
 impl Workbench {
     fn open_manager(&mut self, view: u64) -> Result<()> {
@@ -203,10 +203,13 @@ impl Workbench {
             self.page_count.push(digit);
             return Ok(true);
         }
-        if name == "data.refresh" {
+        let Some(command) = DataCommand::parse(name) else {
+            return Ok(false);
+        };
+        if command == DataCommand::Refresh {
             anyhow::bail!("the Stack Manager does not support refresh");
         }
-        if name == "data.select-register" {
+        if command == DataCommand::SelectRegister {
             self.stack.choosing_register = true;
             return Ok(true);
         }
@@ -214,7 +217,7 @@ impl Workbench {
             return Ok(false);
         };
         let count = self.page_count.value().unwrap_or(1);
-        let handled = manager.navigate(name, count, layers);
+        let handled = manager.navigate(command, count, layers);
         if handled {
             self.page_count.clear();
         }

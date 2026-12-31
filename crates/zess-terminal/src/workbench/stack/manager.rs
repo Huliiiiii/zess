@@ -1,18 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use zess_plugin::{ItemSelection, ModeId, PreviewArea, RowRange};
+use zess_plugin::{DataCommand, ItemSelection, ModeId, PreviewArea, RowRange};
 use zess_protocol::{
     BufferKind, SessionSnapshot,
     workspace_view::{Layer, LayerContent, ManagerPosition},
 };
 use zess_ui::{
-    CursorShape, DisplayRow, Frame, FrameRow, ItemJump, JumpInput, MouseEvent, MouseKind, RowStyle,
-    ScrollMode, fit, item_label, scroll_limit_with_margin, scroll_with_margin,
+    CursorShape, DisplayRow, Frame, FrameRow, ItemJump, MouseEvent, ScrollMode, fit,
+    scroll_limit_with_margin, scroll_with_margin,
 };
 
 use super::StackState;
-use crate::items::{ItemChange, Items, Rows};
+use crate::items::{ItemChange, ItemInput, ItemView, Items, Rows};
 use crate::workbench::{EditorLayer, Workbench, presentation::span};
 
 pub(in crate::workbench) struct Row {
@@ -30,6 +30,15 @@ impl StackState {
         let layers = self.layers.get(&manager.position.target)?;
         manager.reconcile(layers);
         Some((manager, layers))
+    }
+
+    pub(super) fn reconcile_managers(&mut self) {
+        for manager in self.managers.values_mut() {
+            if let Some(layers) = self.layers.get(&manager.position.target) {
+                manager.reconcile(layers);
+                manager.viewport(layers);
+            }
+        }
     }
 }
 
@@ -206,12 +215,13 @@ impl Manager {
         match range {
             RowRange::Selection => {}
             RowRange::All => {
-                self.navigate("data.select-all", 1, layers);
+                self.navigate(DataCommand::SelectAll, 1, layers);
             }
             RowRange::BeforeSelection | RowRange::AfterSelection => {
                 let ids = self.selected(layers, range);
                 if !ids.is_empty() {
                     self.select(&ids);
+                    self.viewport(layers);
                 }
             }
         }
@@ -264,13 +274,21 @@ impl Manager {
         }
     }
 
-    pub(in crate::workbench) fn viewport(&mut self, layers: &[Layer], height: usize) {
+    pub(in crate::workbench) fn layout(&mut self, layers: &[Layer], height: usize) {
         self.height = height;
-        let primary = Rows::Stack(layers)
-            .position(self.position.selection.primary.as_deref())
-            .unwrap_or(0);
+        self.viewport(layers);
+    }
+
+    fn viewport(&mut self, layers: &[Layer]) {
+        let height = self.height;
+        if height == 0 {
+            return;
+        }
         self.position.scroll = match self.scroll_mode {
             ScrollMode::FollowSelection => {
+                let primary = Rows::Stack(layers)
+                    .position(self.position.selection.primary.as_deref())
+                    .unwrap_or(0);
                 scroll_with_margin(self.position.scroll, primary, height, 5)
             }
             ScrollMode::UserControlled => {
@@ -281,82 +299,51 @@ impl Manager {
         };
     }
 
-    const fn items<'a>(&'a mut self, layers: &'a [Layer]) -> Items<'a> {
-        Items {
+    fn update(&mut self, layers: &[Layer], input: ItemInput<'_>) -> bool {
+        let mut items = Items {
             rows: Rows::Stack(layers),
             selection: &mut self.position.selection,
             selecting: self.position.selecting,
+            jump: &mut self.jump,
             scroll: &mut self.position.scroll,
             height: self.height,
-        }
-    }
-
-    pub fn feed_key(&mut self, key: &str, layers: &[Layer]) -> bool {
-        let Some(jump) = self.jump.take() else {
-            return false;
         };
-        match jump.input(key) {
-            JumpInput::Waiting(labels) => self.jump = Some(labels),
-            JumpInput::Cancelled => {}
-            JumpInput::Selected(id) => {
-                if let Some(target) = Rows::Stack(layers).position(Some(&id)) {
-                    self.items(layers).choose(target, false);
-                    self.scroll_mode = ScrollMode::FollowSelection;
-                }
-            }
-        }
-        true
-    }
-
-    pub(super) fn navigate(&mut self, name: &str, count: usize, layers: &[Layer]) -> bool {
-        if name == "data.goto-word" {
-            let visible = layers
-                .iter()
-                .rev()
-                .skip(self.position.scroll)
-                .take(self.height)
-                .map(|layer| layer.id.to_string())
-                .collect::<Vec<_>>();
-            self.jump = ItemJump::new(visible.iter().map(String::as_str));
-            return true;
-        }
-
-        match self.items(layers).navigate(name, count) {
+        match items.update(input) {
             Some(ItemChange::Mode(selecting)) => self.position.selecting = selecting,
-            Some(ItemChange::Select(_)) => self.scroll_mode = ScrollMode::FollowSelection,
+            Some(ItemChange::Select(_)) => {
+                self.scroll_mode = ScrollMode::FollowSelection;
+                self.viewport(layers);
+            }
+            Some(ItemChange::Scroll) => self.scroll_mode = ScrollMode::UserControlled,
             Some(ItemChange::Unchanged) => {}
             None => return false,
         }
         true
     }
 
-    pub fn mouse(&mut self, event: &MouseEvent, rows: &[Layer], lines: usize) {
+    pub fn feed_key(&mut self, key: &str, layers: &[Layer]) -> bool {
+        self.update(layers, ItemInput::Key(key))
+    }
+
+    pub(super) fn navigate(
+        &mut self,
+        command: DataCommand,
+        count: usize,
+        layers: &[Layer],
+    ) -> bool {
+        self.update(layers, ItemInput::Command(command, count))
+    }
+
+    pub fn mouse(&mut self, event: &MouseEvent, layers: &[Layer], lines: usize) {
         self.jump = None;
-        match event.kind {
-            MouseKind::ScrollDown | MouseKind::ScrollUp => {
-                let scroll = self.position.scroll;
-                self.position.scroll = if event.kind == MouseKind::ScrollUp {
-                    scroll.saturating_sub(lines)
-                } else {
-                    scroll.saturating_add(lines).min(scroll_limit_with_margin(
-                        rows.len(),
-                        self.height,
-                        5,
-                    ))
-                };
-                self.scroll_mode = ScrollMode::UserControlled;
-            }
-            MouseKind::Press | MouseKind::DoubleClick | MouseKind::Drag => {
-                let row = usize::from(event.row);
-                let target = self.position.scroll.saturating_add(row);
-                if row < self.height && target < rows.len() {
-                    self.items(rows)
-                        .choose(target, event.kind == MouseKind::Drag);
-                    self.scroll_mode = ScrollMode::FollowSelection;
-                }
-            }
-            MouseKind::Release => {}
-        }
+        self.update(
+            layers,
+            ItemInput::Mouse {
+                kind: event.kind,
+                row: Some(usize::from(event.row)),
+                lines,
+            },
+        );
     }
 
     pub fn render(
@@ -371,22 +358,18 @@ impl Manager {
         let digits = items.len().to_string().len();
         let gutter = (digits + 2).min(area.width - 1);
         let width = area.width - gutter;
-        let jump = self.jump.as_ref();
-        if focused && let Some(jump) = jump {
+        let view = ItemView {
+            scroll: self.position.scroll,
+            height: area.height,
+            selected: &self.position.selection.selected,
+            jump: self.jump.as_ref(),
+        };
+        if focused && let Some(jump) = view.jump {
             frame.prompt = jump.prompt();
         }
-        for (index, item) in items
-            .enumerate()
-            .skip(self.position.scroll)
-            .take(area.height)
-        {
+        for (index, item) in view.visible(items) {
             let id = item.id.to_string();
             let current = focused && self.position.selection.primary.as_ref() == Some(&id);
-            let style = if self.position.selection.selected.contains(&id) {
-                RowStyle::named(zess_ui::SELECTION_STYLE)
-            } else {
-                RowStyle::named("")
-            };
             let marker = if item.modified { " *" } else { "" };
             let (bytes, _) = zess_ui::fitting_prefix(
                 std::iter::once(item.title.as_str()),
@@ -400,13 +383,13 @@ impl Manager {
                 text: fit(&title, width),
                 ..Default::default()
             };
-            let mut spans = item_label(&row, &style, jump);
+            let mut spans = view.label(&row, &view.style(&row), None);
             spans.insert(
                 0,
                 span(number, if current { "linenr.current" } else { "linenr" }),
             );
             rows.push(FrameRow { spans });
-            if current && caret && jump.is_none() {
+            if current && caret && view.jump.is_none() {
                 frame.cursor = Some((
                     u16::try_from(area.x + gutter).expect("the pane fits the terminal width"),
                     u16::try_from(area.y + index - self.position.scroll)

@@ -178,6 +178,24 @@ impl ClientScreen {
         }
     }
 
+    pub(super) fn update_pages(
+        &mut self,
+        session: &mut ClientSession<impl Clipboard>,
+        editing: bool,
+    ) {
+        let Some(remote) = &session.remote else {
+            return;
+        };
+        let (width, height) = self.size;
+        if let Some(manager) = &mut self.menu {
+            manager.layer.update(width, height);
+        } else if editing {
+            session
+                .workbench
+                .prepare_frame(&remote.state, width, height);
+        }
+    }
+
     pub(super) fn render(
         &mut self,
         terminal: &mut impl TerminalIo,
@@ -187,9 +205,6 @@ impl ClientScreen {
         editing: bool,
     ) -> Result<()> {
         let (width, height) = self.size;
-        ui.dirty |= session
-            .workbench
-            .set_terminal_background(terminal.background_color());
         if let (Some(manager), Some(remote)) = (&mut self.menu, &session.remote) {
             self.workspace_frame = WorkspaceFrame::Hidden;
             manager.render(
@@ -201,10 +216,10 @@ impl ClientScreen {
                 &mut self.presented,
             )?;
             ui.dirty = false;
-        } else if ui.dirty || !connection.attached() {
+        } else {
             if editing {
                 let state = &session.remote.as_ref().unwrap().state;
-                let frame = session.workbench.render(state, width, height)?;
+                let frame = session.workbench.frame(state)?;
                 let unobstructed = ui.notice(&state.status).is_none()
                     && !session.detach.requested()
                     && !session.workbench.confirmation_active(state);

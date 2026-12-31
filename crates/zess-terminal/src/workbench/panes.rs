@@ -250,6 +250,7 @@ impl Workbench {
             return;
         }
         for (pane, area) in self.pane_rectangles(width, height) {
+            self.layout_manager(pane.view_id, area.height);
             if let Some(pages) = self.pages_mut(pane.view_id) {
                 pages.resize(
                     u16::try_from(area.width).expect("the pane fits the terminal width"),

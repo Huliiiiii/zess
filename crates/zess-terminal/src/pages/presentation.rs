@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use zess_plugin::{
-    DiffSelectionCommand, Direction, PreviewArea, PreviewContent, PreviewLayout, PreviewPane,
-    StatusConfig, StatusContent, StatusContext,
+    DataCommand, DiffSelectionCommand, Direction, PreviewArea, PreviewContent, PreviewLayout,
+    PreviewPane, StatusConfig, StatusContent, StatusContext,
 };
 use zess_protocol::workspace_view::pages::PreviewPosition;
 use zess_text::diff::Diff;
@@ -20,14 +20,15 @@ use zess_text::{
     PreviewViewport, RenderResult, TextBuffer, TextCommand, TextEffect, TextPromptKind,
 };
 use zess_ui::{
-    DisplayRow, Frame, FrameRow, RowColumns, RowStyle, Span, align_row, clip_spans, fit,
-    skip_columns, spans_width,
+    DisplayRow, Frame, FrameRow, RowColumns, Span, align_row, clip_spans, fit, skip_columns,
+    spans_width,
 };
 
 use super::{
     Page,
     live_diff::{Layout, SectionSource},
 };
+use crate::items::ItemView;
 use crate::presentation::{gutter_width, header_style, line_number_text};
 use crate::statusline::{LoadingScope, Statuslines, Target, loading_text};
 use crate::workbench::JumpRestore;
@@ -116,46 +117,43 @@ fn row(text: impl Into<String>, style: &str) -> FrameRow {
     }
 }
 
-pub(crate) fn item_rows(
+pub(crate) fn item_rows<'a>(
     rows: &[DisplayRow],
     columns: &RowColumns,
     viewport: &PreviewViewport,
-    selected: &[String],
-    jump: Option<&zess_ui::ItemJump>,
+    selected: &'a [String],
+    jump: Option<&'a zess_ui::ItemJump>,
 ) -> impl Iterator<Item = FrameRow> {
-    item_rows_with_labels(rows, columns, viewport, selected, move |row, style| {
-        zess_ui::item_label(row, style, jump)
-    })
+    item_rows_with_labels(rows, columns, viewport, selected, jump, |_| None)
 }
 
-fn item_rows_with_labels(
+fn item_rows_with_labels<'a>(
     rows: &[DisplayRow],
     columns: &RowColumns,
     viewport: &PreviewViewport,
-    selected: &[String],
-    label: impl Fn(&DisplayRow, &RowStyle<'_>) -> Vec<Span>,
+    selected: &'a [String],
+    jump: Option<&'a zess_ui::ItemJump>,
+    label_style: impl Fn(&DisplayRow) -> Option<&'static str>,
 ) -> impl Iterator<Item = FrameRow> {
-    rows.iter()
-        .enumerate()
-        .skip(viewport.scroll)
-        .take(viewport.height)
-        .map(move |(index, row)| {
-            let style = if selected.contains(&row.id) {
-                RowStyle::selected(&row.style)
-            } else {
-                RowStyle::named(&row.style)
-            };
-            let mut spans = label(row, &style);
-            skip_columns(&mut spans, viewport.horizontal_scroll);
-            FrameRow {
-                spans: align_row(
-                    spans,
-                    &row.cells,
-                    &style,
-                    &columns.layout(index, viewport.width),
-                ),
-            }
-        })
+    let view = ItemView {
+        scroll: viewport.scroll,
+        height: viewport.height,
+        selected,
+        jump,
+    };
+    view.visible(rows.iter()).map(move |(index, row)| {
+        let style = view.style(row);
+        let mut spans = view.label(row, &style, label_style(row));
+        skip_columns(&mut spans, viewport.horizontal_scroll);
+        FrameRow {
+            spans: align_row(
+                spans,
+                &row.cells,
+                &style,
+                &columns.layout(index, viewport.width),
+            ),
+        }
+    })
 }
 
 // Each preview source owns its buffer and one local view.
@@ -185,28 +183,31 @@ impl Items {
         rows: &[DisplayRow],
         viewport: &mut PreviewViewport,
     ) -> bool {
-        let target = match name {
-            "data.move-up" => self.primary.saturating_sub(count),
-            "data.move-down" => self.primary.saturating_add(count),
-            "data.goto-first" => count.saturating_sub(1),
-            "data.goto-last" => rows.len().saturating_sub(1),
-            "data.page-half-up" => self
+        let Some(command) = DataCommand::parse(name) else {
+            return false;
+        };
+        let target = match command {
+            DataCommand::MoveUp => self.primary.saturating_sub(count),
+            DataCommand::MoveDown => self.primary.saturating_add(count),
+            DataCommand::GotoFirst => count.saturating_sub(1),
+            DataCommand::GotoLast => rows.len().saturating_sub(1),
+            DataCommand::PageHalfUp => self
                 .primary
                 .saturating_sub((viewport.height / 2).max(1).saturating_mul(count)),
-            "data.page-half-down" => self
+            DataCommand::PageHalfDown => self
                 .primary
                 .saturating_add((viewport.height / 2).max(1).saturating_mul(count)),
-            "data.select-mode" => {
+            DataCommand::SelectMode => {
                 self.selecting = !self.selecting;
                 self.anchor = self.primary;
                 return true;
             }
-            "data.keep-primary" | "data.escape" if self.selecting => {
+            DataCommand::KeepPrimary | DataCommand::Escape if self.selecting => {
                 self.selecting = false;
                 self.anchor = self.primary;
                 return true;
             }
-            "data.select-all" => {
+            DataCommand::SelectAll => {
                 self.selecting = true;
                 self.anchor = 0;
                 rows.len().saturating_sub(1)
@@ -1539,19 +1540,15 @@ impl Page {
             &self.columns,
             &viewport,
             selected,
-            |row, style| {
+            jump,
+            |row| {
                 if let super::PageRows::Git(files) = &self.rows
                     && frame.styles.contains_key("ui.sidebar.directory")
                     && files.tree.is_sidebar_directory(&row.id)
                 {
-                    style.item_label_with_style(
-                        row,
-                        jump,
-                        0..row.text.len(),
-                        "ui.sidebar.directory",
-                    )
+                    Some("ui.sidebar.directory")
                 } else {
-                    zess_ui::item_label(row, style, jump)
+                    None
                 }
             },
         ));

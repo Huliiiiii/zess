@@ -288,8 +288,12 @@ fn warm_workspace_file_navigation_and_filter_keep_selection_local() {
         terminal.key(key);
     }
     assert!(!shows(&mut terminal, "cached-child"));
-    let (event, _) = terminal.last_update(subscription);
-    assert!(matches!(event, ResourceEvent::FileDirectories { paths } if paths == ["", "B"]));
+    terminal.key("space");
+    terminal.key("x");
+    assert!(matches!(
+        terminal.updates(subscription).as_slice(),
+        [(ResourceEvent::FileDirectories { paths }, _)] if paths == &["", "B"]
+    ));
     terminal.key("Esc");
     assert_eq!(
         terminal.active_page().selection,
@@ -304,6 +308,13 @@ fn warm_workspace_file_navigation_and_filter_keep_selection_local() {
             target: CommandTarget::Page { input, .. },
             ..
         })] if input.selection == single_selection("A/cached-child")
+    ));
+
+    assert!(command(&mut terminal, "tree.collapse").is_empty());
+    assert!(shows(&mut terminal, "cached-child"));
+    assert!(matches!(
+        terminal.updates(subscription).as_slice(),
+        [(ResourceEvent::Select { .. }, input)] if input.selection == single_selection("A")
     ));
 }
 

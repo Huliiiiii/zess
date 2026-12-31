@@ -255,6 +255,24 @@ impl Workbench {
         );
     }
 
+    fn manager_options(config: Option<&StatusConfig>) -> (Option<&Value>, &str) {
+        let options = config.and_then(|config| config.view_options.get("stack-manager"));
+        let status = options
+            .and_then(|options| options.get("statusline"))
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        (options, status)
+    }
+
+    pub(super) fn layout_manager(&mut self, host: u64, height: usize) {
+        if let Some((manager, layers)) = self.stack.manager_rows(host) {
+            let config = self.editor.catalog().map(|catalog| &catalog.status);
+            let (_, status) = Self::manager_options(config);
+            let height = height - usize::from(height > 1 && !status.is_empty());
+            manager.layout(layers, height);
+        }
+    }
+
     fn render_stack_manager(
         &mut self,
         state: &SessionSnapshot,
@@ -267,30 +285,17 @@ impl Workbench {
             return;
         }
 
-        let options = self
-            .editor
-            .catalog()
-            .and_then(|catalog| catalog.status.view_options.get("stack-manager"))
-            .cloned()
-            .unwrap_or_default();
-        let status_name = options
-            .get("statusline")
-            .and_then(Value::as_str)
-            .unwrap_or("default");
+        let config = self.editor.catalog().map(|catalog| &catalog.status);
+        let (options, status_name) = Self::manager_options(config);
         let status = !status_name.is_empty() && area.height > 1;
         let height = area.height - usize::from(status);
         let mut rows;
         let mut content = StatusContent::None;
         let mut mode = "normal";
-        if let Some((manager, layers)) = self.stack.manager_rows(pane.view_id) {
-            manager.viewport(layers, height);
+        if let Some(manager) = self.stack_manager(pane.view_id)
+            && let Some(items) = self.stack_rows(manager.position.target, state)
+        {
             let caret = focused && !self.editor.prompt_active() && !self.editor.help_focused();
-            let manager = self
-                .stack_manager(pane.view_id)
-                .expect("the pane still displays the manager");
-            let items = self
-                .stack_rows(manager.position.target, state)
-                .expect("the manager's target was just used to compute its viewport");
             let item_count = items.len();
             rows = manager.render(items, frame, PreviewArea { height, ..area }, focused, caret);
             let position = &manager.position;
@@ -317,11 +322,10 @@ impl Workbench {
                 width: area.width,
                 active: focused && !self.editor.help_focused(),
                 mode: Some(mode.into()),
-                options: options.clone(),
+                options: options.cloned().unwrap_or_default(),
                 content,
                 ..Default::default()
             };
-            let config = self.editor.catalog().map(|catalog| &catalog.status);
             let spans = if config.is_some() {
                 self.statuslines.render(
                     Target::Manager(pane.view_id),
@@ -540,21 +544,32 @@ impl Workbench {
         add_rows(frame, area, rows);
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The frame composes local panes and server-rendered surfaces in layout order so the active pane determines page content and cursor ownership."
-    )]
+    pub(crate) fn prepare_frame(&mut self, state: &SessionSnapshot, width: u16, height: u16) {
+        self.width = width;
+        self.height = height;
+        self.ensure_git_gutter(state);
+        self.resize_pages(width, self.editor.source_height(height));
+    }
+
+    #[cfg(test)]
     pub(crate) fn render(
         &mut self,
         state: &SessionSnapshot,
         width: u16,
         height: u16,
     ) -> Result<Frame> {
-        self.width = width;
-        self.height = height;
-        self.ensure_git_gutter(state);
+        self.prepare_frame(state, width, height);
+        self.frame(state)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The frame composes local panes and server-rendered surfaces in layout order so the active pane determines page content and cursor ownership."
+    )]
+    pub(crate) fn frame(&mut self, state: &SessionSnapshot) -> Result<Frame> {
+        let width = self.width;
+        let height = self.height;
         let source_height = self.editor.source_height(height);
-        self.resize_pages(width, source_height);
         self.hits.regions.clear();
         let (mut styles, blends) = if let Some(theme) = self.editor.theme_preview() {
             let styles = state

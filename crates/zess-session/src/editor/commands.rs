@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use zess_plugin::DataCommand;
 use zess_plugin::{
     CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion, PaneCommand,
     ProjectEditsCommand, RestartTarget, StackCommand,
@@ -75,25 +76,6 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     FocusNext => ("focus-next", "Focus next window"),
 });
 
-native_commands!(DataCommand, DATA_COMMANDS, {
-    SelectRegister => ("data.select-register", "Choose the register for the next command"),
-    Filter => ("data.filter", "Filter items"),
-    SelectMode => ("data.select-mode", "Toggle selection mode"),
-    Escape => ("data.escape", "Reset selection"),
-    CopySelectionDown => ("data.copy-selection-down", "Add next item to selection"),
-    KeepPrimary => ("data.keep-primary", "Keep primary selection"),
-    SelectAll => ("data.select-all", "Select all items"),
-    MoveDown => ("data.move-down", "Move selection down"),
-    MoveUp => ("data.move-up", "Move selection up"),
-    GotoWord => ("data.goto-word", "Jump to a two-character item label"),
-    GotoFirst => ("data.goto-first", "Go to first item"),
-    GotoLast => ("data.goto-last", "Go to last item"),
-    PageHalfDown => ("data.page-half-down", "Scroll half-page down"),
-    PageHalfUp => ("data.page-half-up", "Scroll half-page up"),
-    ExtendLines => ("data.extend-lines", "Extend selection down"),
-    Refresh => ("data.refresh", "Refresh buffer"),
-});
-
 native_commands!(HelpCommand, HELP_COMMANDS, {
     Pin => ("help.pin", "Keep help in a split"),
     Close => ("help.close", "Close help"),
@@ -167,12 +149,12 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
                 "command-prompt" | "key-sequence-cancel" | "workspace.search.close"
             )
         })
-        .chain(
-            DATA_COMMANDS
-                .iter()
-                .copied()
-                .filter(|(id, _)| matches!(*id, "data.filter" | "data.select-all")),
-        )
+        .chain(DataCommand::action_infos().filter(|(id, _)| {
+            matches!(
+                DataCommand::parse(id),
+                Some(DataCommand::Filter | DataCommand::SelectAll)
+            )
+        }))
         .chain(
             TEXT_COMMANDS
                 .iter()
@@ -195,10 +177,10 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
         .chain(PaneCommand::action_infos())
         .chain(ProjectEditsCommand::action_infos())
         .chain(RestartTarget::action_infos())
+        .chain(DataCommand::action_infos())
         .chain(
-            DATA_COMMANDS
+            HELP_COMMANDS
                 .iter()
-                .chain(HELP_COMMANDS)
                 .chain(PREVIEW_COMMANDS)
                 .chain(PROMPT_COMMANDS)
                 .chain(TEXT_COMMANDS)

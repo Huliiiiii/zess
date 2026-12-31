@@ -530,14 +530,20 @@ impl SessionList {
             })
     }
 
-    fn selected(&self, selected: Option<&str>) -> Option<(&str, &Source, &SessionInfo)> {
-        let (key, id) = selected?.split_once(':')?;
+    fn selected(&self, id: &str) -> Option<(&str, &Source, &SessionInfo)> {
+        let (key, id) = id.split_once(':')?;
         let (key, source) = self.sources.get_key_value(key)?;
         let session = source
             .sessions
             .iter()
             .find(|session| session.session_id.0 == id)?;
         Some((key, source, session))
+    }
+
+    fn selected_source(&self, selected: Option<&str>) -> &str {
+        selected
+            .and_then(|id| self.selected(id))
+            .map_or(&self.current_source, |(key, _, _)| key)
     }
 
     fn submit_create(&mut self, input: &str) -> Result<SessionMenuAction> {
@@ -563,27 +569,13 @@ impl SessionList {
         }
         Ok(SessionMenuAction::Continue)
     }
-}
 
-impl SessionMenu for SessionList {
-    fn update(&mut self) -> Option<SessionMenuEntries> {
-        let State::Working { task, page, .. } = &mut self.state else {
-            return None;
-        };
-        task.update(page);
-        let completion = task.finish()?;
-        self.state = State::Browsing;
+    fn publish(&mut self, completion: Completion) -> SessionMenuEntries {
         let Completion {
             sources,
             preferred,
             errors,
-        } = match completion {
-            Ok(completion) => completion,
-            Err(error) => {
-                self.status = format!("{error:#}");
-                return None;
-            }
-        };
+        } = completion;
         if !errors.is_empty() {
             self.status = errors.join(" · ");
         }
@@ -606,8 +598,14 @@ impl SessionMenu for SessionList {
             self.current.as_ref().map(|(key, id)| row_id(key, id))
         });
         self.sources = sources;
-        let rows = self
-            .sources
+        SessionMenuEntries {
+            rows: self.rows(),
+            preferred,
+        }
+    }
+
+    fn rows(&self) -> Vec<SessionMenuEntry> {
+        self.sources
             .iter()
             .flat_map(|(key, source)| {
                 let host = source.target.name();
@@ -632,8 +630,25 @@ impl SessionMenu for SessionList {
                     },
                 },
             })
-            .collect();
-        Some(SessionMenuEntries { rows, preferred })
+            .collect()
+    }
+}
+
+impl SessionMenu for SessionList {
+    fn poll(&mut self) -> Option<SessionMenuEntries> {
+        let State::Working { task, page, .. } = &mut self.state else {
+            return None;
+        };
+        task.update(page);
+        let completion = task.finish()?;
+        self.state = State::Browsing;
+        match completion {
+            Ok(completion) => Some(self.publish(completion)),
+            Err(error) => {
+                self.status = format!("{error:#}");
+                None
+            }
+        }
     }
 
     fn status(&self) -> &str {
@@ -643,11 +658,7 @@ impl SessionMenu for SessionList {
         }
     }
 
-    fn command(
-        &mut self,
-        command: SessionMenuCommand<'_>,
-        selected: Option<&str>,
-    ) -> Result<SessionMenuAction> {
+    fn update(&mut self, command: SessionMenuCommand<'_>) -> Result<SessionMenuAction> {
         if matches!(self.state, State::Working { .. }) {
             return Ok(SessionMenuAction::Continue);
         }
@@ -661,10 +672,8 @@ impl SessionMenu for SessionList {
                 }
             }
             SessionMenuCommand::Cancel => self.state = State::Browsing,
-            SessionMenuCommand::Create => {
-                let source = self
-                    .selected(selected)
-                    .map_or(self.current_source.as_str(), |(key, _, _)| key);
+            SessionMenuCommand::Create(selected) => {
+                let source = self.selected_source(selected);
                 let default = if source == self.current_source {
                     self.workspace.clone()
                 } else if source == LOCAL {
@@ -687,28 +696,25 @@ impl SessionMenu for SessionList {
                     text: String::new(),
                 });
             }
-            SessionMenuCommand::Refresh => {
-                let source = self
-                    .selected(selected)
-                    .map_or(self.current_source.as_str(), |(key, _, _)| key);
+            SessionMenuCommand::Refresh(selected) => {
+                let source = self.selected_source(selected);
                 self.request(Operation::Refresh {
                     source: source.to_owned(),
                 })?;
             }
-            command @ (SessionMenuCommand::Attach
-            | SessionMenuCommand::Stop
-            | SessionMenuCommand::Restart) => {
-                let Some((key, source, session)) = self.selected(selected) else {
+            SessionMenuCommand::Attach(id) => {
+                if let Some((key, source, session)) = self.selected(id)
+                    && !self.is_current(key, &session.session_id)
+                {
+                    return Ok(SessionMenuAction::Switch(
+                        source.target.attach(session, self.entry.clone()),
+                    ));
+                }
+            }
+            command @ (SessionMenuCommand::Stop(id) | SessionMenuCommand::Restart(id)) => {
+                let Some((key, source, session)) = self.selected(id) else {
                     return Ok(SessionMenuAction::Continue);
                 };
-                if matches!(command, SessionMenuCommand::Attach) {
-                    if !self.is_current(key, &session.session_id) {
-                        return Ok(SessionMenuAction::Switch(
-                            source.target.attach(session, self.entry.clone()),
-                        ));
-                    }
-                    return Ok(SessionMenuAction::Continue);
-                }
                 if self.is_current(key, &session.session_id) {
                     self.status =
                         "Switch sessions before stopping or restarting the current session".into();
@@ -719,7 +725,8 @@ impl SessionMenu for SessionList {
                         "Refresh this host before stopping or restarting a session".into();
                     return Ok(SessionMenuAction::Continue);
                 }
-                let (action, question, warning) = if matches!(command, SessionMenuCommand::Stop) {
+                let (action, question, warning) = if matches!(command, SessionMenuCommand::Stop(_))
+                {
                     (SessionChange::Stop, "Stop selected session?", None)
                 } else {
                     (

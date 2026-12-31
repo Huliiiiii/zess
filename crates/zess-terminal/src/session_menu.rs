@@ -11,7 +11,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Case, Filter, Query};
 use zess_plugin::{
-    BindingCatalog, CommandCount, ConfirmationAction, ConfirmationKeys, KeyScopeId, ModeId,
+    BindingCatalog, CommandCount, ConfirmationAction, ConfirmationKeys, DataCommand, KeyScopeId,
+    ModeId,
 };
 use zess_protocol::SessionStatus;
 use zess_ui::{
@@ -162,11 +163,11 @@ pub struct SessionMenuEntries {
 }
 
 pub enum SessionMenuCommand<'a> {
-    Attach,
-    Create,
-    Stop,
-    Restart,
-    Refresh,
+    Attach(&'a str),
+    Create(Option<&'a str>),
+    Stop(&'a str),
+    Restart(&'a str),
+    Refresh(Option<&'a str>),
     Submit(&'a str),
     Confirm,
     Cancel,
@@ -187,13 +188,9 @@ pub enum SessionMenuAction {
 }
 
 pub trait SessionMenu {
-    fn update(&mut self) -> Option<SessionMenuEntries>;
+    fn poll(&mut self) -> Option<SessionMenuEntries>;
     fn status(&self) -> &str;
-    fn command(
-        &mut self,
-        command: SessionMenuCommand<'_>,
-        selected: Option<&str>,
-    ) -> Result<SessionMenuAction>;
+    fn update(&mut self, command: SessionMenuCommand<'_>) -> Result<SessionMenuAction>;
     fn connection_prompt(&mut self) -> Option<&mut ConnectionPage> {
         None
     }
@@ -452,6 +449,20 @@ impl SessionManagerLayer {
         matches!(self.prompt, Some(Prompt::Confirm { .. }))
     }
 
+    pub(super) fn update(&mut self, width: u16, height: u16) {
+        self.list
+            .pages
+            .resize(width, self.editor.source_height(height));
+        let width_changed = self.list.width != usize::from(width);
+        self.list.width = usize::from(width);
+        if let Some(update) = self.menu.poll() {
+            self.list.rows = update.rows;
+            self.list.publish(update.preferred.as_deref());
+        } else if width_changed {
+            self.list.publish(None);
+        }
+    }
+
     pub(super) fn frame(
         &mut self,
         width: u16,
@@ -460,17 +471,6 @@ impl SessionManagerLayer {
         mouse: bool,
         keys: Option<&ConfirmationKeys>,
     ) -> Frame {
-        self.list
-            .pages
-            .resize(width, self.editor.source_height(height));
-        let width_changed = self.list.width != usize::from(width);
-        self.list.width = usize::from(width);
-        if let Some(update) = self.menu.update() {
-            self.list.rows = update.rows;
-            self.list.publish(update.preferred.as_deref());
-        } else if width_changed {
-            self.list.publish(None);
-        }
         let mut frame = Frame {
             width,
             height: self.editor.source_height(height),
@@ -506,8 +506,8 @@ impl SessionManagerLayer {
         frame
     }
 
-    fn menu_command(&mut self, command: SessionMenuCommand<'_>) -> Result<SessionMenuAction> {
-        match self.menu.command(command, self.list.pages.primary_item())? {
+    fn apply(&mut self, action: SessionMenuAction) -> SessionMenuAction {
+        match action {
             SessionMenuAction::Prompt { label, text } => {
                 self.prompt = Some(Prompt::Operation);
                 self.editor
@@ -516,9 +516,9 @@ impl SessionManagerLayer {
             SessionMenuAction::Confirm { question, warning } => {
                 self.prompt = Some(Prompt::Confirm { question, warning });
             }
-            action => return Ok(action),
+            action => return action,
         }
-        Ok(SessionMenuAction::Continue)
+        SessionMenuAction::Continue
     }
 
     fn prompt_event(&mut self, event: PromptEvent) -> Result<SessionMenuAction> {
@@ -535,12 +535,12 @@ impl SessionManagerLayer {
                     PromptEvent::Cancel => {
                         self.prompt = None;
                         self.editor.reset_input();
-                        return self.menu_command(SessionMenuCommand::Cancel);
+                        return self.menu.update(SessionMenuCommand::Cancel);
                     }
                 };
                 self.prompt = None;
                 self.editor.reset_input();
-                return self.menu_command(SessionMenuCommand::Submit(&command));
+                return self.menu.update(SessionMenuCommand::Submit(&command));
             }
             Some(Prompt::Confirm { .. }) | None => {}
         }
@@ -553,32 +553,48 @@ impl SessionManagerLayer {
             return Ok(SessionMenuAction::Continue);
         }
         let count = std::mem::take(&mut self.count).value().unwrap_or(1);
+        let selected = self.list.pages.primary_item();
         let command = match name {
             "quit" if typed => return Ok(SessionMenuAction::Close),
-            FILTER => {
-                let query = self.list.begin_filter();
-                self.editor.open_filter_prompt(query);
-                self.prompt = Some(Prompt::Filter);
-                return Ok(SessionMenuAction::Continue);
-            }
-            OPEN => SessionMenuCommand::Attach,
-            CREATE => SessionMenuCommand::Create,
-            "session.manager.stop" => SessionMenuCommand::Stop,
-            "session.manager.restart" => SessionMenuCommand::Restart,
-            "data.refresh" => SessionMenuCommand::Refresh,
-            _ => {
-                if name.starts_with("data.") {
-                    self.list.pages.command(name, count);
-                } else if typed {
-                    anyhow::bail!("Command is unavailable in Session Manager: {name}");
+            OPEN => selected.map(SessionMenuCommand::Attach),
+            "session.manager.stop" => selected.map(SessionMenuCommand::Stop),
+            "session.manager.restart" => selected.map(SessionMenuCommand::Restart),
+            CREATE => Some(SessionMenuCommand::Create(selected)),
+            _ => match DataCommand::parse(name) {
+                Some(DataCommand::Refresh) => Some(SessionMenuCommand::Refresh(selected)),
+                Some(DataCommand::Filter) => {
+                    let query = self.list.begin_filter();
+                    self.editor.open_filter_prompt(query);
+                    self.prompt = Some(Prompt::Filter);
+                    None
                 }
-                return Ok(SessionMenuAction::Continue);
-            }
+                Some(command) => {
+                    self.list.pages.data_command(command, count);
+                    None
+                }
+                None if typed => anyhow::bail!("Command is unavailable in Session Manager: {name}"),
+                None => None,
+            },
         };
-        self.menu_command(command)
+        match command {
+            Some(command) => self.menu.update(command),
+            None => Ok(SessionMenuAction::Continue),
+        }
     }
 
     pub(super) fn event(
+        &mut self,
+        event: ReceivedInput,
+        width: u16,
+        height: u16,
+        scroll_lines: usize,
+        keys: Option<&ConfirmationKeys>,
+    ) -> Result<SessionMenuAction> {
+        let action = self.handle_input(event, width, height, scroll_lines, keys)?;
+        Ok(self.apply(action))
+    }
+
+    fn handle_input(
         &mut self,
         event: ReceivedInput,
         width: u16,
@@ -597,7 +613,7 @@ impl SessionManagerLayer {
                 None => return Ok(SessionMenuAction::Continue),
             };
             self.prompt = None;
-            return self.menu_command(command);
+            return self.menu.update(command);
         }
         if let Some(page) = self.menu.connection_prompt() {
             match event {
@@ -685,6 +701,7 @@ pub fn run_session_manager(
     let mut notice = None;
     loop {
         let (width, height) = terminal.size()?;
+        layer.update(width, height);
         let frame = layer.frame(width, height, styles.clone(), mouse, None);
         terminal.set_mouse_capture(frame.mouse_enabled)?;
         if previous.as_ref() != Some(&frame) || notice.is_some() {

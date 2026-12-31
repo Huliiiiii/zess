@@ -423,6 +423,7 @@ enum MenuResponse {
 #[derive(Default)]
 struct ScriptedSessionMenu {
     published: bool,
+    pending_stop: Option<String>,
     responses: Arc<Mutex<Vec<MenuResponse>>>,
 }
 
@@ -440,7 +441,7 @@ impl SessionMenuLauncher for ScriptedSessionMenu {
 }
 
 impl SessionMenu for ScriptedSessionMenu {
-    fn update(&mut self) -> Option<SessionMenuEntries> {
+    fn poll(&mut self) -> Option<SessionMenuEntries> {
         if std::mem::replace(&mut self.published, true) {
             return None;
         }
@@ -469,27 +470,27 @@ impl SessionMenu for ScriptedSessionMenu {
         ""
     }
 
-    fn command(
-        &mut self,
-        command: SessionMenuCommand<'_>,
-        selected: Option<&str>,
-    ) -> Result<SessionMenuAction> {
+    fn update(&mut self, command: SessionMenuCommand<'_>) -> Result<SessionMenuAction> {
         let response = match command {
-            SessionMenuCommand::Attach => MenuResponse::Attach(selected.unwrap().to_owned()),
-            SessionMenuCommand::Stop => {
+            SessionMenuCommand::Attach(id) => MenuResponse::Attach(id.to_owned()),
+            SessionMenuCommand::Stop(id) => {
+                self.pending_stop = Some(id.to_owned());
                 return Ok(SessionMenuAction::Confirm {
                     question: "Stop session?".into(),
                     warning: None,
                 });
             }
-            SessionMenuCommand::Create => {
+            SessionMenuCommand::Create(_) => {
                 return Ok(SessionMenuAction::Prompt {
                     label: "Name".into(),
                     text: String::new(),
                 });
             }
-            SessionMenuCommand::Confirm => MenuResponse::Confirm(selected.unwrap().to_owned()),
-            SessionMenuCommand::Cancel => MenuResponse::Cancel,
+            SessionMenuCommand::Confirm => MenuResponse::Confirm(self.pending_stop.take().unwrap()),
+            SessionMenuCommand::Cancel => {
+                self.pending_stop = None;
+                MenuResponse::Cancel
+            }
             SessionMenuCommand::Submit(text) => MenuResponse::Submit(text.to_owned()),
             _ => return Ok(SessionMenuAction::Continue),
         };
@@ -753,9 +754,10 @@ fn standalone_session_confirmation_requires_a_fresh_key_and_preserves_name_input
             None,
             key(KeyCode::Char('y')),
             Some(Event::Paste("y\n".into())),
-            key(KeyCode::Char('n')),
+            key(KeyCode::Esc),
             key(KeyCode::Char('d')),
             None,
+            key(KeyCode::Char('n')),
             key(KeyCode::Up),
             key(KeyCode::Enter),
             key(KeyCode::Char('c')),
@@ -800,7 +802,7 @@ fn an_open_session_confirmation_uses_the_current_workbench_bindings() {
         Box::new(menu),
         session_menu_registry().binding_catalog(),
     );
-    manager.frame(80, 24, HashMap::default(), false, None);
+    manager.update(80, 24);
     let press = |code| ReceivedInput::Key(KeyEvent::new(code, KeyModifiers::NONE));
     manager
         .event(press(KeyCode::Char('d')), 80, 24, 3, None)
@@ -840,7 +842,7 @@ struct RefreshingMenu {
 }
 
 impl SessionMenu for RefreshingMenu {
-    fn update(&mut self) -> Option<SessionMenuEntries> {
+    fn poll(&mut self) -> Option<SessionMenuEntries> {
         self.update.lock().unwrap().take()
     }
 
@@ -848,13 +850,9 @@ impl SessionMenu for RefreshingMenu {
         ""
     }
 
-    fn command(
-        &mut self,
-        command: SessionMenuCommand<'_>,
-        selected: Option<&str>,
-    ) -> Result<SessionMenuAction> {
-        if matches!(command, SessionMenuCommand::Attach) {
-            *self.attached.lock().unwrap() = selected.map(str::to_owned);
+    fn update(&mut self, command: SessionMenuCommand<'_>) -> Result<SessionMenuAction> {
+        if let SessionMenuCommand::Attach(id) = command {
+            *self.attached.lock().unwrap() = Some(id.to_owned());
         }
         Ok(SessionMenuAction::Continue)
     }
@@ -926,7 +924,7 @@ fn canceling_the_session_filter_restores_the_query_and_position_on_refreshed_row
         )
     };
 
-    frame(&mut manager);
+    manager.update(width, height);
     event(&mut manager, key(KeyCode::Char('/')).unwrap());
     event(&mut manager, Event::Paste("fleet".into()));
     event(&mut manager, key(KeyCode::Enter).unwrap());
@@ -949,7 +947,10 @@ fn canceling_the_session_filter_restores_the_query_and_position_on_refreshed_row
         rows: refreshed,
         preferred: None,
     });
-    assert_eq!(visible_workspaces(&frame(&mut manager)), ["item-00"]);
+    let previous = frame(&mut manager);
+    assert_eq!(visible_workspaces(&previous), ["item-00"]);
+    assert!(update.lock().unwrap().is_some());
+    manager.update(width, height);
 
     event(&mut manager, key(KeyCode::Esc).unwrap());
     let restored = frame(&mut manager);

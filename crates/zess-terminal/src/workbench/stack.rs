@@ -495,6 +495,7 @@ impl Workbench {
                 }
             }
         }
+        self.stack.reconcile_managers();
         self.restore_excerpts()
     }
 
@@ -780,6 +781,7 @@ impl Workbench {
             }
         }
         self.sync_git_stack();
+        self.stack.reconcile_managers();
         Ok(())
     }
 

@@ -73,6 +73,9 @@ pub use host::{
     validate_register_write,
 };
 
+mod data;
+pub use data::DataCommand;
+
 mod stack;
 pub use stack::{RowRange, StackCommand};
 

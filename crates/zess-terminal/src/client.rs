@@ -103,7 +103,13 @@ pub(super) fn run_client<C: Clipboard>(
             ui.show_notice(message);
         }
         screen.prepare_confirmation(terminal, editing, &mut connection, &mut session, &mut ui)?;
-        screen.render(terminal, &connection, &mut session, &mut ui, editing)?;
+        ui.dirty |= session
+            .workbench
+            .set_terminal_background(terminal.background_color());
+        if ui.dirty || !connection.attached() || screen.session_menu_active() {
+            screen.update_pages(&mut session, editing);
+            screen.render(terminal, &connection, &mut session, &mut ui, editing)?;
+        }
         if !connection.draining()
             && !session.detach.sent_on_connection()
             && let Some(active) = connection.synchronized_mut()
