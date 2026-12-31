@@ -67,6 +67,40 @@ fn click(workbench: &mut Workbench, state: &SessionSnapshot, frame: &Frame, colu
 }
 
 #[test]
+fn language_edits_ignore_the_original_text_under_right_column_padding() {
+    let (mut workbench, mut state, frame) = split();
+    state.buffers.push(editable_worktree_summary());
+    let (column, _) = hit(&frame, "current");
+    let (_, row) = hit(&frame, "removed Ω");
+    click(&mut workbench, &state, &frame, column, row);
+
+    assert!(workbench.code_action_target(&state).is_none());
+    let mut effects = Vec::new();
+    assert!(
+        workbench
+            .native(
+                zess_protocol::CODE_ACTION_COMMAND,
+                Value::Null,
+                &state,
+                &mut effects
+            )
+            .is_err()
+    );
+    assert!(effects.is_empty());
+
+    workbench.key("j", &state, 100).unwrap();
+    let query = workbench.code_action_target(&state).unwrap();
+    assert_eq!(query.source.pane.buffer_id, 7);
+    assert_eq!(
+        query.range,
+        zess_protocol::TextRange {
+            anchor: 14,
+            head: 15
+        }
+    );
+}
+
+#[test]
 fn review_quotes_track_the_source_when_the_right_column_visits_a_deletion() {
     let (mut workbench, state, frame) = split();
     let (column, _) = hit(&frame, "current");

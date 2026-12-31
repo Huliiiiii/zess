@@ -7,6 +7,36 @@ use zess_plugin::{
 use zess_ui::Display;
 
 #[test]
+fn a_review_draft_blocks_plugin_language_edits_to_the_file_underneath() {
+    let mut terminal = Terminal::document("first\nlast");
+    terminal.state.workspace_root = "/project".into();
+    let file = &mut terminal.state.buffers[0];
+    file.kind = BufferKind::Text {
+        path: Some("/project/main.rs".into()),
+    };
+    file.lsp.code_action = true;
+    terminal.render();
+    assert!(
+        terminal
+            .workbench
+            .code_action_target(&terminal.state)
+            .is_some()
+    );
+
+    terminal.native("comment");
+    let action = HostRequest::Action {
+        name: zess_protocol::CODE_ACTION_COMMAND.into(),
+        argument: Value::Null,
+    };
+    assert!(
+        terminal
+            .workbench
+            .apply_request(action, &terminal.state)
+            .is_err()
+    );
+}
+
+#[test]
 fn restoring_a_review_keeps_the_original_quote_and_the_reply_being_edited() {
     let mut terminal = Terminal::document("first\nlast");
     terminal.state.workspace_root = "/project".into();

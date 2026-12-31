@@ -697,6 +697,19 @@ impl Workbench {
         Some((comparison.active_baseline()?, comparison.pane))
     }
 
+    pub(super) fn git_worktree_pane(&self) -> Option<DocumentPane> {
+        let editor = self.git.as_ref()?.active_editor(self.active_pane()?)?;
+        let pane = editor.worktree_pane()?;
+        if editor.active_baseline().is_some()
+            || editor.awaiting_geometry(&self.documents)
+            || editor.cursor_on_fold_marker(&self.documents)
+            || self.git_project_selection_mode().is_some()
+        {
+            return None;
+        }
+        Some(pane)
+    }
+
     pub(super) fn git_file_reference_path(&self) -> Option<&str> {
         if !self.active_git_comparison() {
             return None;

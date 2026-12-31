@@ -85,6 +85,13 @@ impl Workbench {
             (PaneSurface::Document { buffer_id }, [edit]) if edit.buffer_id == buffer_id => {
                 return Vec::new();
             }
+            (PaneSurface::ProjectDiff | PaneSurface::Comparison, [edit])
+                if self
+                    .active_document(state)
+                    .is_some_and(|pane| pane.buffer_id == edit.buffer_id) =>
+            {
+                return Vec::new();
+            }
             (PaneSurface::Excerpts(id), [_]) => {
                 let page = &self.stack.excerpts[&id];
                 if let Some(project) = page.transaction_id()

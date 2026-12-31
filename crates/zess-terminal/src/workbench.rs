@@ -382,22 +382,30 @@ impl Workbench {
         else {
             return LanguageServerCapabilities::default();
         };
-        let editable = match self.active_surface() {
-            PaneSurface::Document { buffer_id } => buffer_id == pane.buffer_id,
-            PaneSurface::Excerpts(id) => self.excerpt_document(id) == Some(pane),
-            _ => false,
-        } && self
+        let surface = self.active_surface();
+        let writable = self
             .documents
             .text(pane.buffer_id)
             .is_some_and(|text| !text.readonly());
+        let file =
+            matches!(surface, PaneSurface::Document { buffer_id } if buffer_id == pane.buffer_id);
+        let workspace = self.workspace_available();
+        let editable = workspace
+            && writable
+            && !self.documents.is_reloading(pane.buffer_id)
+            && match surface {
+                PaneSurface::Excerpts(id) => self.excerpt_document(id) == Some(pane),
+                PaneSurface::Comparison | PaneSurface::ProjectDiff => {
+                    self.git_worktree_pane() == Some(pane)
+                }
+                _ => file,
+            };
 
         LanguageServerCapabilities {
-            definition: self.workspace_available() && buffer.lsp.definition,
-            references: self.workspace_available() && buffer.lsp.references,
+            definition: workspace && buffer.lsp.definition,
+            references: workspace && buffer.lsp.references,
             code_action: editable && buffer.lsp.code_action,
-            inlay_hints: editable
-                && matches!(self.active_surface(), PaneSurface::Document { .. })
-                && buffer.lsp.inlay_hints,
+            inlay_hints: writable && file && buffer.lsp.inlay_hints,
         }
     }
 
@@ -2936,7 +2944,7 @@ impl Workbench {
                 if name == zess_protocol::CODE_ACTION_COMMAND {
                     ensure!(
                         commands.code_action,
-                        "no language server supports code actions for this document"
+                        "code actions require an editable file with a language server that supports them"
                     );
                     self.documents
                         .text_for_view(pane)

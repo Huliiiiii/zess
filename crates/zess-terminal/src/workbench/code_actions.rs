@@ -45,12 +45,10 @@ impl Workbench {
             return None;
         }
         let pane = self.active_document(state)?;
-        if self.documents.is_reloading(pane.buffer_id)
-            || !matches!(
-                self.documents.mode(pane.buffer_id, pane.view_id),
-                Some("normal" | "select")
-            )
-            || !self.language_commands(pane, state).code_action
+        if !matches!(
+            self.documents.mode(pane.buffer_id, pane.view_id),
+            Some("normal" | "select")
+        ) || !self.language_commands(pane, state).code_action
         {
             return None;
         }

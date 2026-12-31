@@ -964,6 +964,22 @@ fn show_project_file(
     project_frame_with_deletion(workbench, state, baseline.trim_end_matches('\n'));
 }
 
+fn editable_worktree_summary() -> zess_protocol::BufferSummary {
+    zess_protocol::BufferSummary {
+        id: 7,
+        kind: BufferKind::Text {
+            path: Some("note.txt".into()),
+        },
+        modified: false,
+        deleted: false,
+        lsp: LanguageServerCapabilities {
+            code_action: true,
+            ..LanguageServerCapabilities::default()
+        },
+        diagnostics: None,
+    }
+}
+
 fn open_project_diff_for(files: &[&str]) -> (Workbench, SessionSnapshot) {
     let (workbench, state, _) = open_unstaged_project(files);
     (workbench, state)
