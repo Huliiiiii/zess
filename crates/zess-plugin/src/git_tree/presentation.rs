@@ -161,6 +161,7 @@ pub(super) fn file_row(file: &TreeFile<'_>, matches: &FileMatches, kind: TreeKin
         style: file.style().into(),
         depth: git_path.depth(),
         matches,
+        highlight: None,
     }
 }
 

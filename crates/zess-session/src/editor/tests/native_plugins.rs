@@ -893,7 +893,7 @@ fn commit_navigation_preserves_the_history_location_and_selected_commit_diff() {
             &[
                 "show",
                 "--no-patch",
-                "--format=%H%nAuthor: %an%nDate:   %aI%n%n%B",
+                "--format=%H%nAuthor: %an%nDate:   %aI%nPush:   Cannot determine status from local refs%n%n%B",
                 &old
             ]
         )

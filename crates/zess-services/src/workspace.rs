@@ -361,9 +361,7 @@ impl Workspace {
                 files,
                 render,
             } => self.query_diff_files(source, files, render.as_ref(), cancellation),
-            QueryRequest::Log {} => Ok(QueryResult::Log {
-                commits: self.repository()?.log(cancellation)?,
-            }),
+            QueryRequest::Log {} => Ok(QueryResult::Log(self.repository()?.log(cancellation)?)),
             QueryRequest::CommitFiles { commit } => Ok(QueryResult::CommitFiles(
                 self.repository()?.commit_file_list(commit, cancellation)?,
             )),

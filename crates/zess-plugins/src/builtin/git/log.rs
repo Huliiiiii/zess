@@ -1,25 +1,36 @@
 use super::*;
+use zess_git::{CommitLog, PushStatus};
 use zess_plugin::Navigation;
+use zess_ui::LabelHighlight;
 
 #[derive(Default)]
 pub(in crate::builtin) struct HistoryModel {
-    pub(super) commits: Vec<Commit>,
+    pub(super) log: CommitLog,
     pub(super) list: GitList,
 }
 
 impl HistoryModel {
     fn rows(&self, filter: &PathFilter) -> Vec<DisplayRow> {
-        self.commits
+        self.log
+            .commits
             .iter()
             .filter_map(|commit| {
-                let text = format!(
-                    "{} {}",
-                    &commit.oid[..8.min(commit.oid.len())],
-                    commit.message.lines().next().unwrap_or("")
-                );
+                let short = &commit.oid[..8.min(commit.oid.len())];
+                let title = commit.message.lines().next().unwrap_or("");
+                let text = format!("{short} {title}");
                 filter.is_match(&text).then(|| DisplayRow {
                     id: commit.oid.clone(),
+                    style: "ui.background".into(),
                     matches: filter.match_ranges(&text),
+                    highlight: match commit.push {
+                        PushStatus::Unknown => None,
+                        PushStatus::Unpushed => Some("git.unpushed"),
+                        PushStatus::Pushed => Some("git.pushed"),
+                    }
+                    .map(|style| LabelHighlight {
+                        range: 0..short.len(),
+                        style: style.into(),
+                    }),
                     text,
                     ..DisplayRow::default()
                 })
@@ -70,10 +81,10 @@ impl ListModel for HistoryModel {
         if let Some(result) =
             view.load_list(&mut self.list, services, &request, input, &mut output)?
         {
-            let QueryResult::Log { commits } = result else {
+            let QueryResult::Log(log) = result else {
                 bail!("Git query returned another kind of result")
             };
-            self.commits = commits;
+            self.log = log;
             self.list.totals = ChangeTotals::default();
         }
         let rows = self.rows(&view.filter);
@@ -99,10 +110,11 @@ impl ListModel for HistoryModel {
 
         let view_primary = primary_id.as_deref();
         let command_primary = command_primary(event, input, &mut output, |id| {
-            self.commits.iter().any(|commit| commit.oid == id)
+            self.log.commits.iter().any(|commit| commit.oid == id)
         });
         let (primary, preview_event) = preview_target(event, view_primary, command_primary);
         let commit = self
+            .log
             .commits
             .iter()
             .find(|commit| Some(commit.oid.as_str()) == primary);
@@ -123,6 +135,10 @@ impl ListModel for HistoryModel {
         if !matches!(self.list.result, LoadResult::Failed(_)) {
             let display = output.display.as_mut().unwrap();
             display.status = view.state.history.status(view_primary, display.loading);
+            let CommitLog { ahead, behind, .. } = self.log;
+            if ahead > 0 || behind > 0 {
+                display.status_data = json!({"git": {"ahead": ahead, "behind": behind}});
+            }
         }
         if matches!(event, Event::Open | Event::Edit)
             && let Some(oid) = command_primary

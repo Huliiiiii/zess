@@ -5,7 +5,7 @@ use super::super::{
 use super::*;
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc, time::Duration};
-use zess_git::{CommitFile, CommitFileStatus};
+use zess_git::{Commit, CommitFile, CommitFileStatus, CommitLog};
 use zess_plugin::{BufferPlugin, ItemSelection, Navigation, PluginContext};
 use zess_services::NativeServices;
 use zess_ui::Display;
@@ -53,6 +53,7 @@ fn commit(oid: &str) -> Commit {
         author: "author".into(),
         date: "2026-01-01".into(),
         message: "message".into(),
+        push: PushStatus::Unknown,
     }
 }
 
@@ -114,12 +115,14 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
     history.models.insert(
         1,
         HistoryModel {
-            commits: vec![commit(&first.oid), commit(&second.oid)],
+            log: CommitLog {
+                commits: vec![commit(&first.oid), commit(&second.oid)],
+                ..CommitLog::default()
+            },
             list: GitList {
                 result: LoadResult::Ready,
                 ..GitList::default()
             },
-            ..HistoryModel::default()
         },
     );
     history.views.active.insert(
@@ -132,6 +135,7 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
                     },
                     published: Some(HistorySummary {
                         commit: first.oid.clone(),
+                        push: PushStatus::Unknown,
                         info: vec![],
                         summary: vec![],
                         files: Some(CommitFileList {
@@ -215,12 +219,14 @@ fn history_omits_the_previous_commits_totals_while_the_selected_commit_loads() {
     history.models.insert(
         input.buffer_id,
         HistoryModel {
-            commits: vec![commit(&first.oid), commit(&second.oid)],
+            log: CommitLog {
+                commits: vec![commit(&first.oid), commit(&second.oid)],
+                ..CommitLog::default()
+            },
             list: GitList {
                 result: LoadResult::Ready,
                 ..GitList::default()
             },
-            ..HistoryModel::default()
         },
     );
     history.views.active.insert(
@@ -233,6 +239,7 @@ fn history_omits_the_previous_commits_totals_while_the_selected_commit_loads() {
                     },
                     published: Some(HistorySummary {
                         commit: first.oid,
+                        push: PushStatus::Unknown,
                         info: Vec::new(),
                         summary: Vec::new(),
                         files: None,
@@ -280,6 +287,7 @@ fn repeated_steps_at_the_same_commit_cancel_the_unpublished_summary() {
         },
         published: Some(HistorySummary {
             commit: "previous".into(),
+            push: PushStatus::Unknown,
             files: None,
             info: Vec::new(),
             totals: ChangeTotals::Unknown,
@@ -340,6 +348,7 @@ fn navigation_keeps_the_previous_commit_visible_until_the_last_selection_settles
     let mut preview = HistoryPreview {
         published: Some(HistorySummary {
             commit: "previous commit".into(),
+            push: PushStatus::Unknown,
             files: None,
             totals: ChangeTotals::Unknown,
             info: vec![DisplayRow {
@@ -510,6 +519,7 @@ fn an_empty_completed_source_clears_the_previous_commit() {
     let mut preview = HistoryPreview {
         published: Some(HistorySummary {
             commit: "previous commit".into(),
+            push: PushStatus::Unknown,
             files: None,
             totals: ChangeTotals::Unknown,
             info: vec![DisplayRow {

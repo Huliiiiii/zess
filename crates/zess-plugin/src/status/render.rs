@@ -95,6 +95,19 @@ impl Formatter<'_> {
         )
     }
 
+    fn history_items(&self) -> String {
+        let git = &self.context.plugin_status_data["git"];
+        [("ahead", "↑"), ("behind", "↓")]
+            .into_iter()
+            .filter_map(|(field, arrow)| {
+                let count = git[field].as_u64()?;
+                (count > 0).then(|| format!("{arrow}{count}"))
+            })
+            .chain(std::iter::once(self.items()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn pending(&self) -> String {
         let count = self.context.plugin_status_data["files"]["pending_count"]
             .as_u64()
@@ -326,6 +339,8 @@ impl Formatter<'_> {
                             .is_some_and(|err| !err.is_null() && err != false))
                 {
                     self.git()
+                } else if !show_git_totals {
+                    plain(self.history_items())
                 } else if matches!(ctx.content, StatusContent::Text { .. }) {
                     self.component("text")?
                 } else {

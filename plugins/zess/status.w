@@ -209,6 +209,21 @@ define : status-items context
       . 'selected : status-get context 'selected_count 0
       . 'items : status-get context 'item_count 0
 
+define : status-history-items context
+  let*
+    : data : status-get context 'plugin_status_data #f
+      git : status-get data 'git #f
+      ahead : status-get git 'ahead 0
+      behind : status-get git 'behind 0
+    string-append
+      if (> ahead 0)
+        string-append "↑" (to-string ahead) " "
+        . ""
+      if (> behind 0)
+        string-append "↓" (to-string behind) " "
+        . ""
+      status-items context
+
 define : status-text-position context
   if (status-get context 'position #f)
     status-format context 'text
@@ -256,7 +271,7 @@ define : default-statusline context
       if (hash? files)
         . ""
         status-plugin context
-      if history (status-items context) : status-text context
+      if history (status-history-items context) : status-text context
 
 %register-builtin-statusline-component 'mode status-mode-span
 %register-builtin-statusline-component 'title

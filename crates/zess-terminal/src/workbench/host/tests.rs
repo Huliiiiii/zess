@@ -25,6 +25,7 @@ fn review() -> SessionSnapshot {
                 id: "doc".into(),
                 text: "Chapter".into(),
                 matches: Vec::new(),
+                highlight: None,
                 prefix: Vec::new(),
                 cells: vec![vec![span("draft".into(), "comment")]],
                 style: "item".into(),

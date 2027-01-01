@@ -79,6 +79,8 @@ impl Palette {
                 ("modified", self.blue, None, &[]),
                 ("git.added", self.green, None, &[]),
                 ("git.deleted", self.red, None, &[]),
+                ("git.unpushed", self.blue, None, &[Bold]),
+                ("git.pushed", self.overlay2, None, &[]),
                 ("diff.filler", self.surface0, None, &[]),
                 ("diff.selection", self.teal, None, &[]),
                 ("diff.hunk", self.blue, None, &[]),

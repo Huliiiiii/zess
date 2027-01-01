@@ -85,6 +85,7 @@ fn render_items(
             id: row.id.clone(),
             text: row.text.clone(),
             matches: row.matches.clone(),
+            highlight: row.highlight.clone(),
             prefix: row.prefix.clone(),
             style: row.style.clone(),
             depth: row.depth,

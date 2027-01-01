@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zess_error::ErrorReport;
 use zess_git::{
-    Commit, CommitFile, CommitFileList, GitEntry, GitLineCountPhase, GitStatusRevision,
+    CommitFile, CommitFileList, GitEntry, GitLineCountPhase, GitStatusRevision,
     GitWorktreeSnapshot, GitWorktreeUpdate, LineStats,
 };
 use zess_plugin::{

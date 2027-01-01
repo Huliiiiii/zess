@@ -41,6 +41,12 @@ pub const fn tree_disclosure(expanded: bool) -> &'static str {
     if expanded { "▾ " } else { "▸ " }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LabelHighlight {
+    pub range: std::ops::Range<usize>,
+    pub style: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DisplayRow {
     pub id: String,
@@ -48,6 +54,8 @@ pub struct DisplayRow {
     /// Byte ranges of matches in `text`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<std::ops::Range<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<LabelHighlight>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefix: Vec<Span>,
     #[serde(default)]

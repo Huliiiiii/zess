@@ -7,7 +7,7 @@ use zess_plugin::{FileSnapshot, QueryWatch, SearchCursor, SearchMatch};
 
 use crate::DirectoryEntry;
 use zess_git::{
-    Commit, CommitFileList, DiffSide, DiffSource, DiffTarget, GitDecoration, GitDiff, GitEntry,
+    CommitFileList, CommitLog, DiffSide, DiffSource, DiffTarget, GitDecoration, GitDiff, GitEntry,
     GitWorktreeSnapshot,
 };
 
@@ -204,9 +204,7 @@ pub enum QueryResult {
         #[serde(skip_serializing_if = "Option::is_none")]
         path_warning: Option<String>,
     },
-    Log {
-        commits: Vec<Commit>,
-    },
+    Log(CommitLog),
     CommitFiles(CommitFileList),
     Snapshot {
         snapshot: FileSnapshot,

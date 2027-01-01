@@ -446,12 +446,31 @@ pub struct WorktreeStatus {
     pub line_count_error: Option<anyhow::Error>,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct CommitLog {
+    pub commits: Vec<Commit>,
+    #[serde(skip)]
+    pub ahead: usize,
+    #[serde(skip)]
+    pub behind: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PushStatus {
+    #[default]
+    Unknown,
+    Unpushed,
+    Pushed,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Commit {
     pub oid: String,
     pub author: String,
     pub date: String,
     pub message: String,
+    #[serde(skip)]
+    pub push: PushStatus,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -683,14 +702,16 @@ impl Repository {
         Ok(git_query_output(output, &query)?.is_some())
     }
 
-    pub fn log(&self, cancellation: &impl Execution) -> Result<Vec<Commit>> {
-        if self.head_oid(cancellation)?.is_none() {
-            return Ok(Vec::new());
-        }
-        let output = self.git_checked(
-            &["log", "--format=%H%x00%an%x00%aI%x00%B", "-z"],
+    pub fn log(&self, cancellation: &impl Execution) -> Result<CommitLog> {
+        let Some(head) = self.head_oid(cancellation)? else {
+            return Ok(CommitLog::default());
+        };
+        let output = self.history_query(
+            &["log", "--format=%H%x00%an%x00%aI%x00%B", "-z", &head, "--"],
             cancellation,
         )?;
+        let comparison = self.compare_push_target(&head, cancellation).ok();
+        cancellation.check()?;
         let mut fields = output.split(|byte| *byte == 0);
         let mut commits = Vec::new();
         while let Some(oid) = fields.next().filter(|field| !field.is_empty()) {
@@ -700,14 +721,75 @@ impl Repository {
                         .to_owned(),
                 )
             };
+            let oid = std::str::from_utf8(oid)?;
+            let push = match &comparison {
+                None => PushStatus::Unknown,
+                Some((unpushed, _)) if unpushed.contains(oid) => PushStatus::Unpushed,
+                Some(_) => PushStatus::Pushed,
+            };
             commits.push(Commit {
-                oid: std::str::from_utf8(oid)?.to_owned(),
+                oid: oid.to_owned(),
                 author: next()?,
                 date: next()?,
                 message: next()?,
+                push,
             });
         }
-        Ok(commits)
+        let (ahead, behind) =
+            comparison.map_or((0, 0), |(unpushed, behind)| (unpushed.len(), behind));
+        Ok(CommitLog {
+            commits,
+            ahead,
+            behind,
+        })
+    }
+
+    fn compare_push_target(
+        &self,
+        head: &str,
+        cancellation: &impl Execution,
+    ) -> Result<(HashSet<String>, usize)> {
+        let target = self.history_query(
+            &["rev-parse", "--verify", "--quiet", "@{push}"],
+            cancellation,
+        )?;
+        let target = commit_oid(std::str::from_utf8(&target)?.trim_end())?;
+        let output = self.history_query(
+            &[
+                "rev-list",
+                "--left-right",
+                &format!("{head}...{target}"),
+                "--",
+            ],
+            cancellation,
+        )?;
+        let mut unpushed = HashSet::new();
+        let mut behind = 0;
+        for line in std::str::from_utf8(&output)?.lines() {
+            if let Some(oid) = line.strip_prefix('<') {
+                unpushed.insert(commit_oid(oid)?.to_owned());
+            } else if let Some(oid) = line.strip_prefix('>') {
+                commit_oid(oid)?;
+                behind += 1;
+            } else {
+                bail!("invalid git rev-list record");
+            }
+        }
+        Ok((unpushed, behind))
+    }
+
+    fn history_query(&self, args: &[&str], cancellation: &impl Execution) -> Result<Vec<u8>> {
+        let mut command = self.git_command();
+        command.env("GIT_NO_LAZY_FETCH", "1").args(args);
+        let output = cancellation.output(&command)?;
+        if !output.status.success() {
+            bail!(
+                "git {}: {}",
+                args[0],
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(output.stdout)
     }
 
     pub fn commit_file_list(

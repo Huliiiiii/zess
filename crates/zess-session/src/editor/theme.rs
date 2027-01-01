@@ -148,6 +148,19 @@ impl Theme {
                     &mut styles,
                     &[
                         ("diff.filler", StyleColor::Indexed(8), None, &[]),
+                        (
+                            "git.unpushed",
+                            StyleColor::Indexed(14),
+                            None,
+                            &[StyleAttribute::Bold],
+                        ),
+                        ("git.pushed", StyleColor::Indexed(8), None, &[]),
+                        (
+                            "selection.git.pushed",
+                            StyleColor::Indexed(7),
+                            Some(StyleColor::Indexed(8)),
+                            &[],
+                        ),
                         (WRAP_INDICATOR_STYLE, StyleColor::Indexed(8), None, &[]),
                     ],
                 );

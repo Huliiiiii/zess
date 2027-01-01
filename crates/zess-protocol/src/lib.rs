@@ -590,6 +590,8 @@ pub struct SemanticRow {
     /// Byte ranges of matches in `text`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<std::ops::Range<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<zess_ui::LabelHighlight>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefix: Vec<Span>,
     pub cells: Vec<Vec<Span>>,

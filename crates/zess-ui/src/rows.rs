@@ -321,7 +321,13 @@ pub fn item_label(
     style: &RowStyle<'_>,
     jump: Option<&crate::ItemJump>,
 ) -> Vec<Span> {
-    render_label(row, style, jump, None)
+    if let Some(highlight) = &row.highlight
+        && row.text.get(highlight.range.clone()).is_some()
+    {
+        style.item_label_with_style(row, jump, highlight.range.clone(), &highlight.style)
+    } else {
+        render_label(row, style, jump, None)
+    }
 }
 
 fn render_label(

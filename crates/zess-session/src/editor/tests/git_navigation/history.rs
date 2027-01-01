@@ -37,7 +37,7 @@ fn commit_info(fixture: &Fixture, oid: &str) -> String {
         &[
             "show",
             "--no-patch",
-            "--format=%H%nAuthor: %an%nDate:   %aI%n%n%B",
+            "--format=%H%nAuthor: %an%nDate:   %aI%nPush:   Cannot determine status from local refs%n%n%B",
             oid,
         ],
     )
@@ -189,6 +189,68 @@ fn open_history_preview(fixture: &Fixture) -> (Session, ViewId) {
     open_history(&mut session);
     let source = session.client_state.focus;
     (session, source)
+}
+
+#[test]
+fn history_compares_the_push_target_and_refreshes_the_same_commit_after_a_push() {
+    let fixture = history_preview_fixture();
+    git(&fixture, &["branch", "-M", "main"]);
+    git(&fixture, &["remote", "add", "origin", "."]);
+    git(&fixture, &["remote", "add", "fork", "."]);
+    git(
+        &fixture,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    git(&fixture, &["branch", "--set-upstream-to=origin/main"]);
+    git(&fixture, &["config", "remote.pushDefault", "fork"]);
+    git(&fixture, &["config", "push.default", "current"]);
+    let other = git(
+        &fixture,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD^", "-m", "remote"],
+    );
+    git(&fixture, &["update-ref", "refs/remotes/fork/main", &other]);
+
+    let (mut session, source) = open_history_preview(&fixture);
+    let rows = &session.client_state.views[&source].location.display.rows;
+    let tip = rows[0].highlight.as_ref().unwrap();
+    assert_eq!(tip.range, 0..8);
+    assert_eq!(tip.style, "git.unpushed");
+    assert_eq!(rows[1].highlight.as_ref().unwrap().style, "git.pushed");
+    assert!(
+        pane_rows(&session, source, "commit-info")
+            .iter()
+            .any(|row| row.text == "Push:   Not pushed")
+    );
+    let status = view_snapshot(&mut session, source).statusline.unwrap();
+    assert_eq!(
+        status
+            .right
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>(),
+        "↑1 ↓1 1 selected / 2 items"
+    );
+
+    git(&fixture, &["update-ref", "refs/remotes/fork/main", "HEAD"]);
+    session.command("git.history.refresh").unwrap();
+    settle(&mut session);
+    let row = selected_row(&session, source);
+    assert_eq!(row.id, git(&fixture, &["rev-parse", "HEAD"]));
+    assert_eq!(row.highlight.as_ref().unwrap().style, "git.pushed");
+    assert!(
+        !pane_rows(&session, source, "commit-info")
+            .iter()
+            .any(|row| row.text.starts_with("Push:"))
+    );
+    let status = view_snapshot(&mut session, source).statusline.unwrap();
+    assert_eq!(
+        status
+            .right
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>(),
+        "1 selected / 2 items"
+    );
 }
 
 #[test]

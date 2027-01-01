@@ -1936,6 +1936,7 @@ fn the_display_updates_a_view_row_from_the_session_delta() {
                 id: "entry".into(),
                 text: "cached-one".into(),
                 matches: Vec::new(),
+                highlight: None,
                 prefix: Vec::new(),
                 cells: Vec::new(),
                 style: String::new(),

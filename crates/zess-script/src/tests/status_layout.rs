@@ -95,6 +95,36 @@ register-statusline "custom"
 }
 
 #[test]
+fn history_status_omits_zero_counts_in_both_renderers() {
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
+    let config = runtime.configuration().bindings.status;
+    for (ahead, behind, expected) in [(0, 0, ""), (2, 0, "↑2 "), (0, 3, "↓3 "), (2, 3, "↑2 ↓3 ")]
+    {
+        let context = StatusContext {
+            kind: "git-history".into(),
+            plugin_status_data: serde_json::json!({"git": {"ahead": ahead, "behind": behind}}),
+            content: StatusContent::Items {
+                selection_count: 1,
+                item_count: 4,
+                primary: None,
+            },
+            ..Default::default()
+        };
+        let local = config.format_local("default", &context).unwrap();
+        let script = runtime.format_statusline("default", &context).unwrap();
+        for line in [local, script] {
+            assert_eq!(
+                line.right
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>(),
+                format!("{expected}1 selected / 4 items")
+            );
+        }
+    }
+}
+
+#[test]
 fn git_sidebar_status_keeps_the_title_separate_from_totals_at_narrow_widths() {
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     let config = runtime.configuration().bindings.status;

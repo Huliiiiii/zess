@@ -69,6 +69,8 @@ pub(super) fn apply(
             ("modified", MODIFIED, None, &[]),
             ("git.added", rgb(ADDED), None, &[]),
             ("git.deleted", rgb(DELETED), None, &[]),
+            ("git.unpushed", ACCENT, None, &[Bold]),
+            ("git.pushed", MUTED, None, &[]),
             ("diff.filler", STATUS_BAR, None, &[]),
             ("diff.selection", ACCENT, None, &[]),
             ("diff.hunk", ACCENT, None, &[]),

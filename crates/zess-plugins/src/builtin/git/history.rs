@@ -1,7 +1,7 @@
 use std::{fmt::Write, time::Instant};
 
 use anyhow::{Context, Result, bail};
-use zess_git::{Commit, CommitFileList, DiffTarget, LineStats};
+use zess_git::{Commit, CommitFileList, DiffTarget, LineStats, PushStatus};
 use zess_plugin::{
     HostRequest, PluginInput, PluginOutput, PreviewContent, PreviewLayout, PreviewPane,
 };
@@ -22,6 +22,7 @@ mod tests;
 
 struct HistorySummary {
     commit: String,
+    push: PushStatus,
     info: Vec<DisplayRow>,
     summary: Vec<DisplayRow>,
     files: Option<CommitFileList>,
@@ -104,6 +105,7 @@ impl HistorySummary {
         }
         Self {
             commit: oid,
+            push: commit.map_or(PushStatus::Unknown, |commit| commit.push),
             info: Self::commit_info(commit),
             summary: summary_rows,
             files: Some(list),
@@ -114,6 +116,7 @@ impl HistorySummary {
     fn failed(oid: String, commit: Option<&Commit>, error: &anyhow::Error) -> Self {
         Self {
             commit: oid,
+            push: commit.map_or(PushStatus::Unknown, |commit| commit.push),
             info: Self::commit_info(commit),
             summary: vec![DisplayRow {
                 text: format!("{error:#}"),
@@ -141,8 +144,21 @@ impl HistorySummary {
                     text: format!("Date:   {}", commit.date),
                     ..DisplayRow::default()
                 },
-                DisplayRow::default(),
             ];
+            match commit.push {
+                PushStatus::Pushed => {}
+                PushStatus::Unpushed => rows.push(DisplayRow {
+                    text: "Push:   Not pushed".into(),
+                    style: "git.unpushed".into(),
+                    ..DisplayRow::default()
+                }),
+                PushStatus::Unknown => rows.push(DisplayRow {
+                    text: "Push:   Cannot determine status from local refs".into(),
+                    style: "comment".into(),
+                    ..DisplayRow::default()
+                }),
+            }
+            rows.push(DisplayRow::default());
             rows.extend(commit.message.lines().map(|line| DisplayRow {
                 text: line.to_owned(),
                 ..DisplayRow::default()
@@ -329,6 +345,15 @@ impl HistoryPreview {
         changed |= self.source_loading != loading;
         self.source_loading = loading;
         changed |= self.poll(services, commit, now)?;
+        if let Some(summary) = &mut self.published
+            && let Some(commit) = commit
+            && summary.commit == commit.oid
+            && summary.push != commit.push
+        {
+            summary.push = commit.push;
+            summary.info = HistorySummary::commit_info(Some(commit));
+            changed = true;
+        }
         let loading = !matches!(self.state, QueryState::Idle { .. });
         if matches!(
             self.presentation,

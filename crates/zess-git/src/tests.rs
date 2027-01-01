@@ -559,7 +559,7 @@ fn read_only_queries_do_not_run_required_worktree_filters() {
         .diff("file", None, Some(DiffSide::Unstaged), &Execute)
         .unwrap();
     assert!(diff.contains("-baseline\n+modified\n"), "{diff}");
-    let commits = repository.log(&Execute).unwrap();
+    let commits = repository.log(&Execute).unwrap().commits;
     assert_eq!(commits.len(), 1);
     let files = repository.commit_files(&commits[0].oid, &Execute).unwrap();
     assert_eq!(files.len(), 1);
