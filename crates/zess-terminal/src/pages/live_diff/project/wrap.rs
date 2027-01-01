@@ -203,7 +203,13 @@ impl Editor {
             return;
         };
         let original = &self.published.index;
-        let columns = Columns::new(area, layout, original.line_count(), current.line_count());
+        let columns = Columns::new(
+            area,
+            layout,
+            original.line_count(),
+            current.line_count(),
+            self.section_logical_len(documents, layout),
+        );
         let key = WrapKey {
             layout,
             widths: columns.widths(),

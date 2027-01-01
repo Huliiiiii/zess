@@ -791,6 +791,7 @@ impl Workbench {
         frame: &mut Frame,
         area: PreviewArea,
         focused: bool,
+        state: &SessionSnapshot,
     ) {
         let loading = self
             .statuslines
@@ -804,13 +805,21 @@ impl Workbench {
         } else {
             ""
         };
+        let (_, _, options) = text_view_options(state, pane, config);
         self.git
             .as_mut()
             .unwrap()
             .comparison
             .as_mut()
             .unwrap()
-            .render(frame, area, focused, &mut self.documents, loading);
+            .render(
+                frame,
+                area,
+                focused,
+                &mut self.documents,
+                loading,
+                Some(options),
+            );
     }
 
     pub(super) fn git_mouse(

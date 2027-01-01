@@ -1,5 +1,5 @@
 use super::*;
-use crate::multi_buffer::render_lines;
+use crate::multi_buffer::{LinePositions, render_lines};
 use zess_plugin::ProjectDiffFoldCommand;
 use zess_protocol::workspace_view::SectionPosition;
 
@@ -458,6 +458,14 @@ pub(crate) struct SectionViewport {
     pub(crate) layout: Layout,
     pub(crate) file_side: Option<DiffSide>,
     pub(crate) filler_char: char,
+    pub(crate) line_numbers: LineNumbers,
+}
+
+#[derive(Default)]
+struct SectionNumbers {
+    original: LinePositions,
+    current: LinePositions,
+    numbering: LineNumbers,
 }
 
 struct Columns {
@@ -468,17 +476,17 @@ struct Columns {
 }
 
 impl Columns {
-    fn new(body: PreviewArea, layout: Layout, old: usize, current: usize) -> Self {
+    fn new(body: PreviewArea, layout: Layout, old: usize, current: usize, logical: usize) -> Self {
         let (old_area, current_area) = match layout {
             Layout::Split => body.split_preview(),
             Layout::Unified => (body, body),
         };
         let digits_for = |lines| {
-            if layout == Layout::Split {
+            logical.max(if layout == Layout::Split {
                 lines
             } else {
                 old.max(current)
-            }
+            })
         };
         Self {
             old_area,
@@ -1835,6 +1843,42 @@ impl Editor {
         runs
     }
 
+    fn section_numbers(
+        &self,
+        documents: &Documents,
+        viewport: SectionViewport,
+        selection: Option<&SectionSelection>,
+    ) -> SectionNumbers {
+        let mut result = SectionNumbers::default();
+        let LineNumbers::Relative(line) = viewport.line_numbers else {
+            return result;
+        };
+        let layout = viewport.layout;
+        let side = match selection {
+            Some(SectionSelection::Source { source, .. }) => Some(*source),
+            Some(SectionSelection::Unified { layout, .. }) => {
+                (*layout == Layout::Split).then_some(SectionSource::Current)
+            }
+            None => self.split_side(layout),
+        };
+        let mut first = 0;
+        for (side, lines) in self.visible_runs(documents, layout, side, None) {
+            let positions = match side {
+                SectionSource::Baseline => &mut result.original,
+                SectionSource::Current => &mut result.current,
+            };
+            let count = lines.len();
+            positions.push(lines, first);
+            first += count;
+        }
+        result.numbering = if self.focus.is_baseline() {
+            result.original.anchored_at(line)
+        } else {
+            result.current.anchored_at(line)
+        };
+        result
+    }
+
     pub(crate) fn selection_crosses_gap(
         &self,
         documents: &Documents,
@@ -2244,10 +2288,16 @@ impl Editor {
             viewport.layout,
             self.published.index.line_count(),
             current_lines,
+            self.section_logical_len(documents, viewport.layout),
         );
         let split = viewport.layout == Layout::Split;
         let stale = self.awaiting_geometry(documents);
         let comparison_ready = self.published.matches(displayed);
+        let numbers = if section_focused && !stale {
+            self.section_numbers(documents, viewport, selection)
+        } else {
+            SectionNumbers::default()
+        };
         let rows = viewport.project_rows(self, current_lines);
         let unified_rows = (!split).then(|| {
             rows.iter()
@@ -2451,9 +2501,10 @@ impl Editor {
                 })
             });
             let diff = self.published.section_diff.as_ref().filter(|_| row.changed);
-            for (line, output, hit, width, gutter, change) in [
+            for (line, positions, output, hit, width, gutter, change) in [
                 (
                     row.original,
+                    &numbers.original,
                     &mut before,
                     old_hit.as_deref(),
                     old_area.width,
@@ -2462,6 +2513,7 @@ impl Editor {
                 ),
                 (
                     row.current,
+                    &numbers.current,
                     &mut after,
                     current_hit.as_deref(),
                     current_area.width,
@@ -2484,7 +2536,15 @@ impl Editor {
                     }
                     continue;
                 };
-                let number = (!row.continuation).then_some(line);
+                let number = (!row.continuation).then(|| {
+                    let position = if !split && !row.changed {
+                        row.current
+                            .and_then(|current| numbers.current.position(current))
+                    } else {
+                        positions.position(line)
+                    };
+                    position.map_or(line + 1, |pos| numbers.numbering.number_at(line + 1, pos))
+                });
                 if comparison_ready && let (Some(diff), Some(hit)) = (diff, hit) {
                     let ranges = diff.inline_change(row.replacement_start, line, change);
                     change.with_marker(marker).paint_ranges(

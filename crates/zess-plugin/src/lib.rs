@@ -85,7 +85,7 @@ pub use layout::{Direction, GitLayoutOptions, PaneCommand, Placement};
 mod options;
 pub use options::{
     Configuration, DEFAULT_PREVIEW_DEBOUNCE, DEFAULT_WRAP_INDICATOR, DirectoryPage, EditorOptions,
-    OnClientExit, text_inlay_hints, text_soft_wrap, text_wrap_indicator,
+    LineNumberStyle, OnClientExit, text_inlay_hints, text_soft_wrap, text_wrap_indicator,
 };
 
 mod status;

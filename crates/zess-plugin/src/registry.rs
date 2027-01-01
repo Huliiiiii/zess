@@ -577,6 +577,19 @@ impl<H> Registry<H> {
             return Err(anyhow!("gutter must be a boolean"));
         }
         if matches!(kind, Some("text") | None) {
+            if let Some(modes) = options.get("line-number") {
+                let modes = modes
+                    .as_object()
+                    .context("line-number must be an object keyed by mode")?;
+                for (mode, value) in modes {
+                    if mode.trim().is_empty() {
+                        return Err(anyhow!("line-number requires a mode name"));
+                    }
+                    crate::LineNumberStyle::parse(value).with_context(|| {
+                        format!("line-number.{mode} must be absolute or relative")
+                    })?;
+                }
+            }
             for key in ["soft-wrap", "inlay-hints"] {
                 if options.get(key).is_some_and(|value| !value.is_boolean()) {
                     return Err(anyhow!("{key} must be a boolean"));

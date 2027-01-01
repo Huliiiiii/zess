@@ -8,9 +8,11 @@ use zess_ui::{Frame, FrameRow, MouseEvent, MouseKind, fit};
 
 use super::{Documents, ExcerptView, File, Range, SectionPosition, Source};
 use crate::{
-    multi_buffer::{FileHeader, SectionLayout, VisibleSection, file_header, render_lines},
+    multi_buffer::{
+        FileHeader, LinePositions, SectionLayout, VisibleSection, file_header, render_lines,
+    },
     presentation::{
-        ChangedLine, InlineChange, gutter_width, header_style, line_number_text,
+        ChangedLine, InlineChange, LineNumbers, gutter_width, header_style, line_number_text,
         paint_source_ranges,
     },
     statusline::{Statuslines, loading_text},
@@ -47,6 +49,8 @@ struct Drag {
 struct Layout<'a> {
     rows: Vec<Row>,
     numbers: usize,
+    positions: LinePositions,
+    numbering: LineNumbers,
     marker: usize,
     results: bool,
     width: usize,
@@ -102,6 +106,7 @@ impl<'a> Layout<'a> {
         documents: &Documents,
         width: usize,
         results: bool,
+        focused: bool,
         state: &'a SessionSnapshot,
         config: Option<&'a StatusConfig>,
     ) -> Self {
@@ -113,25 +118,46 @@ impl<'a> Layout<'a> {
         let mut layout = Self {
             rows: Vec::new(),
             numbers,
+            positions: LinePositions::default(),
+            numbering: LineNumbers::Absolute,
             marker,
             results,
             indicator,
             width: width - marker - numbers,
         };
         if let Some(text) = documents.text(file.pane.buffer_id) {
-            layout.project(file, text);
+            let pane = file.pane;
+            let cursor = documents
+                .mode(pane.buffer_id, pane.view_id)
+                .map_or_default(|mode| {
+                    LineNumbers::new(
+                        Some(options),
+                        mode,
+                        focused && numbers > 0,
+                        text.view(pane.view_id).cursor().0,
+                    )
+                });
+            layout.project(file, text, matches!(cursor, LineNumbers::Relative(_)));
+            if let LineNumbers::Relative(line) = cursor {
+                layout.numbering = layout.positions.anchored_at(line);
+            }
         }
         layout
     }
 
-    fn project(&mut self, file: &File, text: &TextBuffer) {
+    fn project(&mut self, file: &File, text: &TextBuffer, relative: bool) {
         let prefix = self
             .indicator
             .map(|indicator| wrap_indicator_width(indicator, self.width));
+        let mut first = 0;
         for lines in file.excerpts(text) {
             if !self.rows.is_empty() {
                 self.rows.push(Row::Separator);
             }
+            if relative {
+                self.positions.push(lines.clone(), first);
+            }
+            first += lines.len();
             for line in lines {
                 let mut start = text.line_to_char(line);
                 let end = text.line_to_char(line + 1);
@@ -260,7 +286,12 @@ impl<'a> Layout<'a> {
             if self.numbers > 0 {
                 let label = number.map_or_else(
                     || " ".repeat(self.numbers),
-                    |line| line_number_text(line + 1, self.numbers),
+                    |line| {
+                        let display = self.positions.position(line).map_or(line + 1, |position| {
+                            self.numbering.number_at(line + 1, position)
+                        });
+                        line_number_text(display, self.numbers)
+                    },
                 );
                 let current = focused && number == Some(text.view(view).cursor().0);
                 row.spans.insert(
@@ -316,12 +347,14 @@ impl ExcerptView {
             .buffer
             .documents()
             .iter()
-            .map(|file| {
+            .enumerate()
+            .map(|(index, file)| {
                 Layout::new(
                     file,
                     documents,
                     area.width,
                     self.is_results(),
+                    focused && self.active == index,
                     state,
                     config,
                 )

@@ -27,7 +27,11 @@ fn split() -> (Workbench, SessionSnapshot, Frame) {
 
 #[test]
 fn vertical_motion_skips_replacement_padding_and_returns_to_the_current_column() {
-    let (mut workbench, state, _) = split();
+    let (mut workbench, mut state, _) = split();
+    state.text_options = serde_json::json!({"line-number": {"normal": "relative"}});
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    let (column, row) = hit(&frame, "removed Ω");
+    assert_eq!(span_at(&frame, column - 2, row).text.trim(), "3");
     let pane = workbench.active_pane().unwrap();
     for _ in 0..3 {
         workbench.key("l", &state, 100).unwrap();

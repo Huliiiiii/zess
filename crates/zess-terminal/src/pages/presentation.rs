@@ -29,7 +29,7 @@ use super::{
     live_diff::{Layout, SectionSource},
 };
 use crate::items::ItemView;
-use crate::presentation::{gutter_width, header_style, line_number_text};
+use crate::presentation::{LineNumbers, gutter_width, header_style, line_number_text};
 use crate::statusline::{LoadingScope, Statuslines, Target, loading_text};
 use crate::workbench::JumpRestore;
 
@@ -573,7 +573,8 @@ impl Pane {
             height: self.viewport.height,
             ..area
         };
-        self.render_content(&mut rows, body, focused, wrap, options);
+        let text_options = config.and_then(|config| config.view_options.get("text"));
+        self.render_content(&mut rows, body, focused, wrap, options, text_options);
         rows.resize_with(area.height - status_height, FrameRow::default);
         let status = (status_height > 0).then(|| {
             let (mode, content) = self.content.status();
@@ -615,6 +616,7 @@ impl Pane {
         focused: bool,
         wrap: bool,
         options: Option<&Value>,
+        text_options: Option<&Value>,
     ) {
         let height = area.height;
         match &mut self.content {
@@ -628,18 +630,20 @@ impl Pane {
                         ..area
                     };
                     let render = buffer.render(PREVIEW_VIEW, body.width, body.height, focused);
-                    let line = buffer.view(PREVIEW_VIEW).cursor().0;
-                    self.viewport.horizontal_scroll = buffer.view(PREVIEW_VIEW).horizontal_scroll();
+                    let view = buffer.view(PREVIEW_VIEW);
+                    let line = view.cursor().0;
+                    let numbers = LineNumbers::new(text_options, view.mode(), focused, line);
+                    self.viewport.horizontal_scroll = view.horizontal_scroll();
                     let scroll = render.scroll;
                     let text_rows = self.apply_text_render(body, render);
                     for (i, mut row) in text_rows.into_iter().enumerate() {
-                        let number = scroll + i + 1;
+                        let source = scroll + i;
                         if gutter > 0 {
                             row.spans.insert(
                                 0,
                                 span(
-                                    line_number_text(number, gutter),
-                                    if focused && line + 1 == number {
+                                    line_number_text(numbers.number(source), gutter),
+                                    if focused && line == source {
                                         "linenr.current"
                                     } else {
                                         "linenr"
@@ -689,7 +693,7 @@ impl Pane {
             }
             Content::Diff(diff) => {
                 let text = if self.interactive {
-                    diff.render_text(area, &mut self.viewport, focused, options)
+                    diff.render_text(area, &mut self.viewport, focused, options, text_options)
                 } else {
                     None
                 };

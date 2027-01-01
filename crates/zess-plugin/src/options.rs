@@ -6,6 +6,31 @@ use serde_json::Value;
 pub const DEFAULT_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 pub const DEFAULT_WRAP_INDICATOR: &str = "↪ ";
 
+#[derive(Default, PartialEq)]
+pub enum LineNumberStyle {
+    #[default]
+    Absolute,
+    Relative,
+}
+
+impl LineNumberStyle {
+    pub(crate) fn parse(value: &Value) -> Option<Self> {
+        match value.as_str()? {
+            "absolute" => Some(Self::Absolute),
+            "relative" => Some(Self::Relative),
+            _ => None,
+        }
+    }
+
+    pub fn for_mode(options: Option<&Value>, mode: &str) -> Self {
+        options
+            .and_then(|options| options.get("line-number"))
+            .and_then(|modes| modes.get(mode))
+            .and_then(Self::parse)
+            .unwrap_or_default()
+    }
+}
+
 pub fn text_inlay_hints(kind: &str, options: Option<&Value>) -> bool {
     kind == "text"
         && options.and_then(|options| options.get("inlay-hints")) == Some(&Value::Bool(true))

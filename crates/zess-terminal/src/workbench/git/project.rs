@@ -1224,6 +1224,17 @@ impl ProjectDiff {
         self.text_selection.is_some()
     }
 
+    fn selection_mode(&self) -> Option<&str> {
+        self.navigation
+            .as_ref()
+            .and_then(navigation::PendingMotion::selection_mode)
+            .or_else(|| {
+                self.text_selection
+                    .as_ref()
+                    .map(|selection| selection.mode.as_str())
+            })
+    }
+
     fn active_source(&self, documents: &Documents) -> Option<(SectionSource, usize)> {
         self.active_editor()?.section_point(documents)
     }
@@ -3060,9 +3071,21 @@ impl ProjectDiff {
             if body.height == 0 {
                 continue;
             }
+            let section_focused = self.active == file && focused;
+            let line_numbers = if section_focused
+                && let Some(editor) = self.editor(file)
+                && let Some(view) = editor.active_view(documents)
+            {
+                let (_, _, options) = text_view_options(state, editor.pane, config);
+                let mode = self.selection_mode().unwrap_or_else(|| view.mode());
+                crate::presentation::LineNumbers::new(Some(options), mode, focused, view.cursor().0)
+            } else {
+                crate::presentation::LineNumbers::Absolute
+            };
             let viewport = SectionViewport {
                 body,
                 filler_char,
+                line_numbers,
                 first_display_row: section.first_display_row,
                 layout,
                 file_side: self.pending_file_side(file, pages),
@@ -3072,7 +3095,6 @@ impl ProjectDiff {
             };
             let revision = self.revision(&key.1.path);
             let selected = self.section_selection(file, documents);
-            let section_focused = self.active == file && focused;
             if !self.retained(file)
                 && let Some(path) = self.combined_path(file).map(str::to_owned)
                 && let Some(combined) = self.combined.get_mut(&path)
@@ -3364,17 +3386,7 @@ impl Workbench {
         if !self.active_git_project() {
             return None;
         }
-        let project = self.git.as_ref()?.project()?;
-        project
-            .navigation
-            .as_ref()
-            .and_then(navigation::PendingMotion::selection_mode)
-            .or_else(|| {
-                project
-                    .text_selection
-                    .as_ref()
-                    .map(|selection| selection.mode.as_str())
-            })
+        self.git.as_ref()?.project()?.selection_mode()
     }
 
     pub(super) fn git_project_dragging(&self) -> bool {
@@ -4439,14 +4451,7 @@ impl Workbench {
                     .and_then(|pane| self.documents.modified(pane.buffer_id))
                     .unwrap_or(false),
                 width: area.width,
-                mode: Some(
-                    if project.has_text_selection() {
-                        "select"
-                    } else {
-                        mode
-                    }
-                    .into(),
-                ),
+                mode: Some(project.selection_mode().unwrap_or(mode).into()),
                 options: options.clone(),
                 content,
                 ..StatusContext::default()

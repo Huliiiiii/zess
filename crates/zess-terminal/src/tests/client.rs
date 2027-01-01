@@ -307,6 +307,7 @@ fn view_state(kind: BufferKind, content: ViewContent, scopes: &[&str]) -> Sessio
         text_metrics: matches!(kind, BufferKind::Text { .. }).then_some(
             zess_protocol::TextMetrics {
                 line_count: 1,
+                cursor_line: Some(0),
                 tab_width: 4,
             },
         ),

@@ -193,6 +193,9 @@ fn render_view(
                     width,
                     height,
                     gutter,
+                    numbers: metrics.cursor_line.map_or_default(|cursor| {
+                        crate::presentation::LineNumbers::new(options, &view.mode, focused, cursor)
+                    }),
                     tab_width: metrics.tab_width,
                     horizontal_scroll: view.horizontal_scroll,
                     wrap_indicator: zess_plugin::text_wrap_indicator(&view.kind, options),
@@ -282,6 +285,7 @@ fn render_surface(
                     width,
                     height,
                     gutter: 0,
+                    numbers: crate::presentation::LineNumbers::Absolute,
                     tab_width: metrics.tab_width,
                     horizontal_scroll: surface.horizontal_scroll,
                     wrap_indicator: surface.soft_wrap.then_some(""),

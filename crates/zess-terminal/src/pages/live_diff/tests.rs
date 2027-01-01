@@ -160,6 +160,7 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
         let viewport = SectionViewport {
             file_side: None,
             filler_char: ' ',
+            line_numbers: LineNumbers::Absolute,
             body: PreviewArea {
                 x: 0,
                 y: 0,
@@ -252,7 +253,7 @@ fn resizing_the_unstaged_diff_keeps_both_sides_at_the_same_comparison_line() {
             rows: vec![FrameRow::default(); area.height],
             ..Frame::default()
         };
-        editor.render(&mut frame, area, true, &mut documents, "");
+        editor.render(&mut frame, area, true, &mut documents, "", None);
         let first_row: String = frame.rows[1]
             .spans
             .iter()
@@ -346,7 +347,7 @@ fn assert_split_origin_and_focus(
         rows: vec![FrameRow::default(); area.height],
         ..Frame::default()
     };
-    editor.render(&mut frame, area, true, documents, "");
+    editor.render(&mut frame, area, true, documents, "", None);
     let first_row: String = frame.rows[1]
         .spans
         .iter()
@@ -599,7 +600,7 @@ fn a_hunk_under_the_old_side_cursor_can_be_staged_and_restored_in_either_layout(
             rows: vec![FrameRow::default(); area.height],
             ..Frame::default()
         };
-        editor.render(&mut frame, area, true, &mut documents, "Loading");
+        editor.render(&mut frame, area, true, &mut documents, "Loading", None);
         let (row, column) = frame
             .rows
             .iter()
@@ -800,7 +801,7 @@ fn single_file_jumps_center_visible_hunks_and_reveal_both_sides_after_staging() 
                 rows: vec![FrameRow::default(); area.height],
                 ..Frame::default()
             };
-            editor.render(&mut frame, area, true, documents, "");
+            editor.render(&mut frame, area, true, documents, "", None);
             frame
         };
         let row = |frame: &Frame, marker: &str| {
@@ -856,6 +857,7 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
         let viewport = SectionViewport {
             file_side: None,
             filler_char: ' ',
+            line_numbers: LineNumbers::Absolute,
             body: area,
             first_display_row: 2,
             layout,
@@ -957,6 +959,7 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
             SectionViewport {
                 file_side: None,
                 filler_char: ' ',
+                line_numbers: LineNumbers::Absolute,
                 body: area,
                 first_display_row: 0,
                 layout: Layout::Unified,
@@ -1163,7 +1166,7 @@ fn a_staged_deletion_of_repeated_text_is_rendered_at_its_patch_position() {
             rows: vec![FrameRow::default(); area.height],
             ..Frame::default()
         };
-        editor.render(&mut frame, area, true, &mut documents, "Loading");
+        editor.render(&mut frame, area, true, &mut documents, "Loading", None);
         let (_, row) = frame
             .cursor
             .expect("the focused deleted line should be visible");
@@ -1454,7 +1457,7 @@ fn a_single_file_diff_keeps_the_last_complete_view_while_a_line_is_removed() {
                 rows: vec![FrameRow::default(); area.height],
                 ..Frame::default()
             };
-            editor.render(&mut frame, area, true, documents, "");
+            editor.render(&mut frame, area, true, documents, "", None);
             frame
         };
         let before = render(&mut editor, &mut documents);

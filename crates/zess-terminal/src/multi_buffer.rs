@@ -8,7 +8,28 @@ use zess_protocol::{SessionSnapshot, workspace_view::DocumentPane};
 use zess_text::{RenderResult, TextBuffer};
 use zess_ui::{FrameRow, Span, fit};
 
-use crate::{documents::Documents, workbench::text_view_options};
+use crate::{documents::Documents, presentation::LineNumbers, workbench::text_view_options};
+
+#[derive(Default)]
+pub(crate) struct LinePositions {
+    runs: Vec<(Range<usize>, usize)>,
+}
+
+impl LinePositions {
+    pub(crate) fn push(&mut self, lines: Range<usize>, first: usize) {
+        self.runs.push((lines, first));
+    }
+
+    pub(crate) fn anchored_at(&self, line: usize) -> LineNumbers {
+        self.position(line).map_or_default(LineNumbers::Relative)
+    }
+
+    pub(crate) fn position(&self, line: usize) -> Option<usize> {
+        let index = self.runs.partition_point(|(lines, _)| lines.end <= line);
+        let (lines, first) = self.runs.get(index)?;
+        lines.contains(&line).then(|| first + (line - lines.start))
+    }
+}
 
 /// Row zero is the file header. Body rows include folds and wrapped continuations.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]

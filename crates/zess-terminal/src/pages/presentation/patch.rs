@@ -17,7 +17,9 @@ use super::{PREVIEW_VIEW, span};
 use crate::{
     multi_buffer::{SectionLayout, SectionPosition, render_lines},
     pages::live_diff::{Layout, PatchProjection, SectionSource, header},
-    presentation::{ChangedLine, DiffRowLayout, HunkMarker, diff_filler, diff_filler_char},
+    presentation::{
+        ChangedLine, DiffRowLayout, HunkMarker, LineNumbers, diff_filler, diff_filler_char,
+    },
 };
 
 struct Source {
@@ -727,7 +729,7 @@ impl DiffText {
         focus: bool,
         highlight: Highlight<'_>,
         follow: bool,
-        options: Option<&Value>,
+        (options, numbers): (Option<&Value>, LineNumbers),
     ) -> RenderResult {
         let cursor = self.cursor_row();
         let len = self.display_len();
@@ -805,6 +807,7 @@ impl DiffText {
                 selection,
                 active: part.file == self.active,
                 options,
+                numbers,
             };
             paint.column(
                 &mut section.before,
@@ -847,6 +850,7 @@ struct PatchPaint<'a> {
     active: bool,
     highlight: Option<Highlight<'a>>,
     options: Option<&'a Value>,
+    numbers: LineNumbers,
 }
 
 impl PatchPaint<'_> {
@@ -921,6 +925,11 @@ impl PatchPaint<'_> {
             let number = match side {
                 SectionSource::Baseline => metadata.old_line,
                 SectionSource::Current => metadata.new_line,
+            };
+            let number = if self.active && self.side == side {
+                number.map(|absolute| self.numbers.number_at(absolute, line))
+            } else {
+                number
             };
             let selected = self
                 .highlight

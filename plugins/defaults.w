@@ -315,6 +315,8 @@ configure
     "End" "prompt.move-end"
 %register-builtin-statusline "default" default-statusline
 configure
+  text
+    line-number : options (normal "relative") (select "relative") (insert "absolute")
   stack-manager
     placement "current"
   git

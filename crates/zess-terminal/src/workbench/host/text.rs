@@ -5,6 +5,8 @@ use unicode_width::UnicodeWidthStr;
 use zess_protocol::{TextRange, ViewSelection, VisibleTextLine};
 use zess_ui::{FrameRow, SELECTION_STYLE, Span, WRAP_INDICATOR_STYLE, fit};
 
+use crate::presentation::LineNumbers;
+
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +14,7 @@ pub(super) struct TextViewport<'a> {
     pub width: usize,
     pub height: usize,
     pub gutter: usize,
+    pub numbers: LineNumbers,
     pub horizontal_scroll: usize,
     pub tab_width: usize,
     pub wrap_indicator: Option<&'a str>,
@@ -215,7 +218,7 @@ pub(super) fn render(
             locate_cursor(position, end, column, rows.len() - 1);
         }
         if viewport.gutter > 0 {
-            let number = line.line + 1;
+            let number = viewport.numbers.number(line.line);
             let digits = viewport.gutter - 1;
             for (index, row) in rows[first_row..].iter_mut().enumerate() {
                 let text = if index == 0 && !wrapped {

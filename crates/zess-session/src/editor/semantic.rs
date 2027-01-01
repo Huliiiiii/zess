@@ -31,9 +31,10 @@ fn text_content(lines: Vec<zess_text::SourceLine>) -> ViewContent {
     }
 }
 
-fn text_metrics(text: &TextBuffer) -> TextMetrics {
+fn text_metrics(text: &TextBuffer, cursor_line: Option<usize>) -> TextMetrics {
     TextMetrics {
         line_count: text.line_count(),
+        cursor_line,
         tab_width: text.tab_width(),
     }
 }
@@ -421,9 +422,9 @@ impl Session {
                 } else {
                     text.view_source_lines(id, body.width - gutter, body.height)
                 };
-                metrics = Some(text_metrics(text));
                 version = Some(text.version());
                 let state = text.view(id);
+                metrics = Some(text_metrics(text, Some(state.cursor().0)));
                 scroll = state.scroll();
                 horizontal_scroll = state.horizontal_scroll();
                 state.mode().clone_into(&mut mode);
@@ -603,7 +604,7 @@ impl Session {
         let buffer = self.buffers.get_mut(&surface.buffer).unwrap();
         let content = match buffer {
             Buffer::PreviewText { text, .. } => {
-                metrics = Some(text_metrics(text));
+                metrics = Some(text_metrics(text, None));
                 text_content(text.surface_source_lines(viewport, width, height, soft_wrap))
             }
             Buffer::PreviewRows { display, .. } => {

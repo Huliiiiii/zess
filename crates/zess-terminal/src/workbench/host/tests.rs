@@ -339,6 +339,7 @@ fn a_text_surface_declares_the_metrics_for_its_source_fragments() {
     let surface = &mut state.surfaces[0];
     surface.text_metrics = Some(zess_protocol::TextMetrics {
         line_count: 3,
+        cursor_line: None,
         tab_width: 4,
     });
     assert!(state.validate().is_err());

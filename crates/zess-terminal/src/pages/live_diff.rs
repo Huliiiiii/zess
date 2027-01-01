@@ -22,7 +22,8 @@ use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, ScrollMode, S
 
 use crate::documents::{Documents, OptimisticIndex, select_with_mouse};
 use crate::presentation::{
-    CHANGE_GUTTER_WIDTH, ChangedLine, ChangedLineStyle, HunkMarker, diff_line_number,
+    CHANGE_GUTTER_WIDTH, ChangedLine, ChangedLineStyle, HunkMarker, LineNumbers, diff_line_number,
+    line_number_text,
 };
 
 use super::presentation::{put_row, put_rows};
@@ -1003,7 +1004,7 @@ fn status_row(text: &str, width: usize) -> FrameRow {
 
 fn prepend_gutter(
     row: &mut FrameRow,
-    line: Option<usize>,
+    number: Option<usize>,
     gutter: usize,
     change: Option<ChangedLine>,
     hunk: Option<HunkMarker>,
@@ -1020,9 +1021,9 @@ fn prepend_gutter(
         (None, None) => gap.clone(),
     };
     let number = diff_line_number(
-        line.map_or_else(
+        number.map_or_else(
             || " ".repeat(digits + 1),
-            |line| format!("{:>digits$} ", line + 1),
+            |number| line_number_text(number, digits + 1),
         ),
         style,
     );
@@ -1031,7 +1032,7 @@ fn prepend_gutter(
 
 fn render_line(
     row: &mut FrameRow,
-    line: Option<usize>,
+    number: Option<usize>,
     width: usize,
     gutter: usize,
     change: Option<ChangedLine>,
@@ -1042,7 +1043,7 @@ fn render_line(
             .with_marker(hunk)
             .paint(&mut row.spans, width - gutter);
     }
-    prepend_gutter(row, line, gutter, change, hunk);
+    prepend_gutter(row, number, gutter, change, hunk);
 }
 
 fn gutter_width(lines: usize, width: usize) -> usize {
@@ -2109,6 +2110,7 @@ impl Editor {
         focused: bool,
         documents: &mut Documents,
         loading: &str,
+        numbers: LineNumbers,
     ) {
         let pane = self.pane;
         let heading = header(&self.target.path, area.width);
@@ -2255,9 +2257,15 @@ impl Editor {
             self.baseline_hit.positions.push(original_hit);
             self.worktree.positions.push(current_hit);
             let marker = change.and(staged_marker);
+            let source = if baseline {
+                row.original()
+            } else {
+                row.current()
+            };
+            let number = source.map_or(line + 1, |position| numbers.number_at(line + 1, position));
             render_line(
                 &mut rendered,
-                Some(line),
+                Some(number),
                 area.width,
                 gutter,
                 change,
@@ -2279,6 +2287,7 @@ impl Editor {
         focused: bool,
         documents: &mut Documents,
         loading: &str,
+        numbers: LineNumbers,
     ) {
         let (index_area, worktree_area) = if body.width >= 24 {
             body.split_preview()
@@ -2290,6 +2299,16 @@ impl Editor {
         }
         let baseline_focused = focused && self.focus.is_baseline();
         let worktree_focused = focused && !self.focus.is_baseline();
+        let old_numbers = if baseline_focused {
+            numbers
+        } else {
+            LineNumbers::Absolute
+        };
+        let current_numbers = if worktree_focused {
+            numbers
+        } else {
+            LineNumbers::Absolute
+        };
         let staged_marker = self.staged_marker();
         let view_id = self.pane.view_id;
         let DisplaySources {
@@ -2340,7 +2359,7 @@ impl Editor {
                 {
                     prepend_gutter(
                         &mut row,
-                        Some(line),
+                        Some(current_numbers.number(line)),
                         gutter,
                         Some(ChangedLine::Deleted),
                         staged_marker,
@@ -2349,7 +2368,7 @@ impl Editor {
                     let marker = change.and(staged_marker);
                     render_line(
                         &mut row,
-                        Some(line),
+                        Some(current_numbers.number(line)),
                         worktree_area.width,
                         gutter,
                         change,
@@ -2407,7 +2426,7 @@ impl Editor {
                 let marker = change.and(staged_marker);
                 render_line(
                     &mut row,
-                    Some(line),
+                    Some(old_numbers.number(line)),
                     index_area.width,
                     index_gutter,
                     change,
@@ -2428,6 +2447,7 @@ impl Editor {
         focused: bool,
         documents: &mut Documents,
         loading: &str,
+        text_options: Option<&serde_json::Value>,
     ) {
         if area.width == 0 || area.height == 0 {
             self.clear_section_hit();
@@ -2445,12 +2465,15 @@ impl Editor {
             self.navigation = None;
             self.jump_to_stage_target(documents, target);
         }
+        let numbers = self.active_view(documents).map_or_default(|view| {
+            LineNumbers::new(text_options, view.mode(), focused, view.cursor().0)
+        });
         if self.layout.at_width(body.width) == Layout::Unified {
-            self.render_unified(frame, body, focused, documents, loading);
+            self.render_unified(frame, body, focused, documents, loading, numbers);
         } else {
             self.unified = None;
             self.reveal_split_hunk(documents, body.height.saturating_sub(1));
-            self.render_split(frame, body, focused, documents, loading);
+            self.render_split(frame, body, focused, documents, loading, numbers);
         }
         self.published.remember_view(self.pane, documents);
         let DocumentPane { buffer_id, view_id } = self.pane;

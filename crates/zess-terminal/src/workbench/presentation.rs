@@ -2,7 +2,9 @@ use std::borrow::Cow;
 use std::time::Instant;
 
 use crate::documents::select_with_mouse;
-use crate::presentation::{ChangedLineStyle, gutter_width, header_style, line_number_text};
+use crate::presentation::{
+    ChangedLineStyle, LineNumbers, gutter_width, header_style, line_number_text,
+};
 use crate::statusline::{Target, loading_text};
 use anyhow::Result;
 use serde_json::Value;
@@ -432,6 +434,12 @@ impl Workbench {
                 .position(buffer_id, view_id)
                 .unwrap_or_default();
             let git_lines = self.file_gutter_lines(document, state);
+            let numbers = LineNumbers::new(
+                Some(options),
+                self.documents.mode(buffer_id, view_id).unwrap_or("normal"),
+                focused,
+                position.0,
+            );
             for (mut row, line) in render
                 .rows
                 .into_iter()
@@ -444,7 +452,7 @@ impl Workbench {
                         span(
                             line.map_or_else(
                                 || " ".repeat(line_number_width),
-                                |line| line_number_text(line + 1, line_number_width),
+                                |line| line_number_text(numbers.number(line), line_number_width),
                             ),
                             if focused && line == Some(position.0) {
                                 "linenr.current"
@@ -680,7 +688,7 @@ impl Workbench {
                         self.render_git_project(pane.view_id, &mut frame, area, caret, state);
                     }
                     PaneSurface::Comparison => {
-                        self.render_git_comparison(pane, &mut frame, area, caret);
+                        self.render_git_comparison(pane, &mut frame, area, caret, state);
                     }
                     PaneSurface::EditorDocument(_)
                     | PaneSurface::Document { .. }

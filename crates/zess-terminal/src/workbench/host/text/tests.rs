@@ -6,6 +6,7 @@ fn viewport() -> TextViewport<'static> {
         width: 8,
         height: 6,
         gutter: 0,
+        numbers: LineNumbers::Absolute,
         horizontal_scroll: 0,
         tab_width: 4,
         selection: None,

@@ -54,6 +54,37 @@ pub(crate) fn line_number_text(number: usize, width: usize) -> String {
     text
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum LineNumbers {
+    #[default]
+    Absolute,
+    Relative(usize),
+}
+
+impl LineNumbers {
+    pub(crate) fn new(options: Option<&Value>, mode: &str, focused: bool, cursor: usize) -> Self {
+        if focused
+            && zess_plugin::LineNumberStyle::for_mode(options, mode)
+                == zess_plugin::LineNumberStyle::Relative
+        {
+            Self::Relative(cursor)
+        } else {
+            Self::Absolute
+        }
+    }
+
+    pub(crate) fn number(self, line: usize) -> usize {
+        self.number_at(line + 1, line)
+    }
+
+    pub(crate) fn number_at(self, absolute: usize, position: usize) -> usize {
+        match self {
+            Self::Relative(cursor) if cursor != position => cursor.abs_diff(position),
+            _ => absolute,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ChangedLine {
     Added,

@@ -231,7 +231,12 @@ impl SessionSnapshot {
                 let metrics = metrics
                     .as_ref()
                     .ok_or("text viewport has no document metrics")?;
-                if metrics.tab_width == 0 || metrics.line_count == 0 {
+                if metrics.tab_width == 0
+                    || metrics.line_count == 0
+                    || metrics
+                        .cursor_line
+                        .is_some_and(|line| line >= metrics.line_count)
+                {
                     return Err("text viewport has invalid document metrics");
                 }
                 for line in lines {
@@ -562,6 +567,8 @@ pub enum ViewContent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextMetrics {
     pub line_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_line: Option<usize>,
     pub tab_width: usize,
 }
 

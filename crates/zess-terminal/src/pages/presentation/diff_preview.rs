@@ -13,7 +13,7 @@ use super::{
     patch::{DiffText, Highlight, PatchHit},
     span,
 };
-use crate::presentation::{ChangedLine, ChangedLineStyle, DiffRowLayout, HunkMarker};
+use crate::presentation::{ChangedLine, ChangedLineStyle, DiffRowLayout, HunkMarker, LineNumbers};
 
 struct Search {
     forward: bool,
@@ -376,8 +376,16 @@ impl DiffPreview {
         viewport: &mut PreviewViewport,
         focused: bool,
         options: Option<&Value>,
+        text_options: Option<&Value>,
     ) -> Option<(PreviewArea, RenderResult)> {
         let text = self.text.as_mut()?;
+        let view = text.buffer().view(PREVIEW_VIEW);
+        let numbers = LineNumbers::new(
+            text_options,
+            view.mode(),
+            focused && !text.patch_selected(),
+            view.cursor().0,
+        );
         let render = text.render(
             &self.diff,
             viewport,
@@ -387,7 +395,7 @@ impl DiffPreview {
                 search_match: self.show_search_match,
             },
             self.follow_selection,
-            options,
+            (options, numbers),
         );
         Some((area, render))
     }

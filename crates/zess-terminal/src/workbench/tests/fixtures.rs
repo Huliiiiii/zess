@@ -49,6 +49,7 @@ impl Terminal {
                 horizontal_scroll: 0,
                 text_metrics: Some(TextMetrics {
                     line_count: text.lines().count() + 1,
+                    cursor_line: Some(0),
                     tab_width: 4,
                 }),
                 statusline: None,
