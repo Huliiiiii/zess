@@ -1,8 +1,12 @@
-use std::ops::{Range, RangeInclusive};
+use std::{
+    ops::{Range, RangeInclusive},
+    rc::Rc,
+};
 
 use zess_git::{DiffSide, LineChange};
 
-use super::{AlignedChange, PublishedDiff, SectionSource};
+use super::{AlignedChange, PublishedDiff, SectionSource, section_diff};
+use zess_text::TextBuffer;
 
 pub(super) enum SelectedLines {
     Cursor(usize),
@@ -57,11 +61,78 @@ impl SelectedLines {
         }
     }
 
-    fn contains(&self, line: usize) -> bool {
+    fn clips(&self, split: &[AlignedChange], side: SectionSource, out: &mut Vec<LineChange>) {
+        let mut clip = |start: usize, end: usize| {
+            let first =
+                split.partition_point(|run| side.comparison_ranges(&run.lines).0.end <= start);
+            for run in &split[first..] {
+                let (from, to) = side.comparison_ranges(&run.lines);
+                if from.start >= end {
+                    break;
+                }
+                let selected = start.max(from.start)..end.min(from.end);
+                if selected.is_empty() {
+                    continue;
+                }
+                let other = if from.len() == to.len() {
+                    to.start + (selected.start - from.start)..to.start + (selected.end - from.start)
+                } else {
+                    let anchor = match side {
+                        SectionSource::Baseline => to.start,
+                        SectionSource::Current => to.end,
+                    };
+                    anchor..anchor
+                };
+                let (original, modified) = match side {
+                    SectionSource::Baseline => (selected, other),
+                    SectionSource::Current => (other, selected),
+                };
+                out.push(LineChange { original, modified });
+            }
+        };
         match self {
-            Self::Cursor(cursor) => *cursor == line,
-            Self::Ranges(ranges) => ranges.iter().any(|range| range.contains(&line)),
+            Self::Cursor(line) => clip(*line, *line + 1),
+            Self::Ranges(lines) => {
+                for range in lines {
+                    clip(*range.start(), *range.end() + 1);
+                }
+            }
         }
+    }
+}
+
+pub(super) struct ComparisonRows {
+    pub(super) changes: Rc<[AlignedChange]>,
+    pub(super) split: Rc<[AlignedChange]>,
+}
+
+impl ComparisonRows {
+    pub(super) fn new(
+        changes: Rc<[AlignedChange]>,
+        original: &TextBuffer,
+        current: &TextBuffer,
+    ) -> Self {
+        let split = if changes
+            .iter()
+            .any(|change| section_diff::is_replacement(&change.lines))
+        {
+            section_diff::SectionDiff::split_changes(original, current, &changes).into()
+        } else {
+            changes.clone()
+        };
+        Self { changes, split }
+    }
+}
+
+impl PublishedDiff {
+    pub(super) fn comparison_rows(&self, current: &TextBuffer) -> ComparisonRows {
+        if let Some(diff) = &self.section_diff {
+            return ComparisonRows {
+                changes: self.changes.clone(),
+                split: diff.split.clone(),
+            };
+        }
+        ComparisonRows::new(self.changes.clone(), &self.index, current)
     }
 }
 
@@ -94,100 +165,68 @@ impl DiffSelection {
 
     pub(super) fn changes(&self, split: &[AlignedChange]) -> Vec<LineChange> {
         let mut ranges = Vec::new();
-        for pair in self.intersecting_hunks(split.iter().map(|run| &run.lines)) {
-            if self.original.covers(&pair.original) && self.modified.covers(&pair.modified) {
-                push_range(&mut ranges, pair.original.clone(), pair.modified.clone());
-                continue;
+        self.original
+            .clips(split, SectionSource::Baseline, &mut ranges);
+        self.modified
+            .clips(split, SectionSource::Current, &mut ranges);
+        ranges.sort_unstable_by_key(|range| (range.original.start, range.modified.start));
+        ranges.dedup_by(|next, last| {
+            if last.original.end < next.original.start || last.modified.end < next.modified.start {
+                return false;
             }
-            if pair.original.len() == pair.modified.len() {
-                for (old, new) in pair.original.clone().zip(pair.modified.clone()) {
-                    if self.original.contains(old) || self.modified.contains(new) {
-                        push_range(&mut ranges, old..old + 1, new..new + 1);
-                    }
-                }
-            } else {
-                for old in pair
-                    .original
-                    .clone()
-                    .filter(|&line| self.original.contains(line))
-                {
-                    push_range(
-                        &mut ranges,
-                        old..old + 1,
-                        pair.modified.start..pair.modified.start,
-                    );
-                }
-                for new in pair
-                    .modified
-                    .clone()
-                    .filter(|&line| self.modified.contains(line))
-                {
-                    push_range(
-                        &mut ranges,
-                        pair.original.end..pair.original.end,
-                        new..new + 1,
-                    );
-                }
-            }
-        }
+            last.original.end = last.original.end.max(next.original.end);
+            last.modified.end = last.modified.end.max(next.modified.end);
+            true
+        });
         ranges
     }
 
-    pub(super) fn on_index<'a>(
-        self,
-        visible: impl Iterator<Item = &'a LineChange>,
-        staged: &PublishedDiff,
-        unstaged: &PublishedDiff,
+    pub(super) fn hunk_on_index(
+        change: &LineChange,
+        staged: &ComparisonRows,
+        unstaged: &ComparisonRows,
     ) -> ProjectHunks {
-        let (lines, whole) = if self.is_cursor() {
-            let Some(change) = self.intersecting_hunks(visible).next() else {
-                return ProjectHunks::default();
-            };
-            if let Some(other) = unstaged.changes[touching(change, &unstaged.changes)].first()
-                && other.lines.modified == change.modified
-            {
-                return ProjectHunks::for_side(vec![other.lines.clone()], DiffSide::Unstaged);
-            }
-            let lines = Self {
-                original: SelectedLines::range(change.original.clone()),
-                modified: SelectedLines::range(change.modified.clone()),
-            };
-            (lines, Some(change))
-        } else {
-            (self, None)
-        };
-        let original = map_selected_lines(&lines.original, staged, SectionSource::Baseline, whole);
-        let modified = map_selected_lines(&lines.modified, unstaged, SectionSource::Current, whole);
+        if let Some(other) = unstaged.changes.get(
+            unstaged
+                .changes
+                .partition_point(|run| run.lines.modified.start < change.modified.start),
+        ) && other.lines.modified == change.modified
+        {
+            return ProjectHunks::for_side(vec![other.lines.clone()], DiffSide::Unstaged);
+        }
+        Self {
+            original: SelectedLines::range(change.original.clone()),
+            modified: SelectedLines::range(change.modified.clone()),
+        }
+        .project(staged, unstaged, Some(change))
+    }
+
+    pub(super) fn project(
+        self,
+        staged: &ComparisonRows,
+        unstaged: &ComparisonRows,
+        whole: Option<&LineChange>,
+    ) -> ProjectHunks {
+        let original = map_selected_lines(&self.original, staged, SectionSource::Baseline, whole);
+        let modified = map_selected_lines(&self.modified, unstaged, SectionSource::Current, whole);
         let stage = Self {
             original,
-            modified: lines.modified,
+            modified: self.modified,
         };
         let unstage = Self {
-            original: lines.original,
+            original: self.original,
             modified,
         };
         ProjectHunks {
-            unstaged: stage.changes(unstaged.split_changes()),
-            staged: unstage.changes(staged.split_changes()),
+            unstaged: stage.changes(&unstaged.split),
+            staged: unstage.changes(&staged.split),
         }
-    }
-}
-
-fn push_range(changes: &mut Vec<LineChange>, original: Range<usize>, modified: Range<usize>) {
-    if let Some(last) = changes.last_mut()
-        && last.original.end == original.start
-        && last.modified.end == modified.start
-    {
-        last.original.end = original.end;
-        last.modified.end = modified.end;
-    } else {
-        changes.push(LineChange { original, modified });
     }
 }
 
 fn map_selected_lines(
     lines: &SelectedLines,
-    comparison: &PublishedDiff,
+    comparison: &ComparisonRows,
     side: SectionSource,
     whole: Option<&LineChange>,
 ) -> SelectedLines {
@@ -208,7 +247,7 @@ fn map_selected_lines(
         }
     }
     let mut mapped: Vec<RangeInclusive<usize>> = Vec::new();
-    let split = comparison.split_changes();
+    let split = &comparison.split;
     for row in lines.selected_rows() {
         if whole.is_some() {
             let position =
@@ -261,15 +300,7 @@ pub(super) fn corresponding_row(
     }
 }
 
-// Compare both changes in live document coordinates. A deletion occupies
-// a boundary, so touching ranges count even if their intersection is empty.
-pub(super) fn touching(change: &LineChange, unstaged: &[AlignedChange]) -> Range<usize> {
-    let start = unstaged.partition_point(|other| other.lines.modified.end < change.modified.start);
-    let end = unstaged.partition_point(|other| other.lines.modified.start <= change.modified.end);
-    start..end
-}
-
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ProjectHunks {
     /// Index to live document changes for stage and restore.
     pub(super) unstaged: Vec<LineChange>,

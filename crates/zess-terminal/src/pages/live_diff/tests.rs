@@ -1272,22 +1272,14 @@ fn a_combined_hunk_changes_only_the_visible_lines_of_a_larger_index_replacement(
     ] {
         let visible = compare_lines(head, current);
         let comparison = |before, after| {
-            let (mut editor, documents) = staged_comparison(before, after);
-            editor.published.section_diff = Some(Rc::new(section_diff::SectionDiff::new(
-                &editor.published.index,
-                documents.text(editor.pane.buffer_id).unwrap(),
-                &editor.published.changes,
-                false,
-            )));
-            editor.published
+            let (editor, documents) = staged_comparison(before, after);
+            editor
+                .published
+                .comparison_rows(documents.text(editor.pane.buffer_id).unwrap())
         };
         let staged = comparison(head, index);
         let unstaged = comparison(index, current);
-        let selected = DiffSelection::current(SelectedLines::Cursor(0)).on_index(
-            visible.iter(),
-            &staged,
-            &unstaged,
-        );
+        let selected = DiffSelection::hunk_on_index(&visible[0], &staged, &unstaged);
         assert_eq!(
             zess_git::stage_changes(index, current, &selected.unstaged).unwrap(),
             staged_text
@@ -1392,7 +1384,7 @@ fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replaceme
         };
         let selected = section
             .editor
-            .project_selection(&documents, Some(&selection), Some((&staged, &unstaged)))
+            .project_selection(&documents, Some(&selection))
             .unwrap();
         let ProjectChange::Unstage { ranges, .. } = selected.unstage(&staged, &documents).unwrap()
         else {
@@ -1407,7 +1399,7 @@ fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replaceme
     };
     let selected = section
         .editor
-        .project_selection(&documents, Some(&selection), Some((&staged, &unstaged)))
+        .project_selection(&documents, Some(&selection))
         .unwrap();
     let ProjectChange::Unstage { ranges, .. } = selected.unstage(&staged, &documents).unwrap()
     else {

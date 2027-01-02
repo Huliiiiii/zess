@@ -769,6 +769,60 @@ fn staging_selected_additions_advances_within_the_same_combined_and_unstaged_hun
 }
 
 #[test]
+fn a_reverted_line_does_not_mark_the_adjacent_staged_hunk_as_unstaged() {
+    let (mut workbench, state, _) = open_combined_project_diff();
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    let head = "old\ncontext\nseparator\nbefore\n";
+    let index = "indexed\nchanged\nseparator\nbefore\n";
+    let live = "indexed\ncontext\nseparator\nafter\n";
+    publish_project_file(&mut workbench, &state, &unstaged, 7, index, live);
+    workbench.render(&state, 100, 12).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &staged, 9, head, index);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old");
+    let (x, y) = hit(&frame, "indexed");
+    assert_eq!(
+        span_at(&frame, x - 1, y).base_style.as_deref(),
+        Some("diff.added.staged")
+    );
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "indexed");
+    }
+    assert!(command(&mut workbench, &state, "git.diff.stage-hunk").is_empty());
+    assert!(workbench.documents.requests().is_empty());
+    assert_eq!(workbench.documents.position(7, 1), Some((3, 0)));
+}
+
+#[test]
+fn a_deletion_only_in_the_index_is_reachable_through_its_visible_hunk() {
+    let (mut workbench, state, _) = open_combined_project_diff();
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    let head = "first\nsep\na\nb\n";
+    let index = "FIRST\nsep\nA\nextra\nb\n";
+    let live = "FIRST\nsep\nA\nb\n";
+    publish_project_file(&mut workbench, &state, &unstaged, 7, index, live);
+    workbench.render(&state, 100, 12).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &staged, 9, head, index);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "first");
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "FIRST");
+    }
+    assert!(command(&mut workbench, &state, "git.diff.stage-hunk").is_empty());
+    assert!(workbench.documents.requests().is_empty());
+    assert_eq!(workbench.documents.position(7, 1), Some((2, 0)));
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    let requests = workbench.documents.requests();
+    let [DocumentRequest::Stage { request, .. }] = requests.as_slice() else {
+        panic!("expected a stage request, got {requests:?}");
+    };
+    assert_eq!(
+        zess_git::stage_changes(index, live, &request.changes).unwrap(),
+        live
+    );
+}
+
+#[test]
 fn staging_an_indexed_line_advances_to_the_remaining_worktree_deletion() {
     for (index, start) in [
         ("indexed\nctx\nstaged-A\nB\nend\n", "indexed"),

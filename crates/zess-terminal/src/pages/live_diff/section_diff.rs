@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     ops::{Range, RangeInclusive},
+    rc::Rc,
 };
 
 use imara_diff::{Algorithm, Diff, InternedInput};
@@ -13,7 +14,7 @@ use crate::presentation::{ChangedLine, InlineChange};
 #[derive(Default)]
 pub(super) struct SectionDiff {
     pub changes: Vec<AlignedChange>,
-    pub split: Vec<AlignedChange>,
+    pub split: Rc<[AlignedChange]>,
     pub split_deletions: Vec<AlignedChange>,
     // Each key is the original line, shared by the split and unified projections.
     indentation: BTreeMap<usize, IndentationChange>,
@@ -268,7 +269,7 @@ impl SectionDiff {
                 .cloned()
                 .collect(),
         );
-        result.split = AlignedChange::project(split);
+        result.split = AlignedChange::project(split).into();
         result.changes = AlignedChange::project(projected);
         result
     }

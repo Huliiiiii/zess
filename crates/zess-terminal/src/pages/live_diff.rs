@@ -889,7 +889,7 @@ struct PublishedDiff {
     index: TextBuffer,
     current: Option<Box<PublishedDocument>>,
     changes: Rc<[AlignedChange]>,
-    unstaged_changes: Option<Rc<[AlignedChange]>>,
+    combined: Option<project_hunks::CombinedChanges>,
     section_diff: Option<Rc<section_diff::SectionDiff>>,
 }
 
@@ -912,6 +912,7 @@ impl PublishedDiff {
             displayed: document.readonly_snapshot(view),
         }));
         self.changes = changes;
+        self.combined = None;
         self.section_diff = None;
     }
 
@@ -1140,7 +1141,7 @@ impl Editor {
                 index,
                 current: None,
                 changes: Rc::default(),
-                unstaged_changes: None,
+                combined: None,
                 section_diff: None,
             },
             focus: DiffFocus::from_baseline(baseline_focused),
@@ -1709,7 +1710,7 @@ impl Editor {
         };
         let target = self
             .patch_selection_end(documents)
-            .and_then(|edge| self.stage_target(layout, edge, &hunks, None));
+            .and_then(|edge| self.stage_target(layout, edge, &hunks));
         hunks.stage(self, documents)?;
         self.navigation = target.map(HunkNavigation::AwaitingStage);
         if selected {
@@ -1877,7 +1878,9 @@ impl Editor {
         }
     }
 
-    pub(crate) fn project_hunks(&self) -> impl DoubleEndedIterator<Item = &LineChange> {
+    pub(crate) fn project_hunks(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &LineChange> + ExactSizeIterator {
         self.published.changes.iter().map(|change| &change.lines)
     }
 
@@ -1935,7 +1938,7 @@ impl Editor {
     }
 
     fn jump_to_stage_target(&mut self, documents: &mut Documents, target: StageTarget) {
-        if let Some((source, line)) = self.resolve_stage_target(target, None) {
+        if let Some((source, line)) = self.resolve_stage_target(target) {
             self.goto_patch_hunk(documents, source == SectionSource::Baseline, line, target);
             if !target.within_hunk {
                 self.reveal_destination(source, line, false);

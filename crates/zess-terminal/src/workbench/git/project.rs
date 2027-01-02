@@ -179,6 +179,13 @@ impl HunkJumpKind {
     }
 }
 
+enum HunkSection<'a> {
+    Pending,
+    Unavailable,
+    Filtered,
+    Ready(&'a DiffEditor),
+}
+
 enum HunkDestination {
     Motion(zess_git::LineChange),
     Stage(StageTarget),
@@ -1085,32 +1092,47 @@ impl ProjectDiff {
         }
     }
 
-    fn index_comparisons(&self, file: usize) -> Option<(&DiffEditor, &DiffEditor)> {
-        self.combined_editor(file)?;
-        let entry = &self.files[file];
-        if !self.combined.get(&entry.path)?.shares_patch_rows() {
-            return None;
+    fn patch_section(&self, file: usize, documents: &Documents) -> HunkSection<'_> {
+        if self
+            .visible_key(file)
+            .is_some_and(|key| self.unavailable(&key))
+        {
+            return HunkSection::Unavailable;
         }
-        Some((
-            entry.editor(DiffSide::Staged, &self.editors)?,
-            entry.editor(DiffSide::Unstaged, &self.editors)?,
-        ))
+        if !self.section_fresh(file) {
+            return HunkSection::Pending;
+        }
+        let Some(editor) = self.editor(file) else {
+            return HunkSection::Unavailable;
+        };
+        if !editor.section_layout_ready(documents) {
+            return HunkSection::Pending;
+        }
+        if let Some(path) = self.combined_path(file) {
+            if !self.combined[path].shares_patch_rows() {
+                return HunkSection::Filtered;
+            }
+            for side in [DiffSide::Staged, DiffSide::Unstaged] {
+                if !self.files[file]
+                    .editor(side, &self.editors)
+                    .is_some_and(|source| source.section_layout_ready(documents))
+                {
+                    return HunkSection::Pending;
+                }
+            }
+        }
+        HunkSection::Ready(editor)
     }
 
     fn selected_hunks(&self, file: usize, documents: &Documents) -> Result<ProjectHunks> {
-        ensure!(
-            self.section_fresh(file),
-            "wait for the Git comparison to finish"
-        );
-        let editor = self
-            .editor(file)
-            .context("wait for the Git comparison to finish")?;
-        if let Some(section) = self.combined_editor(file) {
-            ensure!(
-                self.combined[section.worktree_path()].shares_patch_rows(),
+        let editor = match self.patch_section(file, documents) {
+            HunkSection::Ready(editor) => editor,
+            HunkSection::Filtered => anyhow::bail!(
                 "Git filters changed the line layout; select changes in the individual comparison"
-            );
-        }
+            ),
+            HunkSection::Pending => anyhow::bail!("wait for the Git comparison to finish"),
+            HunkSection::Unavailable => anyhow::bail!("Git comparison unavailable"),
+        };
         let selection = if self
             .text_selection
             .as_ref()
@@ -1123,7 +1145,7 @@ impl ProjectDiff {
         } else {
             None
         };
-        editor.project_selection(documents, selection.as_ref(), self.index_comparisons(file))
+        editor.project_selection(documents, selection.as_ref())
     }
 
     pub(super) fn selection_side(&self, documents: &Documents) -> Option<DiffSide> {
@@ -2404,8 +2426,7 @@ impl ProjectDiff {
             editor.patch_selection_end(documents)
         }?;
         let layout = self.effective_layout();
-        let combined = self.index_comparisons(file);
-        editor.stage_target(layout, cursor, hunks, combined)
+        editor.stage_target(layout, cursor, hunks)
     }
 
     fn prepare_patch_jump(
@@ -2452,37 +2473,53 @@ impl ProjectDiff {
                     .is_some_and(|editor| !editor.section_layout_ready(documents))
     }
 
+    fn jump_section(&self, jump: &HunkJump, documents: &Documents) -> HunkSection<'_> {
+        if matches!(jump.kind, HunkJumpKind::Stage { .. }) {
+            return self.patch_section(jump.file, documents);
+        }
+        if self.hunk_pending(jump.file, documents) {
+            return HunkSection::Pending;
+        }
+        self.editor(jump.file)
+            .map_or(HunkSection::Unavailable, HunkSection::Ready)
+    }
+
     fn find_hunk(&self, jump: &mut HunkJump, documents: &Documents) {
         while jump.remaining > 0 {
             let stage = matches!(jump.kind, HunkJumpKind::Stage { .. });
             let file = &self.files[jump.file];
-            let skip = stage
+            let section = if stage
                 && !file.has_unstaged_changes
                 && !self.retained(jump.file)
                 && !file
                     .editor(DiffSide::Unstaged, &self.editors)
-                    .is_some_and(|editor| documents.modified(editor.pane.buffer_id) == Some(true));
-            if !skip && self.hunk_pending(jump.file, documents) {
+                    .is_some_and(|editor| documents.modified(editor.pane.buffer_id) == Some(true))
+            {
+                HunkSection::Unavailable
+            } else {
+                self.jump_section(jump, documents)
+            };
+            if matches!(section, HunkSection::Pending) {
                 return;
             }
-            if !skip && let Some(editor) = self.editor(jump.file) {
-                let combined = self.index_comparisons(jump.file);
-                let mut hunks = editor.project_hunks().filter_map(|change| {
-                    if stage {
-                        return editor
-                            .first_stage_target(change, combined)
-                            .map(HunkDestination::Stage);
-                    }
-                    let matches = jump.cursor.is_none_or(|(source, line)| {
-                        let (rows, _) = source.comparison_ranges(change);
-                        if jump.motion.forward() {
-                            rows.start > line
-                        } else {
-                            rows.end <= line
+            if let HunkSection::Ready(editor) = section {
+                let mut hunks = editor
+                    .project_hunks()
+                    .enumerate()
+                    .filter_map(|(index, change)| {
+                        if stage {
+                            return editor.first_stage_target(index).map(HunkDestination::Stage);
                         }
+                        let matches = jump.cursor.is_none_or(|(source, line)| {
+                            let (rows, _) = source.comparison_ranges(change);
+                            if jump.motion.forward() {
+                                rows.start > line
+                            } else {
+                                rows.end <= line
+                            }
+                        });
+                        matches.then(|| HunkDestination::Motion(change.clone()))
                     });
-                    matches.then(|| HunkDestination::Motion(change.clone()))
-                });
                 while jump.remaining > 0 {
                     let hunk = if jump.motion.forward() {
                         hunks.next()
@@ -2533,21 +2570,18 @@ impl ProjectDiff {
         if jump.remaining == 0 && jump.destination.is_none() {
             return None;
         }
-        // A confirmed prediction can still be displayed while the new Index comparison loads.
-        let waiting_for_comparison = matches!(jump.kind, HunkJumpKind::Stage { .. })
-            && jump.destination.is_some()
-            && !self.section_fresh(jump.file);
-        if jump.remaining > 0 || waiting_for_comparison || self.hunk_pending(jump.file, documents) {
-            self.hunk_jump = Some(jump);
-            return None;
-        }
+        let editor = match self.jump_section(&jump, documents) {
+            HunkSection::Pending => {
+                self.hunk_jump = Some(jump);
+                return None;
+            }
+            HunkSection::Unavailable | HunkSection::Filtered => return None,
+            HunkSection::Ready(editor) => editor,
+        };
         let (file, hunk) = jump.destination?;
         let split = self.effective_layout() == Layout::Split;
-        let editor = self.editor(file)?;
         let (source, line) = match &hunk {
-            HunkDestination::Stage(target) => {
-                editor.resolve_stage_target(*target, self.index_comparisons(file))?
-            }
+            HunkDestination::Stage(target) => editor.resolve_stage_target(*target)?,
             HunkDestination::Motion(hunk) => {
                 let source = hunk_source(hunk, jump.baseline);
                 let (target, _) = source.comparison_ranges(hunk);

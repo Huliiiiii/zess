@@ -1,12 +1,36 @@
-use super::selection::{DiffSelection, corresponding_row, touching};
+use super::selection::{ComparisonRows, DiffSelection, corresponding_row};
 use super::*;
 use zess_protocol::resource::ProjectChange;
 
-pub(super) fn marker(change: &LineChange, unstaged: &[AlignedChange]) -> HunkMarker {
-    if touching(change, unstaged).is_empty() {
-        HunkMarker::Staged
-    } else {
-        HunkMarker::Unstaged
+pub(super) struct CombinedChanges {
+    pub(super) staged: ComparisonRows,
+    pub(super) unstaged: ComparisonRows,
+    hunks: Vec<ProjectHunks>,
+}
+
+impl CombinedChanges {
+    pub(super) fn new(
+        visible: &[AlignedChange],
+        staged: ComparisonRows,
+        unstaged: ComparisonRows,
+    ) -> Self {
+        let hunks = visible
+            .iter()
+            .map(|item| DiffSelection::hunk_on_index(&item.lines, &staged, &unstaged))
+            .collect();
+        Self {
+            staged,
+            unstaged,
+            hunks,
+        }
+    }
+
+    pub(super) fn marker(&self, index: usize) -> HunkMarker {
+        if self.hunks[index].can_stage() {
+            HunkMarker::Unstaged
+        } else {
+            HunkMarker::Staged
+        }
     }
 }
 
@@ -133,78 +157,98 @@ enum StageLine {
 }
 
 impl StageLine {
-    fn after_stage(self, changes: &[LineChange]) -> Option<Self> {
+    fn rows(self) -> (SectionSource, usize) {
         match self {
-            Self::WorktreeLine(line) => {
-                let next = changes.partition_point(|change| change.modified.end <= line);
-                changes
-                    .get(next)
-                    .is_none_or(|change| line < change.modified.start)
-                    .then_some(self)
-            }
-            Self::IndexLine(mut line) => {
-                let next = changes.partition_point(|change| change.original.end <= line);
-                if changes
-                    .get(next)
-                    .is_some_and(|change| change.original.contains(&line))
-                {
-                    return None;
-                }
-                for change in &changes[..next] {
-                    line = line - change.original.len() + change.modified.len();
-                }
-                Some(Self::IndexLine(line))
-            }
+            Self::IndexLine(row) => (SectionSource::Baseline, row),
+            Self::WorktreeLine(row) => (SectionSource::Current, row),
+        }
+    }
+
+    fn included_in(self, changes: &[LineChange]) -> bool {
+        let (side, row) = self.rows();
+        let next = changes.partition_point(|change| side.comparison_ranges(change).0.end <= row);
+        changes
+            .get(next)
+            .is_some_and(|change| side.comparison_ranges(change).0.contains(&row))
+    }
+
+    fn after_stage(self, changes: &[LineChange]) -> Self {
+        let Self::IndexLine(mut line) = self else {
+            return self;
+        };
+        let next = changes.partition_point(|change| change.original.end <= line);
+        for change in &changes[..next] {
+            line = line - change.original.len() + change.modified.len();
+        }
+        Self::IndexLine(line)
+    }
+}
+
+struct StageHunk<'a> {
+    visible: &'a LineChange,
+    unstaged: &'a [LineChange],
+    staged: &'a [AlignedChange],
+}
+
+impl StageHunk<'_> {
+    fn lines(&self) -> impl Iterator<Item = StageLine> {
+        let current = self
+            .unstaged
+            .iter()
+            .flat_map(|change| change.modified.clone())
+            .map(StageLine::WorktreeLine);
+        let baseline = self
+            .unstaged
+            .iter()
+            .flat_map(|change| change.original.clone())
+            .map(StageLine::IndexLine);
+        current.chain(baseline)
+    }
+
+    fn position(&self, target: StageLine) -> Option<SourcePosition> {
+        let (source, row) = target.rows();
+        let line = match source {
+            SectionSource::Current => row,
+            SectionSource::Baseline => corresponding_row(self.staged, SectionSource::Current, row)?,
+        };
+        source
+            .comparison_ranges(self.visible)
+            .0
+            .contains(&line)
+            .then_some(SourcePosition::line(source, line))
+    }
+
+    fn first_line(&self) -> Option<StageLine> {
+        self.lines()
+            .find(|&line| self.position(line).is_some())
+            .or_else(|| self.lines().next())
+    }
+
+    fn anchor(&self) -> SourcePosition {
+        if self.visible.modified.is_empty() {
+            SourcePosition::line(SectionSource::Baseline, self.visible.original.start)
+        } else {
+            SourcePosition::line(SectionSource::Current, self.visible.modified.start)
         }
     }
 }
 
 impl Editor {
-    fn stage_rows<'a>(
-        &'a self,
-        change: &'a LineChange,
-        combined: Option<(&'a Editor, &'a Editor)>,
-    ) -> impl Iterator<Item = (StageLine, SourcePosition)> + 'a {
-        let changes = match combined {
-            Some((_, unstaged)) => unstaged.published.split_changes(),
-            None if self.published.unstaged_changes.is_some()
-                || matches!(self.source, Source::Staged { .. }) =>
-            {
-                &[]
-            }
-            None => self.published.split_changes(),
+    fn stage_hunk_at(&self, index: usize) -> Option<StageHunk<'_>> {
+        let visible = &self.published.changes[index].lines;
+        let (unstaged, staged) = match &self.published.combined {
+            Some(projection) => (
+                projection.hunks[index].unstaged.as_slice(),
+                projection.staged.split.as_ref(),
+            ),
+            None if matches!(self.source, Source::Staged { .. }) => return None,
+            None => (std::slice::from_ref(visible), &[][..]),
         };
-        let current = changes[touching(change, changes)].iter().flat_map(|item| {
-            let rows = &item.lines.modified;
-            let first = rows.start.max(change.modified.start);
-            let end = rows.end.min(change.modified.end);
-            (first..end).map(|line| {
-                let source = SectionSource::Current;
-                (
-                    StageLine::WorktreeLine(line),
-                    SourcePosition::line(source, line),
-                )
-            })
-        });
-        let baseline = change.original.clone().filter_map(move |row| {
-            let source = SectionSource::Baseline;
-            let index = if let Some((staged, _)) = combined {
-                corresponding_row(staged.published.split_changes(), source, row)?
-            } else {
-                row
-            };
-            let position = changes.partition_point(|item| item.lines.original.end <= index);
-            changes
-                .get(position)?
-                .lines
-                .original
-                .contains(&index)
-                .then_some((
-                    StageLine::IndexLine(index),
-                    SourcePosition::line(source, row),
-                ))
-        });
-        current.chain(baseline)
+        (!unstaged.is_empty()).then_some(StageHunk {
+            visible,
+            unstaged,
+            staged,
+        })
     }
 
     pub(crate) fn stage_target(
@@ -212,133 +256,95 @@ impl Editor {
         layout: Layout,
         cursor: (SectionSource, usize),
         hunks: &ProjectHunks,
-        combined: Option<(&Editor, &Editor)>,
     ) -> Option<StageTarget> {
         let (source, line) = cursor;
         let edge = self.source_row(layout, line, source == SectionSource::Baseline);
-        self.project_hunks().find_map(|change| {
-            let (range, _) = source.comparison_ranges(change);
-            if range.end <= line {
-                return None;
-            }
-            if range.start > line {
-                let (line, _) = self.stage_rows(change, combined).next()?;
-                return Some(StageTarget {
-                    line: line.after_stage(&hunks.unstaged)?,
-                    within_hunk: false,
-                });
-            }
-            self.stage_rows(change, combined)
-                .filter_map(|(target, point)| {
-                    let row = self.source_row(
-                        layout,
-                        point.line,
-                        point.source == SectionSource::Baseline,
-                    );
-                    if row <= edge {
-                        return None;
-                    }
-                    Some((row, target.after_stage(&hunks.unstaged)?))
+        self.project_hunks()
+            .enumerate()
+            .find_map(|(index, change)| {
+                let (range, _) = source.comparison_ranges(change);
+                if range.end <= line {
+                    return None;
+                }
+                let hunk = self.stage_hunk_at(index)?;
+                let within_hunk = range.contains(&line);
+                let target = if within_hunk {
+                    hunk.lines()
+                        .filter(|target| !target.included_in(&hunks.unstaged))
+                        .filter_map(|target| {
+                            let point = hunk.position(target)?;
+                            let row = self.source_row(
+                                layout,
+                                point.line,
+                                point.source == SectionSource::Baseline,
+                            );
+                            (row > edge).then_some((row, target))
+                        })
+                        .min_by_key(|(row, _)| *row)?
+                        .1
+                } else {
+                    hunk.first_line()?
+                };
+                Some(StageTarget {
+                    line: target.after_stage(&hunks.unstaged),
+                    within_hunk,
                 })
-                .min_by_key(|(row, _)| *row)
-                .map(|(_, line)| StageTarget {
-                    line,
-                    within_hunk: true,
-                })
-        })
+            })
     }
 
-    pub(crate) fn first_stage_target(
-        &self,
-        change: &LineChange,
-        combined: Option<(&Editor, &Editor)>,
-    ) -> Option<StageTarget> {
-        self.stage_rows(change, combined)
-            .next()
-            .map(|(line, _)| StageTarget {
-                line,
-                within_hunk: false,
-            })
+    pub(crate) fn first_stage_target(&self, index: usize) -> Option<StageTarget> {
+        Some(StageTarget {
+            line: self.stage_hunk_at(index)?.first_line()?,
+            within_hunk: false,
+        })
     }
 
     pub(crate) fn resolve_stage_target(
         &self,
         target: StageTarget,
-        combined: Option<(&Editor, &Editor)>,
     ) -> Option<(SectionSource, usize)> {
-        let (source, line) = match target.line {
-            StageLine::WorktreeLine(line) => (SectionSource::Current, line),
-            StageLine::IndexLine(index) => {
-                let line = if let Some((staged, _)) = combined {
-                    corresponding_row(
-                        staged.published.split_changes(),
-                        SectionSource::Current,
-                        index,
-                    )?
-                } else {
-                    index
-                };
-                (SectionSource::Baseline, line)
+        self.project_hunks().enumerate().find_map(|(index, _)| {
+            let hunk = self.stage_hunk_at(index)?;
+            if !target.line.included_in(hunk.unstaged) {
+                return None;
             }
-        };
-        self.project_hunks()
-            .filter(|change| source.comparison_ranges(change).0.contains(&line))
-            .flat_map(|change| self.stage_rows(change, combined))
-            .find(|(candidate, _)| *candidate == target.line)
-            .map(|(_, point)| (point.source, point.line))
+            let point = hunk.position(target.line).unwrap_or_else(|| hunk.anchor());
+            Some((point.source, point.line))
+        })
     }
 
     pub(crate) fn project_selection(
         &self,
         documents: &Documents,
         selection: Option<&SectionSelection>,
-        combined: Option<(&Editor, &Editor)>,
     ) -> Result<ProjectHunks> {
         ensure!(
             self.section_layout_ready(documents),
             "wait for the Git comparison to finish"
         );
         let lines = self.project_lines(documents, selection)?;
-        if let Some((staged, unstaged)) = combined {
-            ensure!(
-                staged.section_layout_ready(documents)
-                    && unstaged.section_layout_ready(documents)
-                    && staged.shares_index(unstaged),
-                "wait for the Git comparison to finish"
-            );
-            return Ok(lines.on_index(
-                self.project_hunks(),
-                &staged.published,
-                &unstaged.published,
-            ));
+        if let Some(projection) = &self.published.combined {
+            if lines.is_cursor() {
+                let index = self.published.changes.iter().position(|change| {
+                    lines.original.intersects(&change.lines.original)
+                        || lines.modified.intersects(&change.lines.modified)
+                });
+                return Ok(index
+                    .map(|index| projection.hunks[index].clone())
+                    .unwrap_or_default());
+            }
+            return Ok(lines.project(&projection.staged, &projection.unstaged, None));
         }
-        ensure!(
-            self.published.unstaged_changes.is_none(),
-            "wait for the Git comparison to finish"
-        );
         let changes = if lines.is_cursor() {
             lines
                 .intersecting_hunks(self.project_hunks())
                 .cloned()
                 .collect()
-        } else if self.published.section_diff.is_some()
-            || !self
-                .published
-                .changes
-                .iter()
-                .any(|change| section_diff::is_replacement(&change.lines))
-        {
-            lines.changes(self.published.split_changes())
         } else {
             let current = documents
                 .text(self.pane.buffer_id)
                 .context("document has not loaded")?;
-            let split = section_diff::SectionDiff::split_changes(
-                &self.published.index,
-                current,
-                &self.published.changes,
-            );
-            lines.changes(&split)
+            lines.changes(&self.published.comparison_rows(current).split)
         };
         Ok(ProjectHunks::for_side(changes, self.target().0))
     }
@@ -354,7 +360,7 @@ impl Editor {
                 DiffSide::Staged,
             ));
         }
-        self.project_selection(documents, None, None)
+        self.project_selection(documents, None)
     }
 
     fn project_lines(

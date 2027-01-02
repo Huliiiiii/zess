@@ -678,10 +678,7 @@ fn context_selection(
 }
 
 enum StagedComparison {
-    Published {
-        changes: Rc<[AlignedChange]>,
-        shared_rows: bool,
-    },
+    Published { shared_rows: bool },
     Optimistic(u64),
     Confirmed,
 }
@@ -705,14 +702,17 @@ impl CombinedSection {
     }
 
     pub(crate) fn matches_sources(&self, staged: &Editor, unstaged: &Editor) -> bool {
-        matches!(&self.staged, StagedComparison::Published { changes, .. } if Rc::ptr_eq(changes, &staged.published.changes))
+        matches!(self.staged, StagedComparison::Published { .. })
             && staged.shares_index(unstaged)
             && self
                 .editor
                 .published
-                .unstaged_changes
+                .combined
                 .as_ref()
-                .is_some_and(|changes| Rc::ptr_eq(changes, &unstaged.published.changes))
+                .is_some_and(|combined| {
+                    Rc::ptr_eq(&combined.unstaged.changes, &unstaged.published.changes)
+                        && Rc::ptr_eq(&combined.staged.changes, &staged.published.changes)
+                })
             && unstaged.pending_baseline.is_none()
             && unstaged.optimistic_index().is_none()
     }
@@ -774,9 +774,11 @@ impl CombinedSection {
             && self
                 .editor
                 .published
-                .unstaged_changes
+                .combined
                 .as_ref()
-                .is_some_and(|changes| Rc::ptr_eq(changes, &unstaged.published.changes))
+                .is_some_and(|combined| {
+                    Rc::ptr_eq(&combined.unstaged.changes, &unstaged.published.changes)
+                })
     }
 
     pub(crate) fn update(
@@ -793,7 +795,11 @@ impl CombinedSection {
         };
         let document = documents.text(unstaged.pane.buffer_id)?;
         let mut comparison = unstaged.head_comparison.borrow_mut();
-        let prediction = if let Some((index, previous_lines)) = &unstaged.optimistic {
+        enum IndexSource<'a> {
+            Predicted(&'a OptimisticIndex),
+            Published(&'a Editor, &'a TextBuffer),
+        }
+        let index = if let Some((index, previous_lines)) = &unstaged.optimistic {
             let head = index.head.as_ref().unwrap_or(&index.baseline);
             if comparison
                 .as_ref()
@@ -808,30 +814,20 @@ impl CombinedSection {
                 };
                 *comparison = Some((head.clone(), lines));
             }
-            Some(index.sequence)
+            IndexSource::Predicted(index)
         } else {
             let staged = staged?;
             if !staged.shares_index(unstaged) {
                 return None;
             }
             staged.prepare_head_comparison(unstaged, &mut comparison);
-            None
+            IndexSource::Published(staged, documents.text(staged.pane.buffer_id)?)
         };
         let (baseline, lines) = comparison.as_ref()?;
         let head = baseline.clone();
         lines.poll(document, move || (*head).clone());
         let changes = Rc::clone(&*lines.completed(document.version())?);
         let baseline = baseline.as_str();
-        let staged = if let Some(sequence) = prediction {
-            StagedComparison::Optimistic(sequence)
-        } else {
-            let staged = staged?;
-            StagedComparison::Published {
-                changes: staged.published.changes.clone(),
-                shared_rows: staged.shares_patch_rows(unstaged, documents)?,
-            }
-        };
-
         // The worktree may see a newer Index before the staged comparison arrives.
         // Keep the displayed editor and its cursor until both sources agree.
         let mut editor = if let Some(previous) = take_previous() {
@@ -852,7 +848,27 @@ impl CombinedSection {
         editor
             .published
             .publish(document, editor.pane.view_id, changes);
-        editor.published.unstaged_changes = Some(unstaged.published.changes.clone());
+        let (staged, rows) = match index {
+            IndexSource::Published(source, current) => (
+                StagedComparison::Published {
+                    shared_rows: source.shares_patch_rows(unstaged, current),
+                },
+                source.published.comparison_rows(current),
+            ),
+            IndexSource::Predicted(index) => (
+                StagedComparison::Optimistic(index.sequence),
+                selection::ComparisonRows::new(
+                    AlignedChange::project(index.staged.changes.clone()).into(),
+                    &editor.published.index,
+                    &unstaged.published.index,
+                ),
+            ),
+        };
+        editor.published.combined = Some(project_hunks::CombinedChanges::new(
+            &editor.published.changes,
+            rows,
+            unstaged.published.comparison_rows(document),
+        ));
         editor.sync_section_fold_default(folds_open);
         editor.rebuild_section(documents, true, anchor);
         Some(Self { editor, staged })
@@ -888,20 +904,17 @@ impl Editor {
         }
     }
 
-    fn shares_patch_rows(&self, unstaged: &Self, documents: &Documents) -> Option<bool> {
-        let raw = documents.text(self.pane.buffer_id)?;
+    fn shares_patch_rows(&self, unstaged: &Self, raw: &TextBuffer) -> bool {
         let index = &unstaged.published.index;
         let head = &self.published.index;
         let unchanged_head = unstaged.filtered_head.as_ref().is_none_or(|filtered| {
             head.line_count() == filtered.text.matches('\n').count() + 1
                 && head.text().lines().eq(filtered.text.lines())
         });
-        Some(
-            unchanged_head
-                && (raw.rope() == index.rope()
-                    || raw.line_count() == index.line_count()
-                        && raw.text().lines().eq(index.text().lines())),
-        )
+        unchanged_head
+            && (raw.rope() == index.rope()
+                || raw.line_count() == index.line_count()
+                    && raw.text().lines().eq(index.text().lines()))
     }
 
     pub(super) fn shares_index(&self, unstaged: &Self) -> bool {
@@ -2489,15 +2502,12 @@ impl Editor {
             let (current_line, mut current_hit) = row.current.and_then(|_| current.next()).unzip();
             let mut before = old_line.unwrap_or_default();
             let mut after = current_line.unwrap_or_default();
-            let hunk = row.hunk.map(|index| &self.published.changes[index].lines);
-            let marker = hunk.and_then(|hunk| {
+            let marker = row.hunk.and_then(|index| {
                 file_marker.or_else(|| {
                     self.published
-                        .unstaged_changes
+                        .combined
                         .as_ref()
-                        .map_or(staged_marker, |unstaged| {
-                            Some(project_hunks::marker(hunk, unstaged))
-                        })
+                        .map_or(staged_marker, |combined| Some(combined.marker(index)))
                 })
             });
             let diff = self.published.section_diff.as_ref().filter(|_| row.changed);
@@ -2555,7 +2565,14 @@ impl Editor {
                     );
                     prepend_gutter(output, number, gutter, Some(change), marker);
                 } else {
-                    render_line(output, number, width, gutter, hunk.map(|_| change), marker);
+                    render_line(
+                        output,
+                        number,
+                        width,
+                        gutter,
+                        row.hunk.map(|_| change),
+                        marker,
+                    );
                 }
             }
             if !split
