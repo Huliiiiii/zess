@@ -840,6 +840,9 @@ fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
         let sequence = stage_single_line_hunk(&mut workbench, &state, 7, &original, 0..1, 0..1);
         assert_eq!(workbench.documents.position(7, 1).unwrap().0, 0);
 
+        assert!(command(&mut workbench, &state, "git.diff.stage-hunk").is_empty());
+        assert!(workbench.documents.requests().is_empty());
+
         if motion == Some("mouse") {
             mouse(&mut workbench, &state, &frame, MouseKind::Press, "first");
             assert!(workbench.active_git_baseline().is_some());

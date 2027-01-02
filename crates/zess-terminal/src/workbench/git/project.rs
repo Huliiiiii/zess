@@ -3952,6 +3952,15 @@ impl Workbench {
         if project.update_selection_sources(&self.documents) || project.selection_cancelled {
             return Ok(true);
         }
+        if action == HunkAction::Stage
+            && !selected
+            && matches!(
+                project.hunk_jump.as_ref().map(|jump| &jump.kind),
+                Some(HunkJumpKind::Stage { .. })
+            )
+        {
+            return Ok(true);
+        }
         if let Some(motion) = &project.navigation {
             ensure!(
                 !selected && !motion.is_selecting(),
